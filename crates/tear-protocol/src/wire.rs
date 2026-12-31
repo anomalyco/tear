@@ -28,6 +28,7 @@ use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -274,7 +275,7 @@ pub fn check_labels(labels: &[Label]) -> Result<(), ProtocolError> {
     let mut seen = std::collections::BTreeSet::new();
     for label in labels {
         label.validate()?;
-        if !seen.insert((label.category_name().to_owned(), label.tag.clone())) {
+        if !seen.insert((label.category_name(), label.tag.as_str())) {
             return Err(malformed(format!(
                 "reply: label {:?} is given twice",
                 label.tag
@@ -710,7 +711,7 @@ impl PartialEq for Command {
 
 impl Eq for Command {}
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SendWire {
     host: String,
@@ -718,7 +719,15 @@ struct SendWire {
     id: String,
 }
 
-#[derive(Serialize, Deserialize)]
+/// [`SendWire`] as a command writes it, borrowed.
+#[derive(Serialize)]
+struct SendWireRef<'a> {
+    host: &'a str,
+    action: &'a RawValue,
+    id: &'a str,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ServiceReplyWire {
     service: String,
@@ -726,7 +735,15 @@ struct ServiceReplyWire {
     part: Box<RawValue>,
 }
 
-#[derive(Serialize, Deserialize)]
+/// [`ServiceReplyWire`] as a command writes it, borrowed.
+#[derive(Serialize)]
+struct ServiceReplyWireRef<'a> {
+    service: &'a str,
+    call: &'a str,
+    part: &'a RawValue,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CommandWire {
     #[serde(
@@ -753,24 +770,19 @@ impl Serialize for Command {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(1))?;
         match self {
-            Self::Send { host, action, id } => m.serialize_entry(
-                "send",
-                &SendWire {
-                    host: host.clone(),
-                    action: action.clone(),
-                    id: id.clone(),
-                },
-            )?,
+            Self::Send { host, action, id } => {
+                m.serialize_entry("send", &SendWireRef { host, action, id })?;
+            }
             Self::ServiceReply {
                 service,
                 call,
                 part,
             } => m.serialize_entry(
                 "serviceReply",
-                &ServiceReplyWire {
-                    service: service.clone(),
-                    call: call.clone(),
-                    part: part.clone(),
+                &ServiceReplyWireRef {
+                    service,
+                    call,
+                    part,
                 },
             )?,
             Self::Env { action } => m.serialize_entry("env", action)?,
@@ -801,7 +813,7 @@ impl<'de> Deserialize<'de> for Command {
     }
 }
 
-fn check_command(command: &Command, at: &str) -> Result<(), ProtocolError> {
+fn check_command(command: &Command, at: fmt::Arguments<'_>) -> Result<(), ProtocolError> {
     let check_non_empty = |value: &str, field: &str| {
         if value.is_empty() {
             Err(malformed(format!("{at}: '{field}' must not be empty")))
@@ -827,15 +839,10 @@ fn check_command(command: &Command, at: &str) -> Result<(), ProtocolError> {
             Ok(())
         }
         Command::Env { action } => {
-            validate_raw_json(action).map_err(|e| malformed(format!("{at}.env: {e}")))?;
-            let value: serde_json::Value = serde_json::from_str(action.get())
-                .map_err(|e| malformed(format!("{at}.env: {e}")))?;
-            let kind = value
-                .as_object()
-                .and_then(|o| o.get("kind"))
-                .and_then(serde_json::Value::as_str);
-            match kind {
-                Some(kind) if !kind.is_empty() => Ok(()),
+            match validate_raw_json_object_kind(action)
+                .map_err(|e| malformed(format!("{at}.env: {e}")))?
+            {
+                RootObjectKind::Object { kind: Some(kind) } if !kind.is_empty() => Ok(()),
                 _ => Err(malformed(format!(
                     "{at}.env: an env command needs a non-empty 'kind'"
                 ))),
@@ -847,8 +854,8 @@ fn check_command(command: &Command, at: &str) -> Result<(), ProtocolError> {
 pub(crate) fn check_commands(commands: &[Command]) -> Result<(), ProtocolError> {
     let mut sends = std::collections::BTreeSet::new();
     for (i, command) in commands.iter().enumerate() {
-        let at = format!("commands[{i}]");
-        check_command(command, &at)?;
+        let at = format_args!("commands[{i}]");
+        check_command(command, at)?;
         if let Command::Send { id, .. } = command {
             if !sends.insert(id) {
                 return Err(malformed(format!("{at}: send id {id:?} is given twice")));
@@ -1137,7 +1144,7 @@ impl Request {
 }
 
 /// A request on the wire, fields in the order `protocol.ts` writes them.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RequestWire {
     v: u32,
@@ -1209,6 +1216,48 @@ struct RequestWire {
     calls: Option<Vec<OpenCall>>,
 }
 
+/// [`RequestWire`] as [`encode_request`] writes it, borrowing the request's fields: same fields,
+/// same order.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestWireRef<'a> {
+    v: u32,
+    id: u64,
+    op: &'a str,
+    #[serde(with = "opt_dec", skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    node: Option<&'a str>,
+    #[serde(with = "opt_dec", skip_serializing_if = "Option::is_none")]
+    now_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    urls: Option<&'a BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_dir: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_dir: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record_dir: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bug: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restart: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    action: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deliver: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedules: Option<&'a StepSchedules>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calls: Option<&'a [OpenCall]>,
+}
+
 pub(crate) fn malformed(msg: impl Into<String>) -> ProtocolError {
     ProtocolError::Malformed(msg.into())
 }
@@ -1266,7 +1315,10 @@ pub(crate) fn check_id(id: u64) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-pub(crate) fn check_open_call(call: &OpenCall, at: &str) -> Result<(), ProtocolError> {
+pub(crate) fn check_open_call(
+    call: &OpenCall,
+    at: fmt::Arguments<'_>,
+) -> Result<(), ProtocolError> {
     for (field, value) in [
         ("id", call.id.as_str()),
         ("service", call.service.as_str()),
@@ -1291,8 +1343,8 @@ pub(crate) fn check_open_call(call: &OpenCall, at: &str) -> Result<(), ProtocolE
 fn check_calls(calls: &[OpenCall]) -> Result<(), ProtocolError> {
     let mut seen = std::collections::BTreeSet::new();
     for (i, call) in calls.iter().enumerate() {
-        let at = format!("calls[{i}]");
-        check_open_call(call, &at)?;
+        let at = format_args!("calls[{i}]");
+        check_open_call(call, at)?;
         if !seen.insert(&call.id) {
             return Err(malformed(format!(
                 "{at}: open call id {:?} is given twice",
@@ -1306,26 +1358,11 @@ fn check_calls(calls: &[OpenCall]) -> Result<(), ProtocolError> {
 /// Encodes a request as one line (with its newline), exactly as `encodeSystemRequest` does.
 pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> {
     check_id(id)?;
-    let mut w = RequestWire {
+    let mut w = RequestWireRef {
         v: PROTOCOL_VERSION,
         id,
-        op: req.op().to_owned(),
-        seed: None,
-        node: None,
-        now_ns: None,
-        nodes: None,
-        urls: None,
-        data_dir: None,
-        shared_dir: None,
-        record_dir: None,
-        test: None,
-        bug: None,
-        restart: None,
-        action: None,
-        deliver: None,
-        timers: None,
-        schedules: None,
-        calls: None,
+        op: req.op(),
+        ..RequestWireRef::default()
     };
     match req {
         Request::Describe => {}
@@ -1343,16 +1380,16 @@ pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> 
         } => {
             w.seed = Some(*seed);
             w.now_ns = Some(*now_ns);
-            w.nodes = Some(nodes.clone());
-            w.urls = Some(urls.clone());
-            w.data_dir = Some(data_dir.clone());
-            w.shared_dir.clone_from(shared_dir);
-            w.record_dir.clone_from(record_dir);
+            w.nodes = Some(nodes);
+            w.urls = Some(urls);
+            w.data_dir = Some(data_dir);
+            w.shared_dir = shared_dir.as_deref();
+            w.record_dir = record_dir.as_deref();
             if test.as_deref() == Some("") {
                 return Err(malformed("open request: 'test' must not be empty"));
             }
-            w.test.clone_from(test);
-            w.bug = Some(bug.clone());
+            w.test = test.as_deref();
+            w.bug = Some(bug.as_deref());
             w.restart = Some(*restart);
         }
         Request::Act {
@@ -1362,10 +1399,10 @@ pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> 
             schedules,
         } => {
             check_schedules(schedules)?;
-            w.node = Some(node.clone());
+            w.node = Some(node);
             w.now_ns = Some(*now_ns);
-            w.action = Some(action.clone());
-            w.schedules = Some(schedules.clone());
+            w.action = Some(action);
+            w.schedules = Some(schedules);
         }
         Request::Turn {
             node,
@@ -1374,27 +1411,27 @@ pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> 
             schedules,
         } => {
             check_schedules(schedules)?;
-            w.node = Some(node.clone());
+            w.node = Some(node);
             w.now_ns = Some(*now_ns);
             match body {
-                TurnBody::Deliver(m) => w.deliver = Some(m.clone()),
+                TurnBody::Deliver(m) => w.deliver = Some(m),
                 TurnBody::Timers => w.timers = Some(true),
             }
-            w.schedules = Some(schedules.clone());
+            w.schedules = Some(schedules);
         }
         Request::Settle { node, now_ns } | Request::Evict { node, now_ns } => {
-            w.node = Some(node.clone());
+            w.node = Some(node);
             w.now_ns = Some(*now_ns);
         }
         Request::Choices { now_ns, calls } => {
             check_calls(calls)?;
             w.now_ns = Some(*now_ns);
-            w.calls = Some(calls.clone());
+            w.calls = Some(calls);
         }
         Request::Check { now_ns, calls } => {
             check_calls(calls)?;
             w.now_ns = Some(*now_ns);
-            w.calls = Some(calls.clone());
+            w.calls = Some(calls);
         }
         Request::Reply {
             node,
@@ -1402,9 +1439,9 @@ pub fn encode_request(id: u64, req: &Request) -> Result<Vec<u8>, ProtocolError> 
             calls,
         } => {
             check_calls(calls)?;
-            w.node = Some(node.clone());
+            w.node = Some(node);
             w.now_ns = Some(*now_ns);
-            w.calls = Some(calls.clone());
+            w.calls = Some(calls);
         }
         Request::Close => {}
     }
@@ -1748,7 +1785,7 @@ impl DoneEntry {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DoneWire {
     id: u64,
@@ -1772,20 +1809,32 @@ struct DoneWire {
     stack: Option<String>,
 }
 
+/// [`DoneWire`] as a reply writes it, borrowed.
+#[derive(Serialize)]
+struct DoneWireRef<'a> {
+    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stack: Option<&'a str>,
+}
+
 impl Serialize for DoneEntry {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Result { id, result } => DoneWire {
+            Self::Result { id, result } => DoneWireRef {
                 id: *id,
-                result: Some(result.clone()),
+                result: Some(result),
                 error: None,
                 stack: None,
             },
-            Self::Error { id, error, stack } => DoneWire {
+            Self::Error { id, error, stack } => DoneWireRef {
                 id: *id,
                 result: None,
-                error: Some(error.clone()),
-                stack: stack.clone(),
+                error: Some(error),
+                stack: stack.as_deref(),
             },
         }
         .serialize(s)
@@ -1914,11 +1963,14 @@ impl Reply {
 #[derive(Default)]
 struct Timers(Vec<(String, Option<u64>)>);
 
-impl Serialize for Timers {
+/// [`Timers`] as a reply writes them, borrowed.
+struct TimersRef<'a>(&'a [(String, Option<u64>)]);
+
+impl Serialize for TimersRef<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(self.0.len()))?;
-        for (k, v) in &self.0 {
-            m.serialize_entry(k, &v.map(|n| n.to_string()))?;
+        for (k, v) in self.0 {
+            m.serialize_entry(k, &v.map(Dec))?;
         }
         m.end()
     }
@@ -1951,7 +2003,7 @@ impl<'de> Deserialize<'de> for Timers {
 }
 
 /// A reply on the wire, fields in the order `protocol.ts` writes them.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReplyWire {
     v: u32,
@@ -1994,6 +2046,39 @@ struct ReplyWire {
     labels: Vec<Label>,
 }
 
+/// [`ReplyWire`] as [`encode_reply`] writes it, borrowing the reply's fields: same fields, same
+/// order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplyWireRef<'a> {
+    v: u32,
+    id: u64,
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a ReplyError>,
+    idle: bool,
+    out: &'a [Box<RawValue>],
+    #[serde(with = "req_opt_dec")]
+    next_timer_ns: Option<u64>,
+    timers: TimersRef<'a>,
+    events: &'a [Event],
+    done: &'a [DoneEntry],
+    decisions: &'a StreamDecisions,
+    nodes: &'a [NodeInfo],
+    #[serde(skip_serializing_if = "<[Command]>::is_empty")]
+    commands: &'a [Command],
+    #[serde(with = "opt_dec", skip_serializing_if = "Option::is_none")]
+    now_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "<[Label]>::is_empty")]
+    labels: &'a [Label],
+}
+
 /// Encodes a reply as one line (with its newline), exactly as `encodeSystemReply` does.
 pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, ProtocolError> {
     check_id(reply.id)?;
@@ -2007,14 +2092,14 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, ProtocolError> {
     }
     let (ok, result, pending, error) = match &reply.outcome {
         ReplyOutcome::Plain => (true, None, None, None),
-        ReplyOutcome::Result(r) => (true, Some(r.clone()), None, None),
+        ReplyOutcome::Result(r) => (true, Some(&**r), None, None),
         ReplyOutcome::Pending => (true, None, Some(true), None),
         ReplyOutcome::Failed(e) => {
             check_reply_error(e)?;
-            (false, None, None, Some(e.clone()))
+            (false, None, None, Some(e))
         }
     };
-    let w = ReplyWire {
+    let w = ReplyWireRef {
         v: PROTOCOL_VERSION,
         id: reply.id,
         ok,
@@ -2022,17 +2107,17 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>, ProtocolError> {
         pending,
         error,
         idle: true,
-        out: reply.out.clone(),
+        out: &reply.out,
         next_timer_ns: reply.next_timer_ns,
-        timers: Timers(reply.timers.clone()),
-        events: reply.events.clone(),
-        done: reply.done.clone(),
-        decisions: reply.decisions.clone(),
-        nodes: reply.nodes.clone(),
-        commands: reply.commands.clone(),
+        timers: TimersRef(&reply.timers),
+        events: &reply.events,
+        done: &reply.done,
+        decisions: &reply.decisions,
+        nodes: &reply.nodes,
+        commands: &reply.commands,
         now_ns: reply.now_ns,
-        state: reply.state.clone(),
-        labels: reply.labels.clone(),
+        state: reply.state.as_deref(),
+        labels: &reply.labels,
     };
     let mut line = serde_json::to_vec(&w).map_err(|e| malformed(e.to_string()))?;
     line.push(b'\n');
@@ -2190,6 +2275,32 @@ pub fn encode_chunked_frame(
     if frame.len() <= limits.max_frame_bytes {
         return Ok(vec![frame.to_vec()]);
     }
+    chunk_lines(frame, stream_id, limits)
+}
+
+/// The lines [`encode_chunked_frame`] writes, without copying a frame that fits: that frame,
+/// borrowed or owned as it was given, is the only line.
+pub fn frame_lines<'a>(
+    frame: impl Into<Cow<'a, [u8]>>,
+    stream_id: u64,
+    limits: Limits,
+) -> Result<Vec<Cow<'a, [u8]>>, ProtocolError> {
+    let frame = frame.into();
+    if frame.len() <= limits.max_frame_bytes {
+        return Ok(vec![frame]);
+    }
+    Ok(chunk_lines(&frame, stream_id, limits)?
+        .into_iter()
+        .map(Cow::Owned)
+        .collect())
+}
+
+/// Splits a frame past `limits.max_frame_bytes` into chunk lines.
+fn chunk_lines(
+    frame: &[u8],
+    stream_id: u64,
+    limits: Limits,
+) -> Result<Vec<Vec<u8>>, ProtocolError> {
     // Conservative envelope overhead: {"v":4,"chunk":{"id":"<20d>","seq":<10d>,"total":<10d>,"data":""}}
 
     const OVERHEAD: usize = 128;
@@ -3123,13 +3234,49 @@ pub(crate) const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// A u64 as a decimal string, written into a 20-byte stack buffer without allocating.
+struct Dec(u64);
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+impl Serialize for Dec {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut buf = [0u8; 20];
+        let mut n = self.0;
+        let mut i = buf.len();
+        while n >= 100 {
+            let r = (n % 100) as usize * 2;
+            n /= 100;
+            i -= 2;
+            buf[i] = DEC_DIGITS_LUT[r];
+            buf[i + 1] = DEC_DIGITS_LUT[r + 1];
+        }
+        if n >= 10 {
+            let r = n as usize * 2;
+            i -= 2;
+            buf[i] = DEC_DIGITS_LUT[r];
+            buf[i + 1] = DEC_DIGITS_LUT[r + 1];
+        } else {
+            i -= 1;
+            buf[i] = b'0' + n as u8;
+        }
+        let text = std::str::from_utf8(&buf[i..]).expect("ASCII decimal digits");
+        s.serialize_str(text)
+    }
+}
+
 /// A u64 as a strict decimal string.
 pub(crate) mod dec {
-    use super::parse_dec;
-    use serde::{de, Deserialize, Deserializer, Serializer};
+    use super::{parse_dec, Dec};
+    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&v.to_string())
+        Dec(*v).serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
@@ -3139,15 +3286,12 @@ pub(crate) mod dec {
 
 /// An optional field holding a strict decimal string.
 pub(crate) mod opt_dec {
-    use super::parse_dec;
-    use serde::{de, Deserialize, Deserializer, Serializer};
+    use super::{parse_dec, Dec};
+    use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
     #[allow(clippy::ref_option)]
     pub fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
-        match v {
-            Some(n) => s.serialize_str(&n.to_string()),
-            None => s.serialize_none(),
-        }
+        v.map(Dec).serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -3159,12 +3303,12 @@ pub(crate) mod opt_dec {
 
 /// A required field holding a strict decimal string or `null`.
 mod req_opt_dec {
-    use super::parse_dec;
+    use super::{parse_dec, Dec};
     use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
     #[allow(clippy::ref_option)]
     pub fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
-        v.map(|n| n.to_string()).serialize(s)
+        v.map(Dec).serialize(s)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -3822,6 +3966,46 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_command_says_which_one_it_is_and_why() {
+        let env = |action: &str| Command::Env {
+            action: raw(action),
+        };
+        let send = |id: &str| Command::Send {
+            host: "edge".into(),
+            action: raw("1"),
+            id: id.into(),
+        };
+        let encode = |second: Command| {
+            let mut reply = Reply::quiet(1);
+            reply.commands = vec![send("edge#1"), second];
+            encode_reply(&reply).map_err(|e| e.to_string())
+        };
+        let no_kind = "commands[1].env: an env command needs a non-empty 'kind'";
+        for (command, expected) in [
+            (
+                send("edge#1"),
+                r#"commands[1]: send id "edge#1" is given twice"#,
+            ),
+            (send(""), "commands[1]: 'id' must not be empty"),
+            (env(r#"{"kind":""}"#), no_kind),
+            (env(r#"{"kind":1}"#), no_kind),
+            (env(r#"{"by":{"kind":"advance"}}"#), no_kind),
+            (env(r#"[{"kind":"advance"}]"#), no_kind),
+            (
+                env(r#"{"kind":"advance","kind":"advance"}"#),
+                "commands[1].env: malformed frame: $.kind: duplicate JSON object key",
+            ),
+        ] {
+            assert_eq!(
+                encode(command).unwrap_err(),
+                format!("malformed frame: {expected}")
+            );
+        }
+        // An escaped 'kind' is still a 'kind'.
+        encode(env(r#"{"by":1,"\u006bind":"\u0061dvance"}"#)).unwrap();
     }
 
     #[test]

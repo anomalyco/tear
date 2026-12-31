@@ -20,6 +20,18 @@ window.go = async (what) => {
       log.push("fetch " + res.status + " " + res.ok + " " + res.headers.get("x-kind") + " " + (await res.json()).msg);
       break;
     }
+    case "fetch-cut": {
+      const usp = new URLSearchParams({ a: "b" });
+      usp.toString = () => "\ud800";
+      const orig = String.prototype.toWellFormed;
+      String.prototype.toWellFormed = () => "\ud800";
+      try {
+        for (const body of ["hi 👋".slice(0, 4), { toString: () => "👋".slice(1) }, usp]) void fetch(S + "/hello", { method: "POST", body });
+      } finally {
+        String.prototype.toWellFormed = orig;
+      }
+      break;
+    }
     case "stream": {
       const res = await fetch(S + "/stream");
       const reader = res.body.getReader();
@@ -102,6 +114,15 @@ describe("in-band networking", () => {
     ]);
     await h.deliver({ conn: "web/0", kind: "response", status: 201, headers: { "x-kind": "test", "content-type": "application/json" }, body: { text: '{"msg":"yo"}' } });
     expect(await h.observe<string[]>()).toEqual(["fetch 201 true test yo"]);
+    await h.close();
+  });
+
+  test("fetch: a text body cut inside an emoji is sent with U+FFFD, as Chromium does", async () => {
+    const h = harness(host);
+    await h.open();
+    const r = await h.act("fetch-cut");
+    expect(r.ok).toBe(true);
+    expect(h.sent.map((m) => (m as unknown as { body: unknown }).body)).toEqual([{ text: "hi \uFFFD" }, { text: "\uFFFD" }, { text: "a=b" }]);
     await h.close();
   });
 

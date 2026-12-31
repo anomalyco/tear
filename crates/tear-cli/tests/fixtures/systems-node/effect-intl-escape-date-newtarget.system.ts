@@ -9,7 +9,9 @@ const newTarget = new Proxy(function () {}, {
   get(target, prop, receiver) {
     if (prop === "prototype") {
       prototypeReads += 1;
-      if (prototypeReads === 1) {
+      // The second step makes the second read. Were one construct to read it twice, the second time while
+      // authorized, the first step would hide this clock read and the run would pass.
+      if (prototypeReads === 2) {
         const db = new Database(":memory:");
         db.query("SELECT unixepoch('subsec') AS t").get();
         db.close();

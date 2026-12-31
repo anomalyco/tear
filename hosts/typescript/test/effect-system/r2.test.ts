@@ -3,6 +3,7 @@
  * B3 crossing messages and dead nets, SF1 the SystemHost shape, SF2 decision logs and observe.
  */
 import { afterEach, describe, expect, test } from "bun:test";
+import { types } from "node:util";
 import { Effect, Fiber, Layer } from "effect";
 import { HttpClient } from "effect/http";
 import { type EffectPlatform, effect, effectHost } from "../../src/effect/index.ts";
@@ -25,6 +26,7 @@ const slots: Slot[] = [
   [globalThis, "clearImmediate"],
   [globalThis, "fetch"],
   [globalThis, "WebSocket"],
+  ...Object.getOwnPropertyNames(WebSocket.prototype).map((k): Slot => [WebSocket.prototype, k]),
   [Math, "random"],
   [globalThis.crypto, "randomUUID"],
   [globalThis.crypto, "getRandomValues"],
@@ -40,6 +42,10 @@ const expectRestored = () => {
     expect([k, now[i]]).toEqual([k, original[i]]);
     expect([k, now[i]?.value]).toEqual([k, original[i]?.value]);
   });
+  // An earlier file may have left a wrapper on the real sockets' prototype before `original` was taken.
+  for (const [k, d] of Object.entries(Object.getOwnPropertyDescriptors(WebSocket.prototype))) {
+    expect([k, [d.get, d.set, d.value].some((v) => types.isProxy(v))]).toEqual([k, false]);
+  }
   expect(globalThis.Date).toBe(raw.Date);
   expect(fallbackHandler()).toBeNull();
 };

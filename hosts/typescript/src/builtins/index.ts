@@ -12,7 +12,7 @@ import { wrapCryptoBuiltins } from "./globals.ts";
 // node:crypto's ESM exports freeze at their first import, so wrap them before the app can load.
 wrapCryptoBuiltins();
 
-export { BuiltinsRuntime, type BuiltinsOptions, builtins } from "./runtime.ts";
-export { AsyncBoundaryScheduler, tearStorage, withoutGate } from "./async-boundary.ts";
+export { BuiltinsRuntime, type BuiltinsOptions, builtins, harmlessRejections, isHarmlessRejection } from "./runtime.ts";
+export { AsyncBoundaryScheduler, packageStorage, withoutGate } from "./async-boundary.ts";
 export { TearTimer, type TimerKind, globalsInstalled, wrapCryptoBuiltins } from "./globals.ts";
 export { SplitMix64, nodeRandom } from "./random.ts";

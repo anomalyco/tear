@@ -8,6 +8,7 @@ export default {
   rootDir: here,
   testEnvironment: "node",
   testMatch: ["<rootDir>/jest-node-options.ts"],
+  testSequencer: resolve(here, "path-order-sequencer.mjs"),
   extensionsToTreatAsEsm: [".ts"],
   transform: {
     "^.+\\.ts$": resolve(root, "smoke/jest-ts-transformer.mjs"),

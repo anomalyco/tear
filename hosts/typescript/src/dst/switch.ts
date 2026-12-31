@@ -314,6 +314,7 @@ export interface ServiceStepOptions extends StepScheduleOptions {
 export interface ServiceReplySpec {
   readonly status?: number;
   readonly headers?: Readonly<Record<string, HeaderValue>>;
+  /** Sent with `content-type: application/json` and its `content-length`, unless `headers` has its own. */
   readonly json?: unknown;
   readonly body?: string | Uint8Array;
 }
@@ -455,6 +456,14 @@ export function encodeBody(body: string | Uint8Array): Body {
   return { bytes: Buffer.from(body).toString("base64") };
 }
 
+/** The body of a `json` reply; gives `headers` its content type and length unless they have their own. */
+function jsonBody(value: unknown, headers: Record<string, HeaderValue>): Body {
+  const text = JSON.stringify(value);
+  if (!("content-type" in headers)) headers["content-type"] = "application/json";
+  if (!("content-length" in headers)) headers["content-length"] = String(Buffer.byteLength(text));
+  return { text };
+}
+
 function parseHttpResponse(bytes: Buffer): { status: number; headers: Record<string, HeaderValue>; body: Buffer } | null {
   const split = bytes.indexOf("\r\n\r\n");
   const head = (split === -1 ? bytes : bytes.subarray(0, split)).toString("utf8");
@@ -478,7 +487,14 @@ function parseHttpResponse(bytes: Buffer): { status: number; headers: Record<str
 function isChunked(headers: Readonly<Record<string, HeaderValue>>): boolean {
   const te = headers["transfer-encoding"];
   const values = te === undefined ? [] : Array.isArray(te) ? te : [te];
-  return values.some((v) => v.toLowerCase().includes("chunked"));
+  let last: string | undefined;
+  for (const v of values) {
+    for (const part of v.split(",")) {
+      const token = part.replace(/^[ \t]+|[ \t]+$/g, "");
+      if (token.length > 0) last = token;
+    }
+  }
+  return last !== undefined && /^[Cc][Hh][Uu][Nn][Kk][Ee][Dd]$/.test(last);
 }
 
 /** Body bytes as the fabric sends them: text when they are UTF-8, bytes otherwise. */
@@ -491,6 +507,32 @@ function bodyOf(bytes: Buffer): string | Uint8Array {
 }
 
 /**
+ * Validates the raw bytes after the first `;` in a chunk-size line, matching RFC 9112 and Node:
+ * control bytes (other than HTAB) and DEL are refused everywhere; obs-text (0x80..=0xff) is
+ * allowed only inside a quoted string, tracking `\` escapes.
+ */
+function validChunkExt(ext: Buffer): boolean {
+  let inQuotes = false;
+  let escaped = false;
+  for (let i = 0; i < ext.length; i++) {
+    const b = ext[i]!;
+    if (b !== 0x09 && (b < 0x20 || b === 0x7f)) return false;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inQuotes) {
+      if (b === 0x5c) escaped = true;
+      else if (b === 0x22) inQuotes = false;
+    } else {
+      if (b >= 0x80) return false;
+      if (b === 0x22) inQuotes = true;
+    }
+  }
+  return !inQuotes && !escaped;
+}
+
+/**
  * Takes every complete HTTP/1.1 chunk off the front of `buf`: their data, what is left, and
  * whether the last chunk (and its trailer) came. Mirrors `dechunk` in the Rust fabric.
  */
@@ -499,16 +541,18 @@ function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
   let pos = 0;
   let ended = false;
   for (let eol = buf.indexOf("\r\n", pos); eol !== -1; eol = buf.indexOf("\r\n", pos)) {
-    let sizeText: string;
-    try {
-      sizeText = new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(pos, eol));
-    } catch {
-      throw new Error("bad chunk size");
+    const rawLine = buf.subarray(pos, eol);
+    const semi = rawLine.indexOf(0x3b);
+    const hexBuf = semi === -1 ? rawLine : rawLine.subarray(0, semi);
+    const extBuf = semi === -1 ? undefined : rawLine.subarray(semi + 1);
+    const hexText = hexBuf.toString("latin1");
+    const size =
+      /^[0-9a-fA-F]+$/.test(hexText) && (extBuf === undefined || validChunkExt(extBuf))
+        ? Number.parseInt(hexText, 16)
+        : Number.NaN;
+    if (!Number.isSafeInteger(size)) {
+      throw new Error(`bad chunk size ${JSON.stringify(rawLine.toString("utf8"))}`);
     }
-    const hex = sizeText.split(";")[0]!.trim();
-    // As Rust's `usize::from_str_radix`: hex digits, with an optional leading `+`.
-    const size = /^\+?[0-9a-fA-F]+$/.test(hex) ? Number.parseInt(hex, 16) : Number.NaN;
-    if (!Number.isSafeInteger(size)) throw new Error(`bad chunk size ${JSON.stringify(sizeText)}`);
     const start = eol + 2;
     if (size === 0) {
       // The last chunk: optional trailer lines, then an empty line. Until that line has come,
@@ -519,14 +563,14 @@ function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
           pos = at + 2;
           break;
         }
-        const line = buf.subarray(at, end);
-        if (!line.includes(":")) throw new Error(`bad chunk trailer ${JSON.stringify(line.toString("utf8"))}`);
+        const line = buf.toString("utf8", at, end);
+        if (!/^[\w!#$%&'*+.^`|~-]+:[^\r\n]*$/.test(line)) throw new Error(`bad chunk trailer ${JSON.stringify(line)}`);
       }
       break;
     }
     if (buf.length < start + size + 2) break;
     if (buf[start + size] !== 0x0d || buf[start + size + 1] !== 0x0a) {
-      throw new Error(`chunk of size ${JSON.stringify(sizeText)} isn't followed by CRLF`);
+      throw new Error(`chunk of size ${JSON.stringify(rawLine.toString("utf8"))} isn't followed by CRLF`);
     }
     data.push(buf.subarray(start, start + size));
     pos = start + size + 2;
@@ -1388,6 +1432,9 @@ export class ReplaySwitch {
     let out: ReturnType<typeof dechunk>;
     try {
       out = dechunk(Buffer.concat([framing.buf, body]));
+      if (out.ended && out.rest.length > 0) {
+        throw new Error(`${out.rest.length} bytes after the last chunk`);
+      }
     } catch (err) {
       throw new Error(`service call ${req.id}: ${(err as Error).message}`);
     }
@@ -1426,8 +1473,7 @@ export class ReplaySwitch {
         );
         let body: Body = { text: typeof p["text"] === "string" ? p["text"] : "" };
         if (typeof p["json"] !== "undefined") {
-          body = { text: JSON.stringify(p["json"]) };
-          if (!("content-type" in headers)) headers["content-type"] = "application/json";
+          body = jsonBody(p["json"], headers);
         } else if (typeof p["body"] === "string") {
           body = { text: p["body"] };
         } else if (p["body"] instanceof Uint8Array) {
@@ -1442,7 +1488,12 @@ export class ReplaySwitch {
         let body = parsed.body;
         if (isChunked(parsed.headers)) {
           try {
-            body = dechunk(body).data;
+            const { data, rest, ended } = dechunk(body);
+            // As the fabric: what's left of a whole reply is a cut-off chunk or bytes after the last.
+            if (rest.length > 0) {
+              throw new Error(ended ? `${rest.length} bytes after the last chunk` : `response ends inside a chunk (${rest.length} bytes left)`);
+            }
+            body = data;
           } catch (err) {
             throw new Error(`service call ${call}: ${(err as Error).message}`);
           }
@@ -1481,15 +1532,19 @@ export class ReplaySwitch {
       return;
     }
     if (typeof p["status"] === "number" || typeof p["json"] !== "undefined" || typeof p["text"] === "string" || typeof p["body"] === "string") {
+      const own = p["headers"];
       const headers = normalizeHeaders(
-        typeof p["headers"] === "object" && p["headers"] !== null
-          ? (p["headers"] as Readonly<Record<string, HeaderValue>>)
+        typeof own === "object" && own !== null && !Array.isArray(own)
+          ? (own as Readonly<Record<string, HeaderValue>>)
           : undefined,
       );
+      // Match servicePart/responsePart: plain responses don't carry Transfer-Encoding or caller framing headers.
+      delete headers["content-length"];
+      delete headers["transfer-encoding"];
+      delete headers["connection"];
       let body: Body;
       if (typeof p["json"] !== "undefined") {
-        body = { text: JSON.stringify(p["json"]) };
-        if (!("content-type" in headers)) headers["content-type"] = "application/json";
+        body = jsonBody(p["json"], headers);
       } else if (typeof p["body"] === "string") body = { text: p["body"] };
       else body = { text: typeof p["text"] === "string" ? p["text"] : "" };
       this.enqueueResponseFor(req, typeof p["status"] === "number" ? p["status"] : 200, headers, body);
@@ -1510,10 +1565,7 @@ export class ReplaySwitch {
     const headers = normalizeHeaders(reply.headers);
     let body: Body;
     if (reply.json !== undefined) {
-      body = { text: JSON.stringify(reply.json) };
-      if (!("content-type" in headers)) {
-        headers["content-type"] = "application/json";
-      }
+      body = jsonBody(reply.json, headers);
     } else if (reply.body !== undefined) {
       body = encodeBody(reply.body);
     } else {

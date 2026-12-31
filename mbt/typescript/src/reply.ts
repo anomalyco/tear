@@ -22,6 +22,12 @@ const REASONS: Record<number, string> = {
 const statusLine = (status: number) => `HTTP/1.1 ${status} ${REASONS[status] ?? "Status"}\r\n`;
 const utf8Length = (s: string) => new TextEncoder().encode(s).length;
 
+function jsonText(value: unknown): string {
+  const text = JSON.stringify(value);
+  if (text === undefined) throw new TypeError("reply value cannot be serialized to JSON");
+  return text;
+}
+
 /** Header lines: a header given several values is sent once per value, in order. */
 export type ReplyHeaders = Record<string, string | readonly string[]>;
 
@@ -48,8 +54,9 @@ export function response(status: number, body: string, headers: ReplyHeaders = {
 
 /**
  * A response as a test writes it: the status, one body (`json` or `text`, or neither for an
- * empty one), and any headers. `w.services.<name>.reply(call, part)` accepts one of these as
- * well as a {@link ReplyPart}.
+ * empty one), and any headers but `Content-Length`, `Transfer-Encoding` and `Connection`, which
+ * are left out: tear frames the body. `w.services.<name>.reply(call, part)` accepts one of these
+ * as well as a {@link ReplyPart}.
  */
 export interface ResponseSpec {
   readonly status: number;
@@ -70,15 +77,16 @@ export function responsePart(spec: ResponseSpec): ReplyPart {
   if (spec.json !== undefined && spec.text !== undefined) {
     throw new Error("a response has 'json' or 'text', not both");
   }
+  const own = spec.headers;
   const headers: Record<string, string | string[]> = {};
-  for (const [key, value] of Object.entries(spec.headers ?? {})) {
-    // Dropped on purpose: a plain response always lets response() write these two.
-    if (key.toLowerCase() === "content-length" || key.toLowerCase() === "connection") continue;
+  for (const [key, value] of Object.entries(typeof own === "object" && own !== null && !Array.isArray(own) ? own : {})) {
+    // Dropped on purpose: response() frames a plain response, always with its Content-Length.
+    if (["content-length", "transfer-encoding", "connection"].includes(key.toLowerCase())) continue;
     headers[key] = typeof value === "string" ? value : [...value];
   }
   let body = "";
   if (spec.json !== undefined) {
-    body = JSON.stringify(spec.json);
+    body = jsonText(spec.json);
     if (!hasHeader(headers, "content-type")) headers["content-type"] = "application/json";
   } else if (spec.text !== undefined) {
     body = spec.text;
@@ -137,7 +145,7 @@ export const reply: {
   /** Responds with a whole JSON body and closes. */
   json: (status: number, body: unknown): ReplyPart => ({
     kind: "respond",
-    text: response(status, JSON.stringify(body), { "content-type": "application/json" }),
+    text: response(status, jsonText(body), { "content-type": "application/json" }),
   }),
   /** Starts a 200 Server-Sent Events stream. */
   sseHead: (): ReplyPart => ({
@@ -145,11 +153,11 @@ export const reply: {
     text: streamHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" }),
   }),
   /** One Server-Sent Events frame carrying compact JSON. */
-  sseJson: (data: unknown): ReplyPart => ({ kind: "send", text: chunk(`data: ${JSON.stringify(data)}\n\n`) }),
+  sseJson: (data: unknown): ReplyPart => ({ kind: "send", text: chunk(`data: ${jsonText(data)}\n\n`) }),
   /** Starts a 200 newline-delimited JSON stream. */
   ndjsonHead: (): ReplyPart => ({ kind: "send", text: streamHead(200, { "content-type": "application/x-ndjson" }) }),
   /** One newline-delimited JSON line. */
-  ndjson: (data: unknown): ReplyPart => ({ kind: "send", text: chunk(`${JSON.stringify(data)}\n`) }),
+  ndjson: (data: unknown): ReplyPart => ({ kind: "send", text: chunk(`${jsonText(data)}\n`) }),
   /**
    * A spawn service's whole answer (`js({ spawn })`): the process ran and exited, with its output.
    * `null` with a `signal` is a process a signal ended.

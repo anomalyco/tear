@@ -1,6 +1,7 @@
 import { TAG_RUN_INDEX, assertU64, deriveSubseed } from "./core/prng.ts";
 import { decodeToken, encodeToken } from "./core/token.ts";
 import { SpanKind } from "./engine/atom.ts";
+import { isInstance } from "./engine/context.ts";
 import { ChoiceSource, FilterRejectedError, OverrunAbortError, sameChoices } from "./engine/source.ts";
 import { type Gen } from "./gen/gen-core.ts";
 
@@ -62,8 +63,8 @@ export function sample<T>(g: Gen<T>, opts: SampleOptions): Sample<T>[] {
     try {
       value = g.draw(src);
     } catch (err) {
-      if (err instanceof FilterRejectedError) continue;
-      if (err instanceof OverrunAbortError) {
+      if (isInstance(err, FilterRejectedError)) continue;
+      if (isInstance(err, OverrunAbortError)) {
         throw new SampleError("a sampled value exceeded the tape atom or span limit");
       }
       throw err;
@@ -86,10 +87,10 @@ export function regenerate<T>(g: Gen<T>, token: string): T {
   try {
     value = g.draw(src);
   } catch (err) {
-    if (err instanceof FilterRejectedError) {
+    if (isInstance(err, FilterRejectedError)) {
       throw new SampleError("token does not match this generator (a filter rejected the replayed value)");
     }
-    if (err instanceof OverrunAbortError) {
+    if (isInstance(err, OverrunAbortError)) {
       throw new SampleError("a sampled value exceeded the tape atom or span limit");
     }
     throw err;

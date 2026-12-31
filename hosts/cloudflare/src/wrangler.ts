@@ -1,13 +1,18 @@
 /**
- * `wrangler.toml`, as much as the `cloudflare()` platform reads: the Worker's `main`, its
- * Durable Object, KV, D1 and Queue bindings, and its `vars`. A small TOML parser (tables, arrays of tables, inline
+ * The wrangler config (`wrangler.toml`, `wrangler.jsonc` or `wrangler.json`), as much as the
+ * `cloudflare()` platform reads: the Worker's `main`, its Durable Object, KV, D1 and Queue
+ * bindings, and its `vars`. A small TOML parser (tables, arrays of tables, inline
  * tables, arrays, strings, numbers, booleans, comments), so the adapter needs no dependency.
  */
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 
 export type TomlValue = string | number | boolean | TomlValue[] | { [key: string]: TomlValue };
 export type TomlTable = { [key: string]: TomlValue };
+
+/** A value in `wrangler.jsonc` or `wrangler.json`: what TOML has, and `null`. */
+export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
+export type JsonTable = { [key: string]: JsonValue };
 
 export class TomlError extends Error {
   constructor(message: string, line: number) {
@@ -232,7 +237,7 @@ export interface QueueConsumer {
   readonly retryDelay: number;
 }
 
-/** `[[services]]`: `env[binding]` is a service binding forwarding `fetch()` to `service`. */
+/** `[[services]]`: `env[binding]` is a service binding forwarding `fetch()` to `service`. Its methods can't be called yet. */
 export interface ServiceBinding {
   readonly binding: string;
   readonly service: string;
@@ -244,35 +249,46 @@ export interface WranglerConfig {
   /** The Worker's entry module, absolute. */
   readonly main: string;
   readonly durableObjects: readonly DurableObjectBinding[];
-  readonly vars: Readonly<Record<string, TomlValue>>;
+  readonly vars: Readonly<Record<string, JsonValue>>;
   readonly kvNamespaces: readonly KvBinding[];
   readonly d1Databases: readonly D1Binding[];
   readonly queueProducers: readonly QueueProducer[];
   readonly queueConsumers: readonly QueueConsumer[];
   readonly services: readonly ServiceBinding[];
+  /** The names of the Workflow bindings, which can't be used yet. */
+  readonly workflows: readonly string[];
   readonly compatibilityDate: string | null;
   readonly compatibilityFlags: readonly string[];
 }
 
-function tables(v: TomlValue | undefined, what: string): TomlTable[] {
-  if (v === undefined) return [];
-  if (!Array.isArray(v) || v.some((t) => typeof t !== "object" || Array.isArray(t))) throw new TomlError(`${what} must be an array of tables`, 1);
-  return v as TomlTable[];
+/**
+ * Refuses a setting that is `null`, as Wrangler does: it can be left out, but not `null`. Only
+ * values inside `vars` can be.
+ */
+function notNull(v: JsonValue | undefined, what: string): Exclude<JsonValue, null> | undefined {
+  if (v === null) throw new TomlError(`${what} can't be null`, 1);
+  return v;
 }
 
-function str(t: TomlTable, key: string, what: string): string {
+function tables(v: JsonValue | undefined, what: string): JsonTable[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v) || v.some((t) => typeof t !== "object" || t === null || Array.isArray(t))) throw new TomlError(`${what} must be an array of tables`, 1);
+  return v as JsonTable[];
+}
+
+function str(t: JsonTable, key: string, what: string): string {
   const v = t[key];
   if (typeof v !== "string") throw new TomlError(`each ${what} needs ${key}`, 1);
   return v;
 }
 
-function optStr(t: TomlTable, key: string): string | null {
-  const v = t[key];
+function optStr(t: JsonTable, key: string, what?: string): string | null {
+  const v = notNull(t[key], what === undefined ? key : `${what} ${key}`);
   return typeof v === "string" ? v : null;
 }
 
-function num(t: TomlTable, key: string, fallback: number): number {
-  const v = t[key];
+function num(t: JsonTable, key: string, fallback: number, what: string): number {
+  const v = notNull(t[key], `${what} ${key}`);
   return typeof v === "number" ? v : fallback;
 }
 
@@ -299,21 +315,23 @@ export function duplicateBindingName(names: readonly string[]): string | null {
 }
 
 /** Reads a parsed wrangler file; relative paths resolve against `dir`, and `options.main` supplies or overrides its `main`. */
-export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOptions = {}): WranglerConfig {
-  const main = options.main === undefined ? mainEntry(toml["main"]) : mainEntry(options.main);
+export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOptions = {}): WranglerConfig {
+  const fileMain = notNull(toml["main"], "main");
+  const main = mainEntry(options.main === undefined ? fileMain : options.main);
   if (main === null) throw new TomlError("needs main = \"<entry module>\"", 1);
-  const dos = toml["durable_objects"];
-  const raw = typeof dos === "object" && !Array.isArray(dos) ? (dos["bindings"] ?? []) : [];
+  const name = notNull(toml["name"], "name");
+  const dos = notNull(toml["durable_objects"], "durable_objects");
+  const raw = typeof dos === "object" && !Array.isArray(dos) ? (notNull(dos["bindings"], "durable_objects.bindings") ?? []) : [];
   if (!Array.isArray(raw)) throw new TomlError("durable_objects.bindings must be an array", 1);
   const durableObjects = raw.map((b) => {
-    if (typeof b !== "object" || Array.isArray(b) || typeof b["name"] !== "string" || typeof b["class_name"] !== "string") {
+    if (typeof b !== "object" || b === null || Array.isArray(b) || typeof b["name"] !== "string" || typeof b["class_name"] !== "string") {
       throw new TomlError("each durable_objects binding needs name and class_name", 1);
     }
-    if (b["script_name"] !== undefined) throw new TomlError(`binding ${b["name"]}: classes from another script aren't supported`, 1);
+    if (notNull(b["script_name"], `binding ${b["name"]}: script_name`) !== undefined) throw new TomlError(`binding ${b["name"]}: classes from another script aren't supported`, 1);
     return { name: b["name"], className: b["class_name"] };
   });
-  const vars: Record<string, TomlValue> = {};
-  const v = toml["vars"];
+  const vars: Record<string, JsonValue> = {};
+  const v = notNull(toml["vars"], "vars");
   if (typeof v === "object" && !Array.isArray(v)) {
     for (const [k, x] of Object.entries(v)) vars[k] = x;
   }
@@ -323,21 +341,21 @@ export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOp
       throw new TomlError("r2_buckets bindings are not supported by @tear/cloudflare", 1);
     }
   }
-  const kvNamespaces = tables(toml["kv_namespaces"], "kv_namespaces").map((t) => ({ binding: str(t, "binding", "kv_namespaces entry"), id: optStr(t, "id") }));
+  const kvNamespaces = tables(toml["kv_namespaces"], "kv_namespaces").map((t) => ({ binding: str(t, "binding", "kv_namespaces entry"), id: optStr(t, "id", "kv_namespaces entry") }));
   const d1Databases = tables(toml["d1_databases"], "d1_databases").map((t) => ({
     binding: str(t, "binding", "d1_databases entry"),
-    databaseName: optStr(t, "database_name"),
-    databaseId: optStr(t, "database_id"),
+    databaseName: optStr(t, "database_name", "d1_databases entry"),
+    databaseId: optStr(t, "database_id", "d1_databases entry"),
   }));
-  const q = toml["queues"];
+  const q = notNull(toml["queues"], "queues");
   const queues = typeof q === "object" && !Array.isArray(q) ? q : {};
   const queueProducers = tables(queues["producers"], "queues.producers").map((t) => ({ binding: str(t, "binding", "queues.producers entry"), queue: str(t, "queue", "queues.producers entry") }));
   const queueConsumers = tables(queues["consumers"], "queues.consumers").map((t) => {
-    const maxBatchSize = num(t, "max_batch_size", 10);
+    const maxBatchSize = num(t, "max_batch_size", 10, "queues.consumers");
     if (!Number.isInteger(maxBatchSize) || maxBatchSize <= 0) {
       throw new TomlError(`queues.consumers max_batch_size must be a positive integer, got ${maxBatchSize}`, 1);
     }
-    const maxBatchTimeout = num(t, "max_batch_timeout", 0);
+    const maxBatchTimeout = num(t, "max_batch_timeout", 0, "queues.consumers");
     if (!Number.isFinite(maxBatchTimeout) || maxBatchTimeout < 0) {
       throw new TomlError(`queues.consumers max_batch_timeout must be non-negative, got ${maxBatchTimeout}`, 1);
     }
@@ -345,16 +363,17 @@ export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOp
       queue: str(t, "queue", "queues.consumers entry"),
       maxBatchSize,
       maxBatchTimeout,
-      maxRetries: num(t, "max_retries", 3),
-      deadLetterQueue: optStr(t, "dead_letter_queue"),
-      retryDelay: num(t, "retry_delay", 0),
+      maxRetries: num(t, "max_retries", 3, "queues.consumers"),
+      deadLetterQueue: optStr(t, "dead_letter_queue", "queues.consumers"),
+      retryDelay: num(t, "retry_delay", 0, "queues.consumers"),
     };
   });
   const services = tables(toml["services"], "services").map((t) => ({
     binding: str(t, "binding", "services entry"),
     service: str(t, "service", "services entry"),
-    environment: optStr(t, "environment"),
+    environment: optStr(t, "environment", "services entry"),
   }));
+  const workflows = tables(toml["workflows"], "workflows").map((t) => str(t, "binding", "workflows entry"));
   const rawFlags = toml["compatibility_flags"];
   const compatibilityFlags: string[] = [];
   if (rawFlags !== undefined) {
@@ -369,11 +388,12 @@ export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOp
     ...d1Databases.map((b) => b.binding),
     ...queueProducers.map((b) => b.binding),
     ...services.map((b) => b.binding),
+    ...workflows,
   ];
   const dup = duplicateBindingName(names);
   if (dup !== null) throw new TomlError(`binding ${dup} is declared twice`, 1);
   return {
-    name: typeof toml["name"] === "string" ? toml["name"] : null,
+    name: typeof name === "string" ? name : null,
     main: resolve(dir, main),
     durableObjects,
     vars,
@@ -382,12 +402,70 @@ export function wranglerConfig(toml: TomlTable, dir: string, options: WranglerOp
     queueProducers,
     queueConsumers,
     services,
+    workflows,
     compatibilityDate: optStr(toml, "compatibility_date"),
     compatibilityFlags,
   };
 }
 
-/** Loads `wrangler.toml` from `path`; `options.main` supplies or overrides its `main`. */
+/**
+ * Parses JSON with comments and trailing commas, on Bun and Node. Comments and trailing commas
+ * become spaces, so where Node says an error is stays right (Bun doesn't say). It's one pass over
+ * the text, not a regular expression, which can take seconds to give up on a string or comment that
+ * never ends. Strings are skipped whole, so `"https://…"` and `",]"` inside one are left alone.
+ */
+function parseJsonc(text: string): JsonValue {
+  const source = text.replace(/^\uFEFF/, "");
+  const chars = source.split("");
+  const newline = (c: string) => c === "\r" || c === "\n";
+  let last = ""; // the last character that isn't whitespace or in a comment
+  let comma = -1; // where `last` is, when it's a comma that may be trailing
+  let i = 0;
+  while (i < chars.length) {
+    const c = chars[i]!;
+    if (c === "/" && chars[i + 1] === "/") {
+      while (i < chars.length && !newline(chars[i]!)) chars[i++] = " ";
+      continue;
+    }
+    if (c === "/" && chars[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      if (end === -1) break; // It never ends, so `JSON.parse` refuses the `/`.
+      for (; i < end + 2; i++) if (!newline(chars[i]!)) chars[i] = " ";
+      continue;
+    }
+    i++;
+    if (c === " " || c === "\t" || newline(c)) continue;
+    if (c === '"') {
+      while (i < chars.length && chars[i] !== '"') i += chars[i] === "\\" ? 2 : 1;
+      i++;
+    }
+    if (comma !== -1 && (c === "]" || c === "}")) chars[comma] = " ";
+    // Only a comma after a value: `[,]` and `[1,,]` are still errors. (Every string includes "", so
+    // a comma at the start doesn't count either.)
+    comma = c === "," && !"[{,:".includes(last) ? i - 1 : -1;
+    last = c;
+  }
+  return JSON.parse(chars.join("")) as JsonValue;
+}
+
+/** Parses a JSON config, comments allowed. */
+function parseJsonConfig(text: string): JsonTable {
+  const config = parseJsonc(text);
+  if (typeof config !== "object" || config === null || Array.isArray(config)) throw new Error("must be an object");
+  return config;
+}
+
+/** Loads `wrangler.toml`, `wrangler.jsonc` or `wrangler.json` from `path`; `options.main` supplies or overrides its `main`. */
 export function loadWrangler(path: string, options?: WranglerOptions): WranglerConfig {
-  return wranglerConfig(parseToml(readFileSync(path, "utf8")), dirname(resolve(path)), options);
+  const text = readFileSync(path, "utf8");
+  const dir = dirname(resolve(path));
+  const isJson = /\.jsonc?$/i.test(path);
+  if (!isJson) return wranglerConfig(parseToml(text), dir, options);
+  try {
+    return wranglerConfig(parseJsonConfig(text), dir, options);
+  } catch (err) {
+    // wranglerConfig's errors name wrangler.toml and a line; name this file instead.
+    const message = (err as Error).message.replace(/^wrangler\.toml line \d+: /, "");
+    throw new Error(`${basename(path)}: ${message}`);
+  }
 }

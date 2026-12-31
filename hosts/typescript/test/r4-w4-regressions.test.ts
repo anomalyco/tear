@@ -314,6 +314,33 @@ describe("Round-4 W4 regressions", () => {
     await ctrl._endTest();
   });
 
+  test("undici's internal timer is inert whatever the app does to Error's stacks, and its settings are put back", async () => {
+    const ctrl = makeCtrl();
+    ctrl._beginTest({ file: "undici-stack-settings.test.ts", fullName: "undici stack settings" });
+    const undiciTimer = vm.runInThisContext("(function undiciInternal() { setTimeout(() => {}, 50); })", {
+      filename: "node:internal/deps/undici/undici",
+    }) as () => void;
+    const { prepareStackTrace, stackTraceLimit } = Error;
+    const appPrepare = (_err: Error, sites: NodeJS.CallSite[]) => sites;
+    try {
+      Error.stackTraceLimit = 0;
+      undiciTimer();
+      expect(Error.stackTraceLimit).toBe(0);
+      expect(Error.prepareStackTrace).toBe(prepareStackTrace);
+
+      Error.stackTraceLimit = stackTraceLimit;
+      Error.prepareStackTrace = appPrepare;
+      undiciTimer();
+      expect(Error.prepareStackTrace).toBe(appPrepare);
+      expect(Error.stackTraceLimit).toBe(stackTraceLimit);
+    } finally {
+      Error.prepareStackTrace = prepareStackTrace;
+      Error.stackTraceLimit = stackTraceLimit;
+    }
+    expect(dst.pendingTimers()).toEqual([]);
+    await ctrl._endTest();
+  });
+
   test("R4-04: suspendTimeHandler suspends and restores both active and fallback without promoting fallback", async () => {
     const ctrl = makeCtrl();
     ctrl._beginTest({ file: "r4-04.test.ts", fullName: "suspendTimeHandler" });

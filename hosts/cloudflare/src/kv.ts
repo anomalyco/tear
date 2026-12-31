@@ -65,7 +65,8 @@ export interface KVNamespace {
 }
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// workerd keeps a leading byte order mark in what it reads, so JSON that starts with one doesn't parse.
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 function checkKey(key: string): void {
   if (typeof key !== "string") throw new TypeError("Key name must be a string.");
@@ -74,7 +75,7 @@ function checkKey(key: string): void {
   if (encoder.encode(key).byteLength > 512) throw new Error(`KV GET failed: 414 UTF-8 encoded length of ${encoder.encode(key).byteLength} exceeds key length limit of 512.`);
 }
 
-const fatalDecoder = new TextDecoder("utf-8", { fatal: true });
+const fatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function checkCacheTtl(options: GetType | { type?: GetType; cacheTtl?: number } | undefined): void {
   if (typeof options !== "object" || options === null || options.cacheTtl === undefined) return;
@@ -126,7 +127,7 @@ export class KvStore {
     return this.db.query<Row, [string]>("select * from kv where key = ?").get(key);
   }
 
-  private write(key: string, value: Uint8Array | null, metadata: unknown, expirationNs: bigint | null, nowNs: bigint, writer: string): void {
+  private write(key: string, value: Uint8Array | null, metadata: string | null, expirationNs: bigint | null, nowNs: bigint, writer: string): void {
     const old = this.row(key);
     const live = old !== null && old.present === 1 && (old.expiration_ns === null || BigInt(old.expiration_ns) > nowNs);
     this.db
@@ -137,7 +138,7 @@ export class KvStore {
         key,
         value === null ? 0 : 1,
         value,
-        metadata === undefined || value === null ? null : JSON.stringify(metadata),
+        metadata,
         expirationNs === null ? null : expirationNs.toString(),
         nowNs.toString(),
         writer,
@@ -217,6 +218,9 @@ export class KvStore {
       },
       async put(key, value, options = {}) {
         checkKey(key);
+        // Read before anything is awaited: the options count as they are at the call.
+        const { expirationTtl, expiration: expirationAt, metadata: md } = options;
+        const metadata = md === undefined ? null : (JSON.stringify(md) ?? null);
         const bytes =
           typeof value === "string"
             ? encoder.encode(value)
@@ -230,27 +234,26 @@ export class KvStore {
         if (bytes === null) throw new TypeError("KV put() accepts only strings, ArrayBuffers, ArrayBufferViews, and ReadableStreams as values.");
         const nowS = Number(ctx.nowNs() / 1_000_000_000n);
         let expiration: number | null = null;
-        if (options.expirationTtl !== undefined) {
-          const ttl = Number(options.expirationTtl);
+        if (expirationTtl !== undefined) {
+          const ttl = Number(expirationTtl);
           if (!Number.isFinite(ttl) || !Number.isInteger(ttl) || ttl < 60) {
-            throw new Error(`KV PUT failed: 400 Invalid expiration_ttl of ${options.expirationTtl}. Expiration TTL must be at least 60.`);
+            throw new Error(`KV PUT failed: 400 Invalid expiration_ttl of ${expirationTtl}. Expiration TTL must be at least 60.`);
           }
           expiration = nowS + ttl;
-        } else if (options.expiration !== undefined) {
-          const exp = Number(options.expiration);
+        } else if (expirationAt !== undefined) {
+          const exp = Number(expirationAt);
           if (!Number.isFinite(exp) || !Number.isInteger(exp) || exp < nowS + 60) {
-            throw new Error(`KV PUT failed: 400 Invalid expiration of ${options.expiration}. Expiration times must be at least 60 seconds in the future.`);
+            throw new Error(`KV PUT failed: 400 Invalid expiration of ${expirationAt}. Expiration times must be at least 60 seconds in the future.`);
           }
           expiration = exp;
         }
-        const md = options.metadata;
-        if (md !== undefined && encoder.encode(JSON.stringify(md)).byteLength > 1024) throw new Error("KV PUT failed: 413 Metadata length exceeds limit of 1024 bytes.");
-        return ctx.io(label("put"), () => store.write(key, bytes, md, expiration === null ? null : BigInt(expiration) * 1_000_000_000n, ctx.nowNs(), ctx.node));
+        if (metadata !== null && encoder.encode(metadata).byteLength > 1024) throw new Error("KV PUT failed: 413 Metadata length exceeds limit of 1024 bytes.");
+        return ctx.io(label("put"), () => store.write(key, bytes, metadata, expiration === null ? null : BigInt(expiration) * 1_000_000_000n, ctx.nowNs(), ctx.node));
       },
       delete(key) {
         try {
           checkKey(key);
-          return ctx.io(label("delete"), () => store.write(key, null, undefined, null, ctx.nowNs(), ctx.node));
+          return ctx.io(label("delete"), () => store.write(key, null, null, null, ctx.nowNs(), ctx.node));
         } catch (err) {
           return Promise.reject(err);
         }

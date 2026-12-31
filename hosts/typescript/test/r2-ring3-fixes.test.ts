@@ -290,7 +290,7 @@ describe("Cluster #14: Network / FFI / Heap / Prototype / Symbol.for / env guard
               case "ws-proto":
                 return new (WebSocket.prototype.constructor as typeof WebSocket)("ws://127.0.0.1:1");
               case "ws-getproto":
-                return Object.getPrototypeOf(WebSocket) === Function.prototype;
+                return Object.getPrototypeOf(WebSocket) === EventTarget;
               case "ws-esm-default": {
                 const mod = await import("ws");
                 return new mod.default("ws://127.0.0.1:1");

@@ -11,7 +11,10 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import { effectHost } from "../../src/effect/index.ts";
+import { CLOSING, OPEN } from "../../src/js/ws.ts";
 import type { Message, SystemReply, TearEffectLayers } from "../../src/system/index.ts";
+import { HANDSHAKES, type realHandshakes } from "./fixtures/node/ws-protocols.ts";
+import { SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
 import { NODE, NODE_IMPORTS, T, URLS, json, msg, nodeImports, spawnNodeHost } from "./helpers.ts";
 
 const FIX = join(import.meta.dir, "fixtures", "node");
@@ -149,6 +152,18 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(await h.stderr).toBe("");
   });
 
+  test("fs.openAsBlob checks the file when it's called, as on real Node, under --schedule too", async () => {
+    const h = probes();
+    for (const schedules of [{}, { runtime: { strategy: "random" as const, seed: 1n } }]) {
+      okay(await h.open());
+      const r = okay(await h.send({ op: "act", node: "solo", nowNs: T, action: { probe: "blob open" }, schedules }));
+      expect(r.result).toEqual({ missing: "threw", changed: "NotReadableError" });
+      okay(await h.close());
+    }
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   test("--schedule keeps each port's messages and the immediates in order", async () => {
     const h = probes();
     const orders = new Set<string>();
@@ -239,6 +254,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(init.result).toEqual({
       initialBinaryType: realNode.initialBinaryType,
       earlyError: realNode.earlyError,
+      isWebSocket: true,
     });
     const openMsg = init.out[0] as Message;
     okay(await h.deliver({ conn: openMsg.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
@@ -259,13 +275,12 @@ describe("a js({ engine: \"node\" }) host process", () => {
       { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { text: "hi" } },
       { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([1, 2]).toString("base64") } },
       { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([3, 4]).toString("base64") } },
+      { conn: abOpen.conn, from: "solo", to: "server", kind: "ws-message", body: { bytes: Buffer.from([5]).toString("base64") } },
     ]);
-    expect(bufReply.out).toHaveLength(3);
+    expect(bufReply.out).toHaveLength(4);
     okay(await h2.deliver({ conn: abOpen.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([11, 12]).toString("base64") } }));
     okay(await h2.deliver({ conn: bufOpen.conn, from: "server", to: "solo", kind: "ws-message", body: { bytes: Buffer.from([13, 14]).toString("base64") } }));
     expect(okay(await h2.settle()).result).toEqual([
-      ["ab:blob-send", "TypeError"],
-      ["buf:blob-send", "TypeError"],
       ["ab:recv", "arraybuffer", [11, 12]],
       ["buf:recv", "buffer", [13, 14]],
     ]);
@@ -276,6 +291,323 @@ describe("a js({ engine: \"node\" }) host process", () => {
     await h2.exit();
   });
 
+  test("the global WebSocket's error event is Node's own, however the connection failed", async () => {
+    const native = Bun.spawnSync({
+      cmd: [
+        NODE,
+        "--no-warnings",
+        "--input-type=module",
+        "-e",
+        `
+          import { createHash } from "node:crypto";
+          import { createServer } from "node:net";
+          import { logFailure } from ${JSON.stringify(pathToFileURL(join(FIX, "ws-failure.ts")).href)};
+          const log = [];
+          const server = createServer((sock) => {
+            sock.on("error", () => {});
+            let head = "";
+            const onData = (chunk) => {
+              head += chunk.toString("latin1");
+              if (!head.includes("\\r\\n\\r\\n")) return;
+              sock.off("data", onData);
+              const [, path, key] = /^GET .(\\w+)[^]*sec-websocket-key: (\\S+)/i.exec(head);
+              if (path === "response") sock.end("HTTP/1.1 403 Forbidden\\r\\ncontent-length: 0\\r\\n\\r\\n");
+              if (path === "cut") sock.end();
+              if (path !== "lost") return;
+              const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+              sock.end("HTTP/1.1 101 Switching Protocols\\r\\nupgrade: websocket\\r\\nconnection: Upgrade\\r\\nsec-websocket-accept: " + accept + "\\r\\n\\r\\n");
+            };
+            sock.on("data", onData);
+          });
+          const listen = () => new Promise((done) => server.listen(0, "127.0.0.1", () => done("ws://127.0.0.1:" + server.address().port)));
+          const run = (what, socket) => new Promise((done) => {
+            logFailure(what, socket, log);
+            socket.addEventListener("close", done);
+            if (what === "closed") socket.close();
+          });
+          const url = await listen();
+          for (const what of ["response", "cut", "lost", "closed"]) await run(what, new WebSocket(url + "/" + what));
+          await new Promise((done) => server.close(done));
+          await run("refused", new WebSocket(url));
+          console.log(JSON.stringify(log));
+        `,
+      ],
+      timeout: 4_000,
+    });
+    if (!native.success) throw new Error(`Native Node WebSocket probe failed (${native.exitCode}): ${native.stderr.toString()}`);
+    const log = JSON.parse(native.stdout.toString()) as unknown[][];
+    const of = (what: string, from: unknown[]) => (from as unknown[][]).filter(([w]) => w === what);
+
+    const h = probes();
+    okay(await h.open());
+    const conns = okay(await h.act({ probe: "ws failures" })).out.map((m) => m.conn);
+    const from = { from: "server", to: "solo" };
+    okay(await h.deliver({ ...from, conn: conns[0]!, kind: "response", status: 403, headers: {}, body: { text: "" } }));
+    okay(await h.deliver({ ...from, conn: conns[1]!, kind: "reset", reason: "cut" }));
+    okay(await h.deliver({ ...from, conn: conns[2]!, kind: "reset", reason: "solo isn't serving", refused: true }));
+    okay(await h.deliver({ ...from, conn: conns[3]!, kind: "ws-accept", protocol: null }));
+    okay(await h.deliver({ ...from, conn: conns[3]!, kind: "reset", reason: "cut" }));
+    const seen = json(okay(await h.settle()).result) as unknown[];
+    for (const what of ["response", "cut", "refused", "lost", "closed"]) {
+      expect(of(what, seen)).toEqual(of(what, log));
+      const first = [true, true, 2];
+      const listener = what === "lost" ? [true, false, 0] : first; // behind a handler
+      // Node 24 and 26 give the same event for each, with an error that says nothing.
+      expect(of(what, seen)).toEqual([
+        ...(what === "lost" ? [[what, "onopen", first], [what, "open", listener], [what, "onerror", first]] : []),
+        [
+          what,
+          "ErrorEvent",
+          2,
+          "[object ErrorEvent]",
+          expect.anything(),
+          [],
+          true,
+          { message: "", filename: "", lineno: 0, colno: 0 },
+          { message: "", filename: "", lineno: 0, colno: 0, error: "undefined" },
+          [5, 0, -1, 5, 2147483648, 4294967295, 0].map((n) => [n, n]), // unlike on Bun, -1 stays -1
+          ["TypeError", "TypeError", "TypeError"],
+          [true, "TypeError", expect.arrayContaining(["message"])],
+          3,
+          listener,
+        ],
+        ...(what === "lost" ? [[what, "onclose", first]] : []),
+        [what, 1006, "", false, listener],
+      ]);
+    }
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("the global WebSocket reads its protocols and checks the server's answer as real Node does", async () => {
+    const script = `
+      import { realHandshakes } from ${JSON.stringify(pathToFileURL(join(FIX, "ws-protocols.ts")).href)};
+      console.log(JSON.stringify(await realHandshakes()));
+      process.exit(0);
+    `;
+    const native = Bun.spawnSync({ cmd: [NODE, "--no-warnings", "--input-type=module", "-e", script], timeout: 4_000 });
+    if (!native.success) throw new Error(`Native Node WebSocket probe failed (${native.exitCode}): ${native.stderr.toString()}`);
+    const real = JSON.parse(native.stdout.toString()) as Awaited<ReturnType<typeof realHandshakes>>;
+
+    const h = probes();
+    okay(await h.open());
+    const opens = okay(await h.act({ probe: "ws handshakes" })).out as Extract<Message, { kind: "ws-open" }>[];
+    const asked: Record<string, string> = {};
+    for (const { conn, url, protocols } of opens) {
+      const i = Number(new URL(url).pathname.slice(1));
+      asked[i] = protocols.join(", ");
+      okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: HANDSHAKES[i]![1] ?? null }));
+    }
+    const logs = json(okay(await h.settle()).result) as unknown[][];
+    for (const [i, [protocols]] of HANDSHAKES.entries()) {
+      const label = `${i} ${protocols}`;
+      expect({ label, asked: asked[i], log: logs[i] }).toEqual({ label, ...real[i] } as never);
+    }
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  test("an app's subclass of the global WebSocket is its own class, and a socket, as on real Node", async () => {
+    const h = probes();
+    okay(await h.open());
+    const [{ conn }] = okay(await h.act({ probe: "ws subclass" })).out as [Message];
+    const from = { conn, from: "server", to: "solo" };
+    okay(await h.deliver({ ...from, kind: "ws-accept", protocol: null }));
+    okay(await h.deliver({ ...from, kind: "ws-message", body: { text: "sub hi" } }));
+    okay(await h.deliver({ ...from, kind: "ws-close", code: 1000, reason: "bye" }));
+    expect(json(okay(await h.settle()).result)).toEqual(SUBCLASS_LOG);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  // What ws 8.23.4 and Node 22, 24 and 26 do over a real connection.
+  test("a Blob goes out in its place, and what follows it waits until it's read, as in ws and Node", async () => {
+    const h = probes();
+    okay(await h.open());
+    const opens = okay(await h.act({ probe: "ws blobs" })).out as Extract<Message, { kind: "ws-open" }>[];
+    let logged = 0;
+    /** What the node sent in a turn, and what the app logged. */
+    const seen = async (r: SystemReply) => {
+      const sent = okay(r).out.map((m) => {
+        const { kind, body, code, reason } = m as { kind: string; body?: { text?: string; bytes?: string }; code?: number; reason?: string };
+        if (body !== undefined) return `${kind} ${body.text ?? `<${Buffer.from(body.bytes!, "base64")}>`}`;
+        return kind === "ws-close" || kind === "reset" ? `${kind} ${code ?? ""} ${reason}` : kind;
+      });
+      const log = (json(okay(await h.settle()).result) as unknown[][]).slice(logged);
+      logged += log.length;
+      return { sent, log };
+    };
+    /** Opens the connection the app made to `path`. */
+    const accept = async (path: string) => {
+      const { conn } = opens.find((m) => decodeURI(new URL(m.url).pathname) === `/${path}`)!;
+      return seen(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+    };
+    const inOrder = ["ws-message <1>", "ws-message 2", "ws-ping <3>", "ws-message 4", "ws-pong <5>", "ws-close 4000 bye"];
+    const callbacks = [
+      ["state", 2],
+      ["late", "WebSocket is not open: readyState 2 (CLOSING)"],
+      ...["blob", "text", "ping", "blob as text", "pong"].map((what) => [what, "sent"]),
+    ];
+    expect(await accept("order")).toEqual({ sent: inOrder, log: callbacks });
+    expect(await seen(await h.deliver({ conn: "c/0", from: "c", to: "solo", kind: "ws-open", url: "ws://solo.tear.test/blobs", protocols: [] }))).toEqual({
+      sent: ["ws-accept", ...inOrder],
+      log: callbacks,
+    });
+    const gone = "The socket was closed while the blob was being read";
+    expect(await accept("terminated")).toEqual({ sent: ["reset  terminated"], log: [["blob", gone], ["text", gone], ["close", 1006]] });
+    const unread = "The blob could not be read";
+    expect(await accept("changed")).toEqual({ sent: ["reset  terminated"], log: [["file", unread], ["text", unread], ["error", unread], ["close", 1006]] });
+    expect(await accept("too long")).toEqual({ sent: [], log: [["RangeError: The data size must not be greater than 125 bytes"]] });
+    expect(await accept("slow terminated")).toEqual({ sent: ["reset  terminated"], log: [["slow", gone], ["queued", gone], ["close", 1006]] });
+    const tooLong = "The data size must not be greater than 125 bytes";
+    expect(await accept("liar ping")).toEqual({ sent: ["reset  terminated"], log: [["liar", tooLong], ["error", tooLong], ["close", 1006]] });
+    expect(await accept("global")).toEqual({ sent: ["ws-message <1>", "ws-message 2"], log: [] });
+    // Node writes the close frame ahead of a Blob it's still reading, so the peer never gets the rest.
+    expect(await accept("global closed")).toEqual({ sent: ["ws-message 0", "ws-close 4000 bye"], log: [] });
+    expect(await accept("global slow closed")).toEqual({ sent: ["ws-close 1000 bye"], log: [] });
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  // What ws 8.23.4 does over a real connection, on Node 22, 24 and 26.
+  test("nothing goes out after a Blob that can't be read, whatever its callbacks and error listeners do, as in ws", async () => {
+    const h = probes();
+    okay(await h.open());
+    const opens = okay(await h.act({ probe: "ws unreadable blobs" })).out as Extract<Message, { kind: "ws-open" }>[];
+    const connOf = (path: string) => opens.find((m) => new URL(m.url).pathname === `/${path}`)!.conn;
+    let logged = 0;
+    const seen = async (r: SystemReply) => {
+      const log = (json(okay(await h.settle()).result) as unknown[][]).slice(logged);
+      logged += log.length;
+      return {
+        sent: r.out.filter((m) => m.kind !== "ws-accept").map((m) => ("body" in m ? `${m.kind} ${Buffer.from((m.body as { bytes: string }).bytes, "base64")}` : m.kind)),
+        log,
+        failed: r.ok ? null : r.error.message,
+      };
+    };
+    const unread = "The blob could not be read";
+    const closing = "WebSocket is not open: readyState 2 (CLOSING)";
+    const [error, close] = [["error", unread, CLOSING], ["close", 1006]];
+    const cases: [path: string, sent: string[], log: unknown[][], failed: string | null][] = [
+      ["callback-sends", ["reset"], [["bad", unread, OPEN], ["after", unread, OPEN], error, close], null],
+      ["queued-callbacks-send", ["ws-message 1", "reset"], [["good", "sent", OPEN], ...["bad", "queued", "after", "ping"].map((what) => [what, unread, OPEN]), error, close], null],
+      ["callback-closes", ["reset"], [["bad", unread, OPEN], error, close], null],
+      ["callback-retries-later", ["reset"], [["bad", unread, OPEN], error, ["retry", closing, CLOSING], close], null],
+      // An error thrown fails the turn. In a callback, it stops there, as in ws. In a listener, the socket has ended.
+      ["callback-throws", [], [["bad", unread, OPEN]], "callback threw"],
+      ["listener-sends", ["reset"], [error, ["late", closing, CLOSING], close], null],
+      ["listener-throws", ["reset"], [["bad", unread, OPEN], ["after", unread, OPEN], error, close], "listener threw"],
+      ["no-listener", ["reset"], [close], unread],
+    ];
+    for (const [path, sent, log, failed] of cases) {
+      const expected = { sent, log, failed: failed === null ? null : expect.stringContaining(failed) };
+      expect({ path, ...(await seen(await h.deliver({ conn: connOf(path), from: "server", to: "solo", kind: "ws-accept", protocol: null }))) }).toEqual({ path, ...expected });
+      const open = { conn: `c/${path}`, from: "c", to: "solo", kind: "ws-open", url: `ws://solo.tear.test/${path}`, protocols: [] } as const;
+      expect({ path, ...(await seen(await h.deliver(open))) }).toEqual({ path, ...expected });
+    }
+
+    // Node's global WebSocket sends nothing more either, but its close frame.
+    const conn = connOf("global");
+    expect(await seen(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }))).toMatchObject({ sent: [], failed: expect.stringContaining(unread) });
+    const say = (text: string) => h.deliver({ conn, from: "server", to: "solo", kind: "ws-message", body: { text } });
+    expect(okay(await say("more")).out).toEqual([]);
+    expect(okay(await say("close")).out.map((m) => m.kind)).toEqual(["ws-close"]);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  // What Node 24.20.0 and 26.12.1 do over a real connection.
+  test("Node's global WebSocket reads a Blob when it's sent, and reports one it can't read once, as on real Node", async () => {
+    const h = probes();
+    okay(await h.open());
+    const opens = okay(await h.act({ probe: "global unreadable blobs" })).out as Extract<Message, { kind: "ws-open" }>[];
+    /** What goes out at each of a socket's steps, and the Blob whose error fails that turn. */
+    const cases: Record<string, [sent: string[], unread: string | null][]> = {
+      queued: [[["0", "1"], "a"]],
+      later: [[[], "b"], [[], null], [[], null], [[], null], [["ws-close"], null]],
+      "more blobs": [[[], "c"], [[], "d"], [[], null], [[], "e"]],
+      closed: [[["ws-close"], "f"]],
+      "closed first": [[["ws-close"], null], [[], "held"]],
+      "as passed": [[["0", "1", "3"], null]],
+      "close in toString": [[["ws-close"], "h"]],
+      "close in blob": [[["ws-close"], null]],
+    };
+    for (const [name, steps] of Object.entries(cases)) {
+      const { conn } = opens.find((m) => decodeURI(new URL(m.url).pathname) === `/${name}`)!;
+      okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+      for (const [i, [sent, unread]] of steps.entries()) {
+        const r = await h.act({ probe: name });
+        const out = r.out.map((m) => {
+          const { kind, body } = m as { kind: string; body?: { text?: string; bytes?: string } };
+          return body === undefined ? kind : (body.text ?? Buffer.from(body.bytes!, "base64").toString());
+        });
+        const failed = r.ok ? null : r.error.message.split("\n")[0];
+        expect({ name, i, out, failed }).toEqual({ name, i, out: sent, failed: unread && expect.stringContaining(`can't read ${unread}`) });
+      }
+    }
+    expect(okay(await h.settle()).result).toEqual(["a", "b", "c", "d", "e", "f", "held", "g", "h", "converted while closing", "i"]);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
+  for (const socket of ["ws", "global"] as const) {
+    for (const how of ["resolve", "reject"] as const) {
+      test(`a Blob sent on a ${socket} socket whose read ${how}s after its trial ended doesn't reach the next one`, async () => {
+        const h = nodeHost(join(FIX, "late-read-host.ts"));
+        const early = async (r: Promise<SystemReply>, expected = "ended early") =>
+          expect(await r).toMatchObject({ ok: false, error: { message: expect.stringContaining(expected) } });
+        for (const peerEnd of ["close", "reset", null] as const) {
+          for (const atClose of [how, null]) {
+            okay(await h.open());
+            const { conn } = okay(await h.act({ socket, atClose })).out[0]!;
+            await early(h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+            if (peerEnd === "close") {
+              await early(
+                h.deliver({ conn, from: "server", to: "solo", kind: "ws-close", code: 1000, reason: "" }),
+                socket === "ws" ? "The socket was closed while the blob was being read" : "ended early",
+              );
+            } else if (peerEnd === "reset") {
+              await early(
+                h.deliver({ conn, from: "server", to: "solo", kind: "reset", reason: "cut" }),
+                socket === "ws" ? "The socket was closed while the blob was being read" : "ended early",
+              );
+            }
+            okay(await h.close());
+            expect(okay(await h.open()).out).toEqual([]);
+            expect(okay(await h.act({ settle: how })).out).toEqual([]);
+            okay(await h.close());
+          }
+        }
+        expect(await h.exit()).toBe(0);
+        expect(await h.stderr).toBe("");
+      });
+    }
+  }
+
+  test("two sockets' file Blobs go out in the order of the calls, whichever read ends first, --schedule included", async () => {
+    const h = probes();
+    const reads = new Set<string>();
+    for (let seed = 1n; seed <= 12n; seed++) {
+      okay(await h.open());
+      const [a, b] = okay(await h.act({ probe: "ws file blobs" })).out as [Message, Message];
+      okay(await h.deliver({ conn: a.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
+      const accepted = { conn: b.conn, from: "server", to: "solo", kind: "ws-accept", protocol: null } as const;
+      const r = okay(await h.send({ op: "turn", node: "solo", nowNs: T, deliver: { ...accepted, seq: 100n } as never, schedules: { runtime: { strategy: "random", seed } } }));
+      expect(r.out.map((m) => [m.conn, Buffer.from((m as { body: { bytes: string } }).body.bytes, "base64").length])).toEqual([[a.conn, 500_000], [b.conn, 5]]);
+      reads.add(JSON.stringify(okay(await h.settle()).result));
+      okay(await h.close());
+    }
+    expect(reads.size).toBe(2);
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   test("ws client and server API on Node match ws: DOM events, nodebuffer default, Error on early send, and IncomingMessage", async () => {
     const h = probes();
     okay(await h.open());
@@ -283,6 +615,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(init.result).toEqual({
       binaryType: "nodebuffer",
       earlyError: "false:Error:WebSocket is not open: readyState 0 (CONNECTING)",
+      url: "ws://server.tear.test/api",
     });
     const conn = init.out[0]!.conn;
     okay(await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }));
@@ -807,7 +1140,7 @@ console.log(JSON.stringify(out));
 });
 
 describe("an Effect HTTP server on Node under pure effectHost()", () => {
-  function httpEffectHost(mixed = false) {
+  function httpEffectHost({ mixed = false, setup = "" } = {}) {
     const dir = outside();
     const src = join(import.meta.dir, "..", "..", "src");
     writeFileSync(
@@ -815,10 +1148,12 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
       [
         'import { Blob as NodeBlob } from "node:buffer";',
         'import { openAsBlob, writeFileSync } from "node:fs";',
+        'import { createContext } from "node:vm";',
         'import { Effect, Layer } from "effect";',
         'import { HttpRouter, HttpServerResponse } from "effect/http";',
         `import { effect, effectHost } from ${JSON.stringify(pathToFileURL(join(src, "effect", "index.ts")).href)};`,
         "const log: string[] = [];",
+        setup,
         'writeFileSync("big.txt", "x".repeat(1_000_000));',
         "const blob = (use: (b: Blob) => BodyInit) => Effect.promise(async () => HttpServerResponse.raw(new Response(use(await openAsBlob(\"big.txt\")))));",
         "const form = (b: Blob) => {",
@@ -826,6 +1161,7 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
         '  data.append("file", b);',
         "  return data;",
         "};",
+        'const evalWeak = new Function("return new WeakRef({})\\n//# sourceURL=node:internal/deps/undici/app.js");',
         "const Routes = Layer.mergeAll(",
         '  HttpRouter.add("GET", "/plain", HttpServerResponse.text("hi")),',
         '  HttpRouter.add("GET", "/blob", blob((b) => b)),',
@@ -841,6 +1177,10 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
         '  HttpRouter.add("GET", "/slice-constructor", blob((b) => new (b.slice(1).constructor as typeof Blob)([b]))),',
         '  HttpRouter.add("GET", "/hang", Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => void log.push("interrupted"))))),',
         '  HttpRouter.add("GET", "/weak", Effect.sync(() => HttpServerResponse.text(typeof new WeakRef({}).deref()))),',
+        '  HttpRouter.add("GET", "/weak-eval", Effect.sync(() => HttpServerResponse.text(typeof evalWeak()))),',
+        '  HttpRouter.add("GET", "/alloc", Effect.sync(() => HttpServerResponse.text(typeof Buffer.allocUnsafe(8)))),',
+        '  HttpRouter.add("GET", "/vm", Effect.sync(() => HttpServerResponse.text(typeof createContext({})))),',
+        '  HttpRouter.add("GET", "/binding", Effect.sync(() => HttpServerResponse.text(typeof (process as any).binding("buffer").createUnsafeArrayBuffer(8)))),',
         ");",
         "const App = HttpRouter.serve(Routes, { disableLogger: true, disableListenLog: true });",
         "await effectHost({",
@@ -882,7 +1222,7 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
   for (const path of ["/clone", "/clone-nested", "/constructor", "/slice-constructor", "/form"]) {
     test(`answers a copy of a file's Blob whole: ${path}`, async () => {
       // Pure `effect()` refuses the random boundary of a `FormData` body.
-      const h = httpEffectHost(path === "/form");
+      const h = httpEffectHost({ mixed: path === "/form" });
       okay(await h.open());
       const { out } = okay(await h.deliver(get("c1", path)));
       expect(out.map((m) => m.kind)).toEqual(["response"]);
@@ -902,12 +1242,49 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
     expect(await h.exit()).toBe(0);
   }, 30_000);
 
+  for (const setup of [
+    "Error.stackTraceLimit = 0;",
+    "Object.defineProperty(Error, 'stackTraceLimit', { value: 3, writable: false, configurable: false });",
+    "Error.prepareStackTrace = (_err, sites) => sites;",
+    "Error.prepareStackTrace = (err) => String(err);",
+  ]) {
+    test(`answers requests and still reports escapes when the app sets ${setup}`, async () => {
+      const h = httpEffectHost({ setup });
+      okay(await h.open());
+      expect(okay(await h.deliver(get("c1", "/plain"))).out).toMatchObject([{ kind: "response", status: 200, body: { text: "hi" } }]);
+      expect(okay(await h.deliver(get("c2", "/hang"))).out).toEqual([]);
+      okay(await h.deliver(msg.reset("c2", "client", "solo")));
+      expect(okay(await h.settle()).result).toEqual(["interrupted"]);
+      const escapes = { "/weak": "new WeakRef()", "/alloc": "Buffer.allocUnsafe()", "/vm": "node:vm createContext()", "/binding": "process.binding('buffer')" };
+      for (const [path, api] of Object.entries(escapes)) {
+        const r = await h.deliver(get(`c${path}`, path));
+        expect(r.ok, path).toBe(false);
+        if (!r.ok) {
+          expect(r.error.message).toStartWith(api);
+          expect(r.error.message).toMatch(/called directly at .*host\.ts:/);
+        }
+      }
+      await h.close();
+      expect(await h.exit()).toBe(0);
+    }, 30_000);
+  }
+
   test("still watches the app's own WeakRef", async () => {
     const h = httpEffectHost();
     okay(await h.open());
     const r = await h.deliver(get("c1", "/weak"));
     expect(r.ok).toBe(false);
     if (!r.ok) expect(r.error.message).toMatch(/^new WeakRef\(\) called directly at .*host\.ts:/);
+    await h.close();
+    expect(await h.exit()).toBe(0);
+  }, 30_000);
+
+  test("still watches a WeakRef in the app's evaluated code that names itself after undici", async () => {
+    const h = httpEffectHost();
+    okay(await h.open());
+    const r = await h.deliver(get("c1", "/weak-eval"));
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error.message).toStartWith("new WeakRef() called directly at ");
     await h.close();
     expect(await h.exit()).toBe(0);
   }, 30_000);

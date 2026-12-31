@@ -6,11 +6,19 @@ type Answer = ((this: unknown, req: Request, server: unknown) => unknown) | fals
 export interface BunRoute {
   /** The path's parts: fixed, `:name`, or a last `*`. */
   readonly parts: readonly string[];
-  /** `null`: any method but HEAD, which has routes of its own. */
+  /** `null`: any method. */
   readonly method: string | null;
   readonly answer: Answer;
-  /** Where Bun tries it: of the routes that match, the lowest goes first, and the last one set wins a tie. */
+  /** The path as Bun tells it from others: without the names of its parameters, but with that of its `*`. */
+  readonly place: string;
+  /** The most specific path goes first, and then the one Bun sets first. */
   readonly rank: string;
+  /** Whether Bun routes WebSocket upgrades through this entry. */
+  readonly upgrade?: boolean;
+  /** Whether this entry applies only to WebSocket upgrades (Bun's `/*` upgrade fallback when `/*` is a `Response`). */
+  readonly upgradeOnly?: boolean;
+  /** Normalized tail after a non-final `*` that reserves `place` in Bun's router without answering itself. */
+  readonly hold?: string;
 }
 
 interface CookieMap extends Iterable<string[]> {
@@ -26,16 +34,22 @@ const bun = () => (globalThis as unknown as { Bun: BunApi }).Bun;
 
 const METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"];
 
-/** The table in the order Bun tries it. A route tear can't serve (an HTML bundle, a file) throws `refuse(path)`. */
+/** The table by `rank`. A route tear can't serve (an HTML bundle, a file) throws `refuse(path)`. */
 export function bunRoutes(table: object, refuse: (path: string) => Error): BunRoute[] {
   const routes: BunRoute[] = [];
-  const add = (parts: string[], method: string | null, answer: Answer, value: unknown, any = 0) => {
-    // Part by part, a fixed one goes before a parameter, and that before `*`. Then a route for one
-    // method goes before one for any, and a `Response` before `false`, before a handler. For HEAD,
-    // those two swap.
-    const path = parts.map((p) => (p.startsWith("*") ? 2 : p.startsWith(":") ? 1 : 0)).join("");
-    const kind = value instanceof Response ? 0 : value === false ? 1 : 2;
-    routes.push({ parts, method, answer, rank: `${path} ${method === "HEAD" ? `${kind}${any}` : `${any}${kind}`}` });
+  let hasRootHttp = false;
+  let hasRootUpgrade = false;
+  const add = (parts: string[], method: string | null, answer: Answer, value: unknown) => {
+    // Part by part, a fixed one goes before a parameter, and that before `*`. Of the same shape, Bun
+    // sets the handlers first, then each `false`, then each `Response`. A `*` before the last part
+    // never matches, but still reserves its wildcard node in Bun's router.
+    const star = parts.findIndex((p, i) => i < parts.length - 1 && p.startsWith("*"));
+    const hold = star !== -1 ? parts.slice(star + 1).map((p) => (p.startsWith(":") ? ":" : p)).join("/") : undefined;
+    const effective = hold !== undefined ? parts.slice(0, star + 1) : parts;
+    const path = effective.map((p) => (p.startsWith("*") ? 2 : p.startsWith(":") ? 1 : 0)).join("");
+    const kind = value instanceof Response ? 2 : value === false ? 1 : 0;
+    const place = effective.map((p) => (p.startsWith(":") ? ":" : p)).join("/");
+    routes.push({ parts: effective, method, answer, place, rank: `${path} ${kind}`, upgrade: kind === 0, hold });
   };
   for (const [path, value] of Object.entries(table) as [string, unknown][]) {
     if (value === undefined) continue;
@@ -44,12 +58,17 @@ export function bunRoutes(table: object, refuse: (path: string) => Error): BunRo
     const parts = path.slice(1).split("/");
     const answer = answerOf(value);
     if (answer !== undefined) {
-      add(parts, null, answer, value, 1);
-      add(parts, "HEAD", answer, value, 1);
+      // All but a handler get a route for HEAD too. For any method, `"/*": false` is Bun's own `/*` fallback, set last.
+      if (typeof value !== "function") add(parts, "HEAD", answer, value);
+      if (path === "/*" && value !== false) {
+        hasRootHttp = true;
+        if (typeof value === "function") hasRootUpgrade = true;
+      }
+      if (path !== "/*" || value !== false) add(parts, null, answer, value);
       continue;
     }
     const byMethod = (value ?? {}) as Record<string, unknown>;
-    const methods = METHODS.filter((method) => method in Object(value));
+    const methods = typeof value === "object" && value !== null ? METHODS.filter((method) => Object.hasOwn(value, method)) : [];
     if (methods.length === 0) throw refuse(path);
     for (const method of methods) {
       const value = byMethod[method];
@@ -58,10 +77,21 @@ export function bunRoutes(table: object, refuse: (path: string) => Error): BunRo
       // Bun skips a method set to anything else.
       if (!answer) continue;
       add(parts, method, answer, value);
-      if (method === "GET" && !answerOf(byMethod["HEAD"])) add(parts, "HEAD", answer, value);
+      if (method === "GET" && (!Object.hasOwn(byMethod, "HEAD") || !answerOf(byMethod["HEAD"]))) add(parts, "HEAD", answer, value);
     }
   }
-  return routes.reverse().sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0));
+  if (!hasRootHttp || !hasRootUpgrade) {
+    routes.push({
+      parts: ["*"],
+      method: null,
+      answer: false,
+      place: "*",
+      rank: "2 3",
+      upgrade: !hasRootUpgrade,
+      upgradeOnly: hasRootHttp,
+    });
+  }
+  return routes.sort((a, b) => (a.rank < b.rank ? -1 : a.rank > b.rank ? 1 : 0));
 }
 
 function answerOf(value: unknown): Answer | undefined {
@@ -95,17 +125,30 @@ function hasTag(header: string | null, etag: string | null): boolean {
   return (header.match(/(?:"[^"]*(?:"|$)|[^",])+/g) ?? []).map(bare).includes(bare(etag));
 }
 
-/** The answer of the first route that matches `req`, which gets its `params` and `cookies`; `false` if none does. */
-export function matchRoute(routes: readonly BunRoute[], req: Request): Answer {
+/** The answer of the route Bun picks for `req`, which gets its `params` and `cookies`; `false` if none matches. */
+export function matchRoute(routes: readonly BunRoute[], req: Request, upgrade = false): Answer {
   const path = new URL(req.url).pathname.slice(1).split("/");
-  for (const { parts, method, answer } of routes) {
-    if (method === null ? req.method === "HEAD" : method !== req.method) continue;
-    const params = paramsOf(parts, path);
-    if (params === null) continue;
-    if (answer !== false) bunRequest(req, params);
-    return answer;
+  // Bun keeps a route for each method and one for any at each place, and asks the first place. Setting
+  // one again replaces it, and moves the place to the end if it has no other route or child node.
+  // WebSocket upgrades share one slot for GET and any-method handlers, skipping Responses and `false`.
+  const places = new Map<string, Map<string | null, BunRoute | null>>();
+  for (const route of routes) {
+    if (upgrade ? !route.upgrade : route.upgradeOnly) continue;
+    if ((route.method !== null && route.method !== req.method) || paramsOf(route.parts, path) === null) continue;
+    const place = places.get(route.place) ?? new Map<string | null, BunRoute | null>();
+    const method = upgrade ? null : route.method;
+    const slot = route.hold !== undefined ? `${method ?? ""}/${route.hold}` : method;
+    if (place.delete(slot) && place.size === 0) places.delete(route.place);
+    places.set(route.place, place.set(slot, route.hold !== undefined ? null : route));
   }
-  return false;
+  let route: BunRoute | null | undefined;
+  for (const place of places.values()) {
+    route = upgrade ? place.get(null) : (place.get(req.method) ?? place.get(null));
+    if (route) break;
+  }
+  if (!route?.answer) return false;
+  bunRequest(req, paramsOf(route.parts, path)!);
+  return route.answer;
 }
 
 function paramsOf(parts: readonly string[], path: readonly string[]): Record<string, string> | null {

@@ -50,6 +50,26 @@ test("boot-only recordings show their messages and Trace", async () => {
   expect(detail).toContain("b → a");
 });
 
+test("a failure card shows where the error was thrown", async () => {
+  const failure = (stack?: string) => ({ status: "fail", steps: [], failure: { kind: { kind: "error", phase: "describe", message: "boom", stack } } });
+  let doc = await player(failure("  at <anonymous> (app/test.ts:4:7)\n  at run (app/test.ts:9:3)"));
+  let card = doc.querySelector(".fail-card")!;
+  expect(card.querySelector("p")!.textContent).toBe("boom");
+  const stack = card.querySelector("pre")!;
+  expect(stack.textContent).toBe("at <anonymous> (app/test.ts:4:7)\nat run (app/test.ts:9:3)");
+  // A long stack scrolls in place, so it doesn't push the rest of the panel down, and stays keyboard-focusable.
+  const style = w.getComputedStyle(stack);
+  expect([style.maxHeight, style.overflow]).toEqual(["360px", "auto"]);
+  expect([stack.getAttribute("tabindex"), stack.getAttribute("role"), stack.getAttribute("aria-label")]).toEqual(["0", "region", "Stack trace"]);
+  (stack as HTMLElement).focus();
+  expect(doc.activeElement).toBe(stack);
+  await w.happyDOM.close();
+  doc = await player(failure());
+  card = doc.querySelector(".fail-card")!;
+  expect(card.querySelector("p")!.textContent).toBe("boom");
+  expect(card.querySelector("pre")).toBeNull();
+});
+
 for (const [manifest, step] of [
   [{ hosts: ["app"], steps: [{ index: 0, timers: { worker: 2 } }] }, "0"],
   [{ steps: [], boot: { timers: { worker: 2 } } }, "-1"],

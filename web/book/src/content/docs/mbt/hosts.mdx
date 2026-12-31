@@ -61,7 +61,7 @@ export default test<Act, Ref, { store: typeof uploadHost }>({
 
 The app is live at `w.apps.<name>` for `choices` and `check` to read. The host's `ctx` carries `seed`, `bug`, `services` (base URLs), `dataDir`, `sharedDir`, `recordDir` and, for a virtual clock, `clock`.
 
-A local host's `open` is the only place its app is made. Every trial opens a fresh app; `close` runs at the end of each.
+A local host's `open` is the only place its app is made. Every trial opens a fresh app; `close` runs at the end of each. If a host spawns child processes or creates temporary directories, clear any stale ones in `open()` as well: a crash or a forced kill after a timeout can always skip `close()`.
 
 ## Process hosts
 
@@ -72,7 +72,7 @@ A process host starts one process per host, imports the test file there and serv
 | `js({ main, start?, env?, act?, observe?, spawn?, … })` | Plain Bun or Node apps: `fetch` and `Bun.serve` through the switch, one node. |
 | `effectHost({ layer, act, observe, env?, … })` | Effect apps, on tear's runtime and scheduler. |
 | `browser({ build, act, observe, … })` | A page in headless Chromium, one node. |
-| `cloudflare({ wrangler, durableObjects?, … })` | A Worker and its Durable Objects from `wrangler.toml`. |
+| `cloudflare({ wrangler, durableObjects?, … })` | A Worker and its Durable Objects from `wrangler.toml`, `wrangler.jsonc` or `wrangler.json`. |
 
 Their options are in [Adapters](/tear-docs/mbt/adapters/), [Browser apps](/tear-docs/mbt/browser/) and [Cloudflare](/tear-docs/mbt/cloudflare/). In a test they are values in `hosts`:
 

@@ -1,4 +1,4 @@
-import { type FailureOrigin } from "./context.ts";
+import { type FailureOrigin, causeOptions } from "./context.ts";
 
 /** The health checks a property may turn off (§8.2); the other three always fail the run. */
 export type SuppressibleHealthCheckCode = "FilterTooMuch" | "DataTooLarge" | "TooSlow";
@@ -270,7 +270,7 @@ export class PropertyFailureError extends Error {
   public readonly minimalArgs: readonly unknown[];
 
   constructor(origin: FailureOrigin, details: FailureReportDetails, cause?: unknown) {
-    super(formatFailureReport(details), cause !== undefined ? { cause } : undefined);
+    super(formatFailureReport(details), causeOptions(cause));
     this.name = "PropertyFailureError";
     this.origin = origin;
     this.details = details;
@@ -287,7 +287,7 @@ export class HealthCheckError extends Error {
   public readonly token: string | null;
 
   constructor(code: HealthCheckCode, details: FailureReportDetails, cause?: unknown) {
-    super(formatFailureReport(details), cause !== undefined ? { cause } : undefined);
+    super(formatFailureReport(details), causeOptions(cause));
     this.name = "HealthCheckError";
     this.code = code;
     this.details = details;

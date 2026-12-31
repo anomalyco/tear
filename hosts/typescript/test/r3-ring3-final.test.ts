@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import * as vm from "node:vm";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { Database } from "bun:sqlite";
@@ -98,6 +99,195 @@ describe("Round-3 Ring-3 final fixes", () => {
     } finally {
       rtWatch.uninstall();
     }
+  });
+
+  test("an escape the app swallows still fails the run when Error.prepareStackTrace returns call sites or throws", async () => {
+    const { prepareStackTrace } = Error;
+    const cases: Array<[string, (...args: unknown[]) => unknown]> = [
+      ["returns call sites", (_err, sites) => sites],
+      ["returns a throwing toString", () => ({ toString() { throw new Error("stack tostring boom"); } })],
+      ["throws directly", () => { throw new Error("prepare boom"); }],
+    ];
+    const rt = effect();
+    rt.install(7n, createVirtualClock(T0));
+    try {
+      for (const [_label, fn] of cases) {
+        const swallow = (read: () => unknown) => () => {
+          (Error as unknown as { prepareStackTrace?: unknown }).prepareStackTrace = fn;
+          try {
+            read();
+          } catch {
+            // The escape is recorded anyway.
+          } finally {
+            Error.prepareStackTrace = prepareStackTrace;
+          }
+        };
+        await expect(rt.run("app", swallow(() => Date.now()), T0)).rejects.toThrow("Date.now() called directly");
+        await expect(rt.run("app", swallow(() => Bun.allocUnsafe(16)), T0)).rejects.toThrow("Bun.allocUnsafe() called directly");
+      }
+    } finally {
+      Error.prepareStackTrace = prepareStackTrace;
+      rt.uninstall();
+    }
+  });
+
+  test("runtime-internal Buffer.allocUnsafe still passes when Error.prepareStackTrace returns call sites or stackTraceLimit is 0", async () => {
+    const { prepareStackTrace, stackTraceLimit } = Error;
+    const internalAlloc = new vm.Script("Buffer.allocUnsafe(8).byteLength", { filename: "node:internal/test" });
+    const rt = effect();
+    rt.install(7n, createVirtualClock(T0));
+    try {
+      Error.prepareStackTrace = (_err, sites) => sites;
+      const r1 = await rt.run("app", () => internalAlloc.runInThisContext(), T0);
+      expect(r1.done).toBe(true);
+      if (r1.done) expect(r1.value).toBe(8);
+
+      Error.prepareStackTrace = prepareStackTrace;
+      Error.stackTraceLimit = 0;
+      const r2 = await rt.run("app", () => internalAlloc.runInThisContext(), T0);
+      expect(r2.done).toBe(true);
+      if (r2.done) expect(r2.value).toBe(8);
+    } finally {
+      Error.prepareStackTrace = prepareStackTrace;
+      Error.stackTraceLimit = stackTraceLimit;
+      rt.uninstall();
+    }
+  });
+
+  test("Bun watch mode refuses WeakRef even when evaluated code names itself after undici", async () => {
+    const rt = effect();
+    rt.install(7n, createVirtualClock(T0));
+    try {
+      const fn = new Function("return new WeakRef({})\n//# sourceURL=node:internal/deps/undici/app.js");
+      await expect(rt.run("app", () => fn(), T0)).rejects.toThrow("new WeakRef() called directly");
+      await expect(
+        rt.run("app", () => eval("new WeakRef({})\n//# sourceURL=node:internal/deps/undici/app.js"), T0),
+      ).rejects.toThrow("new WeakRef() called directly");
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("frozen Error and throwing prepareStackTrace setters stay safe on Node and Bun", () => {
+    const frozenCode = `
+import * as vm from "node:vm";
+import { builtins } from "./src/builtins/index.ts";
+import { createVirtualClock } from "./src/system/contract.ts";
+
+const T0 = 1_767_225_600_000_000_000n;
+const rt = builtins();
+rt.install(7n, createVirtualClock(T0));
+Object.freeze(Error);
+const undiciTimer = new vm.Script("setTimeout(() => {}, 1)", { filename: "node:internal/deps/undici/undici" });
+await rt.run("app", () => undiciTimer.runInThisContext(), T0);
+console.log(JSON.stringify({ pending: rt.pendingTimers("app").length }));
+`;
+    const nodeFrozen = runNodeScript(frozenCode);
+    expect(nodeFrozen.status, nodeFrozen.stderr).toBe(0);
+    expect(JSON.parse(nodeFrozen.stdout.trim())).toEqual({ pending: 0 });
+
+    const bunFrozen = spawnSync(process.execPath, ["-e", frozenCode], { cwd: HOST_ROOT, encoding: "utf8", timeout: 15_000 });
+    expect(bunFrozen.status, bunFrozen.stderr).toBe(0);
+    expect(JSON.parse(bunFrozen.stdout.trim())).toEqual({ pending: 0 });
+
+    const lockedLimitCode = `
+import * as vm from "node:vm";
+import { builtins } from "./src/builtins/index.ts";
+import { createVirtualClock } from "./src/system/contract.ts";
+
+const T0 = 1_767_225_600_000_000_000n;
+const rt = builtins();
+rt.install(7n, createVirtualClock(T0));
+Object.defineProperty(Error, "stackTraceLimit", { value: 3, writable: false, configurable: false });
+const undiciTimer = new vm.Script("setTimeout(() => {}, 1)", { filename: "node:internal/deps/undici/undici" });
+await rt.run("app", () => undiciTimer.runInThisContext(), T0);
+console.log(JSON.stringify({ pending: rt.pendingTimers("app").length }));
+`;
+    const nodeLocked = runNodeScript(lockedLimitCode);
+    expect(nodeLocked.status, nodeLocked.stderr).toBe(0);
+    expect(JSON.parse(nodeLocked.stdout.trim())).toEqual({ pending: 0 });
+
+    const bunLocked = spawnSync(process.execPath, ["-e", lockedLimitCode], { cwd: HOST_ROOT, encoding: "utf8", timeout: 15_000 });
+    expect(bunLocked.status, bunLocked.stderr).toBe(0);
+    expect(JSON.parse(bunLocked.stdout.trim())).toEqual({ pending: 0 });
+
+    const setterCode = (configurable: boolean) => `
+import * as vm from "node:vm";
+import { builtins } from "./src/builtins/index.ts";
+import { effect } from "./src/effect/system/index.ts";
+import { createVirtualClock } from "./src/system/contract.ts";
+
+const T0 = 1_767_225_600_000_000_000n;
+const setter = () => { throw new Error("prepare setter boom"); };
+const rt = builtins();
+rt.install(7n, createVirtualClock(T0));
+Error.stackTraceLimit = 3;
+Object.defineProperty(Error, "prepareStackTrace", {
+  configurable: ${configurable},
+  get: () => () => { throw new Error("prepare getter boom"); },
+  set: setter,
+});
+const undiciTimer = new vm.Script("setTimeout(() => {}, 1)", { filename: "node:internal/deps/undici/undici" });
+await rt.run("app", () => undiciTimer.runInThisContext(), T0);
+const pending = rt.pendingTimers("app").length;
+const limitAfterTimer = Error.stackTraceLimit;
+const setterKept = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace")?.set === setter;
+rt.uninstall();
+
+const eff = effect();
+eff.install(7n, createVirtualClock(T0));
+Error.stackTraceLimit = 3;
+if (${configurable}) {
+  Object.defineProperty(Error, "prepareStackTrace", {
+    configurable: true,
+    get: () => () => { throw new Error("prepare getter boom"); },
+    set: setter,
+  });
+}
+let escaped = false;
+try {
+  await eff.run("app", () => {
+    try { Date.now(); } catch {}
+    return "swallowed";
+  }, T0);
+} catch (err) {
+  escaped = String(err).includes("Date.now() called directly");
+}
+console.log(JSON.stringify({ pending, limitAfterTimer, setterKept, escaped, limitAfterEscape: Error.stackTraceLimit }));
+`;
+    const nodeCfg = runNodeScript(setterCode(true));
+    expect(nodeCfg.status, nodeCfg.stderr).toBe(0);
+    expect(JSON.parse(nodeCfg.stdout.trim())).toEqual({ pending: 0, limitAfterTimer: 3, setterKept: true, escaped: true, limitAfterEscape: 3 });
+
+    const bunCfg = spawnSync(process.execPath, ["-e", setterCode(true)], { cwd: HOST_ROOT, encoding: "utf8", timeout: 15_000 });
+    expect(bunCfg.status, bunCfg.stderr).toBe(0);
+    expect(JSON.parse(bunCfg.stdout.trim())).toEqual({ pending: 0, limitAfterTimer: 3, setterKept: true, escaped: true, limitAfterEscape: 3 });
+
+    const nodeNonCfg = runNodeScript(`
+import { effect } from "./src/effect/system/index.ts";
+import { createVirtualClock } from "./src/system/contract.ts";
+const T0 = 1_767_225_600_000_000_000n;
+const eff = effect();
+eff.install(7n, createVirtualClock(T0));
+Error.stackTraceLimit = 3;
+Object.defineProperty(Error, "prepareStackTrace", {
+  configurable: false,
+  get: () => () => { throw new Error("frozen prepare boom"); },
+  set: () => { throw new Error("prepare setter boom"); },
+});
+let escaped = false;
+try {
+  await eff.run("app", () => {
+    try { Date.now(); } catch {}
+    return "swallowed";
+  }, T0);
+} catch (err) {
+  escaped = String(err).includes("Date.now() called directly");
+}
+console.log(JSON.stringify({ escaped, limit: Error.stackTraceLimit }));
+`);
+    expect(nodeNonCfg.status, nodeNonCfg.stderr).toBe(0);
+    expect(JSON.parse(nodeNonCfg.stdout.trim())).toEqual({ escaped: true, limit: 3 });
   });
 
   test("3b & 4c. Node process.binding('buffer').createUnsafeArrayBuffer() & net.Server.prototype._listen2", () => {

@@ -140,6 +140,8 @@ fn a_file_that_cant_be_listed_says_why_at_its_path() {
         assert!(err.contains(path), "{name}: {err}");
         assert!(!err.contains("Bundle failed"), "{name}: {err}");
         assert!(!err.contains("no model with a host"), "{name}: {err}");
+        // The file was refused, not run: there's no throwing line to show.
+        assert!(!err.contains("\n  at "), "{name}: {err}");
 
         // The same error with --json: nothing on stdout, the message on stderr.
         let abs = project.path().join("bad").join(name);
@@ -157,6 +159,27 @@ fn a_file_that_cant_be_listed_says_why_at_its_path() {
             "{name}: {}",
             said(&json_out)
         );
+    }
+}
+
+#[test]
+fn a_file_that_throws_when_listed_shows_the_throwing_line() {
+    let project = Project::new();
+    project.write(
+        "limits.ts",
+        "export function limit(): number {\n  throw new Error(\"no limit is set\");\n}\n",
+    );
+    let source = "import { limit } from \"./limits.ts\";\nexport default limit();\n";
+    for name in ["throws.tear.ts", "throws.system.ts"] {
+        project.write(name, source);
+        let out = project.tear_human(&["test", name]);
+        assert_eq!(out.status.code(), Some(3), "{name}: {}", said(&out));
+        let err = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<&str> = err.lines().collect();
+        assert_eq!(lines[0], "error: no limit is set", "{name}: {err}");
+        assert!(lines[1].starts_with("  at limit ("), "{name}: {err}");
+        assert!(lines[1].contains("limits.ts:2:"), "{name}: {err}");
+        assert!(lines[2].contains(&format!("{name}:2:")), "{name}: {err}");
     }
 }
 

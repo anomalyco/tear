@@ -114,7 +114,7 @@ async fn describe(port: &mut Port, cfg: &GuidedConfig<'_>) -> Result<TestInfo, G
             step: None,
             phase: "describe".to_owned(),
             message: e.message(),
-            stack: None,
+            stack: e.stack,
         }),
     }
 }
@@ -168,6 +168,7 @@ fn empty_report(test_id: String) -> GuidedReport {
         failed_runs: 0,
         occurrences: Vec::new(),
         stopped_early: false,
+        stopped_on_failure: false,
         labels: Vec::new(),
         labels_dropped: 0,
         labels_dropped_at_least: false,
@@ -420,7 +421,16 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
         }
     }
 
-    let coverage = tracker.finalize(&aggregate);
+    let stopped_on_failure = !cfg.keep_going
+        && !report.failures.is_empty()
+        && report.runs_executed > 0
+        && report.runs_executed < runs_target;
+    report.stopped_on_failure = stopped_on_failure;
+    let coverage = if stopped_on_failure {
+        tracker.finalize_skipped(&aggregate)
+    } else {
+        tracker.finalize(&aggregate)
+    };
     report.labels = aggregate.summaries();
     report.labels_dropped = aggregate.labels_dropped();
     report.labels_dropped_at_least = aggregate.labels_dropped_at_least();
@@ -1302,5 +1312,38 @@ mod tests {
         let value = serde_json::to_value(&kind).expect("failure kind serializes");
         assert_eq!(value["kind"], "error", "{value}");
         assert_eq!(value["stack"], "at boom (app/test.ts:4:7)", "{value}");
+    }
+
+    /// Throws in `describe`, with a stack.
+    struct ThrowsInDescribe;
+
+    impl HostAdapter for ThrowsInDescribe {
+        fn answer(&mut self, need: crate::run::Need) -> Reply {
+            assert!(matches!(need, crate::run::Need::Describe), "{need:?}");
+            Reply::Described(Err(crate::run::HostError::other("boom")
+                .with_stack(Some("at describe (app/test.ts:4:7)".to_owned()))))
+        }
+    }
+
+    #[test]
+    fn an_error_thrown_in_describe_keeps_its_stack() {
+        let cfg = GuidedConfig::new();
+        let report = run_guided(&mut ThrowsInDescribe, &cfg);
+        let batch = report.failure.expect("the run fails").kind;
+
+        let mut stepper = stepper::TestStepper::new(&cfg, 1);
+        let live = loop {
+            match stepper.next() {
+                stepper::StepNext::Need(need) => stepper.report(ThrowsInDescribe.answer(need)),
+                stepper::StepNext::Booted(boot) => break boot.failure.expect("the boot fails"),
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+
+        for kind in [batch, live] {
+            let value = serde_json::to_value(&kind).expect("failure kind serializes");
+            assert_eq!(value["phase"], "describe", "{value}");
+            assert_eq!(value["stack"], "at describe (app/test.ts:4:7)", "{value}");
+        }
     }
 }

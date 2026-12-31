@@ -3,6 +3,21 @@ import { normalizeReplyPart, reply, response, responsePart, streamHead } from ".
 
 const text = (p: { kind: string; text?: string }) => p.text ?? "";
 
+describe("reply: JSON serialization", () => {
+  test("rejects values that produce no JSON text", () => {
+    const message = "reply value cannot be serialized to JSON";
+    expect(() => reply.json(200, undefined)).toThrow(message);
+    expect(() => reply.sseJson(undefined)).toThrow(message);
+    expect(() => reply.ndjson(undefined)).toThrow(message);
+    expect(() => responsePart({ status: 200, json: { toJSON: () => undefined } })).toThrow(message);
+  });
+
+  test("keeps JSON null and the usual omission of undefined object fields", () => {
+    expect(text(reply.json(200, null)).split("\r\n\r\n")[1]).toBe("null");
+    expect(reply.ndjson({ missing: undefined })).toEqual(reply.ndjson({}));
+  });
+});
+
 describe("reply: NDJSON and spawn-service helpers", () => {
   test("ndjsonHead starts a chunked x-ndjson stream; ndjson sends one line", () => {
     expect(reply.ndjsonHead()).toEqual({
@@ -50,6 +65,24 @@ describe("reply: a plain response", () => {
       kind: "respond",
       text: "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
     });
+  });
+
+  test("a Transfer-Encoding is left out, in any case: the body goes whole, with its Content-Length", () => {
+    for (const [name, value] of [["Transfer-Encoding", "chunked"], ["TRANSFER-ENCODING", ["gzip", "chunked"]]] as const) {
+      expect(responsePart({ status: 200, text: "ok", headers: { [name]: value } })).toEqual({
+        kind: "respond",
+        text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      });
+    }
+  });
+
+  test("headers that aren't an object are ignored", () => {
+    for (const headers of ["x", [["x-tag", "a"]], 7, null]) {
+      expect(responsePart({ status: 200, text: "ok", headers: headers as never })).toEqual({
+        kind: "respond",
+        text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      });
+    }
   });
 
   test("normalizeReplyPart passes a part through and makes a response spec a part", () => {

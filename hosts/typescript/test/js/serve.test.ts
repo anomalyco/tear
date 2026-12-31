@@ -234,7 +234,8 @@ describe("js(): Bun.serve routes", () => {
     return answers;
   }
 
-  const name = (text: string) => (req: Request) => Response.json([text, (req as Bun.BunRequest).params]);
+  // The header names the handler for HEAD, whose answer has no body.
+  const name = (text: string) => (req: Request) => Response.json([text, (req as Bun.BunRequest).params], { headers: { etag: text } });
   const tag = (text: string) => `"${Bun.hash.xxHash64(text).toString(16).padStart(16, "0")}"`;
   const tables: Record<string, [options: object, asks: Ask[], reloads?: object[]]> = {
     "the most specific path wins, whatever the order": [
@@ -254,6 +255,49 @@ describe("js(): Bun.serve routes", () => {
       { routes: { "/a/:x": { GET: name("x") }, "/a/:y": new Response("y"), "/b/:x": false, "/b/:y": { GET: name("y") }, "/c/:x": { GET: new Response("x") }, "/c/:y": { HEAD: name("y") }, "/d/:x": { GET: name("x") }, "/d/:y": name("y") }, fetch: fallback },
       ["a", "b", "c", "d"].flatMap((x) => ["HEAD", "GET"].map((method): Ask => [method, `/${x}/1`])),
     ],
+    "for HEAD, the last of two Responses wins such a tie, for one method or for any": [
+      { routes: { "/a/:x": { GET: new Response("x") }, "/a/:y": new Response("y"), "/b/:x": { HEAD: new Response("x") }, "/b/:y": new Response("y"), "/c/:x": new Response("x"), "/c/:y": { GET: new Response("y") }, "/d/:x": { GET: new Response("x") }, "/d/:y": new Response("y"), "/d/:z": name("z") }, fetch: fallback },
+      ["a", "b", "c", "d"].flatMap((x) => ["HEAD", "GET"].map((method): Ask => [method, `/${x}/1`])),
+    ],
+    "of wildcards with different names, the one Bun sets first wins: a handler, then false, then a Response": [
+      { routes: { "/a/*": name("rest"), "/a/*x": name("x"), "/b/*x": name("x"), "/b/*": name("rest"), "/c/*x": new Response("x"), "/c/*y": name("y"), "/d/*x": false, "/d/*y": name("y"), "/e/*x": new Response("x"), "/e/*y": false, "/f/*x": name("x"), "/f/*y": { GET: name("y") }, "/g/*x": { POST: name("x") }, "/g/*y": name("y") }, fetch: fallback },
+      ["a", "b", "c", "d", "e", "f", "g"].flatMap((x) => ["GET", "HEAD", "POST"].map((method): Ask => [method, `/${x}/1`])),
+    ],
+    "a wildcard set again goes after the others, but for HEAD a Response or false keeps its place": [
+      { routes: { "/a/:x/*p": name("x"), "/a/:y/*q": name("y"), "/a/:z/*p": name("z"), "/b/:x/*p": new Response("x"), "/b/:y/*q": new Response("y"), "/b/:z/*p": new Response("z"), "/c/:x/*p": name("x"), "/c/:y/*q": name("y"), "/c/:z/*p": false }, fetch: fallback },
+      ["a", "b", "c"].flatMap((x) => ["GET", "HEAD"].map((method): Ask => [method, `/${x}/1/2`])),
+    ],
+    "method-specific wildcard replacement still moves the wildcard on that method while keeping other methods": [
+      { routes: { "/a/:x/*p": { GET: name("x_get"), POST: name("x_post") }, "/a/:y/*q": name("y_any"), "/a/:z/*p": { GET: new Response("z_get") } }, fetch: fallback },
+      ["GET", "HEAD", "POST"].map((method): Ask => [method, "/a/1/2"]),
+    ],
+    "inherited HTTP methods on a route object are ignored": [
+      { routes: { "/a/*p": Object.assign(Object.create({ GET: name("proto") }), { POST: name("own_post") }), "/a/*q": { GET: name("q_get") }, "/b": Object.assign(Object.create({ HEAD: new Response("proto_head") }), { GET: name("own_get") }) }, fetch: fallback },
+      [["GET", "/a/1"], ["HEAD", "/a/1"], ["POST", "/a/1"], ["GET", "/b"], ["HEAD", "/b"]],
+    ],
+    "a non-final wildcard holds its place for a later wildcard on the same method": [
+      { routes: { "/a/*/b": name("mid"), "/a/*x": name("x"), "/a/*": name("rest"), "/b/:x/*/c": name("mid"), "/b/:y/*q": name("q"), "/b/:z/*": name("z"), "/b/:w/*": name("w"), "/c/*/b": { POST: name("mid") }, "/c/*x": { GET: name("x") }, "/c/*": { GET: name("rest") }, "/*/b": name("root_mid"), "/*x": name("root_x") }, fetch: fallback },
+      [["GET", "/a/1"], ["HEAD", "/a/1"], ["POST", "/a/1"], ["GET", "/b/1/2"], ["GET", "/c/1"], ["GET", "/1"]],
+    ],
+    "a replaced non-final wildcard releases its node unless another child remains": [
+      { routes: { "/*/:x": name("m1"), "/*q": name("q"), "/*/:y": name("m2") }, fetch: fallback },
+      ["GET", "HEAD", "POST"].map((method): Ask => [method, "/1"]),
+    ],
+    "a replaced non-final wildcard under a prefix, with two children, or for HEAD": [
+      {
+        routes: {
+          "/a/*/:x": name("m1"), "/a/*q": name("q"), "/a/*/:y": name("m2"), "/a/*": name("s"),
+          "/b/*/:x": name("m1"), "/b/*/other": name("o"), "/b/*q": name("q"), "/b/*/:y": name("m2"), "/b/*": name("s"),
+          "/c/:x/*/b": name("m1"), "/c/:y/*q": name("q"), "/c/:z/*/b": name("m2"), "/c/:w/*": name("s"),
+          "/d/*/:x": name("m1"), "/d/*q": name("q"), "/d/*/:y": new Response("m2"), "/d/*": name("s"),
+          "/e/*/:x": { GET: name("m1") }, "/e/*q": name("q"), "/e/*/:y": new Response("m2"), "/e/*": name("s"),
+          "/f/:x/*/": name("m1"), "/f/:y/*q": name("q"), "/f/:z/*/": name("m2"), "/f/:w/*": name("s"),
+        },
+        fetch: fallback,
+      },
+      ["a", "b", "c", "d", "e", "f"].flatMap((x) => (x === "c" || x === "f" ? ["GET", "HEAD"].map((m): Ask => [m, `/${x}/1/2`]) : ["GET", "HEAD"].map((m): Ask => [m, `/${x}/1`]))),
+    ],
+    "/* set to false goes after other wildcards, but not for HEAD": [{ routes: { "/*": false, "/*x": new Response("x") }, fetch: fallback }, [["GET", "/1"], ["HEAD", "/1"]]],
     "methods": [
       { routes: { "/m": { GET: name("get"), POST: name("post"), DELETE: new Response("deleted"), PUT: false }, "/h": { GET: name("get"), HEAD: new Response(null, { status: 204 }) }, "/m/:x": { GET: name("one") }, "/m/1": { POST: name("1") }, "/any": name("any"), "/odd": { GET: name("get"), HEAD: true } }, fetch: fallback },
       [["GET", "/m"], ["HEAD", "/m"], ["POST", "/m"], ["DELETE", "/m"], ["PUT", "/m"], ["PATCH", "/m"], ["HEAD", "/h"], ["GET", "/m/1"], ["POST", "/m/1"], ["POST", "/m/2"], ["OPTIONS", "/any"], ["HEAD", "/any"], ["HEAD", "/odd"]],
@@ -398,6 +442,39 @@ describe("js(): Bun.serve routes", () => {
     ok(await h.open());
     const r = ok(await h.deliver({ conn: "client/0", from: "client", to: "server", kind: "ws-open", url: "ws://server.tear.test/ws/a", protocols: [] }));
     expect(json(r.out)).toMatchObject([{ kind: "ws-accept" }, { kind: "ws-message", body: { text: '{"room":"a"}' } }]);
+  });
+
+  test("as in Bun: WebSocket upgrades follow Bun's handler and /* fallback order", async () => {
+    const up = (id: string) => (req: Request, server: Bun.Server<unknown>) => (server.upgrade(req, { data: id }) ? undefined : new Response(id));
+    const cases: [string, Record<string, unknown>, string][] = [
+      ["/* GET vs /*x GET", { "/*": { GET: up("a") }, "/*x": { GET: up("b") } }, "/1"],
+      ["/* any vs /*x GET", { "/*": up("a"), "/*x": { GET: up("b") } }, "/1"],
+      ["/* GET alone falls back to fetch", { "/*": { GET: up("a") } }, "/1"],
+      ["/:x GET then /:y any", { "/:x": { GET: up("a") }, "/:y": up("b") }, "/1"],
+      ["Response does not override a handler for upgrades", { "/a/:x/*p": up("x"), "/a/:y/*q": up("y"), "/a/:z/*p": new Response("z") }, "/a/1/2"],
+      ["/*/b reserves /* for Bun's upgrade fallback", { "/*/b": { GET: up("mid") }, "/*x": up("x"), "/*": { GET: up("rest") } }, "/1"],
+      ["replaced /*/:x releases /* so /*q wins upgrades", { "/*/:x": up("m1"), "/*q": up("q"), "/*/:y": up("m2") }, "/1"],
+      ["replaced /*/:x with another child /*/other keeps /* ahead of /*q", { "/*/:x": up("m1"), "/*/other": up("o"), "/*q": up("q"), "/*/:y": up("m2") }, "/1"],
+    ];
+    const wsHandlers = { open: (ws: { data: unknown; send(s: string): void; close(): void }) => { ws.send(String(ws.data)); ws.close(); }, message() {} };
+    for (const [label, routes, path] of cases) {
+      const srv = Bun.serve({ port: 0, routes, fetch: up("fallback"), websocket: wsHandlers } as Bun.Serve.Options<unknown>);
+      const realWs = await new Promise<string>((resolve) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${srv.port}${path}`);
+        let got: string | null = null;
+        ws.onmessage = (e) => { got = String(e.data); };
+        ws.onerror = () => resolve("ERR");
+        ws.onclose = () => resolve(got ?? "CLOSE");
+      });
+      srv.stop(true);
+
+      const host = serving({ routes, fetch: up("fallback"), websocket: wsHandlers });
+      ok(await host.open());
+      const out = json(ok(await host.deliver({ conn: "client/0", from: "client", to: "server", kind: "ws-open", url: `ws://server.tear.test${path}`, protocols: [] })).out) as { kind?: string; body?: { text?: string } }[];
+      await host.close();
+      const msg = out.find((m) => m.kind === "ws-message");
+      expect([label, msg?.body?.text]).toEqual([label, realWs]);
+    }
   });
 
   for (const [what, route] of Object.entries({ "Bun.file()": Bun.file(import.meta.path), "an HTML bundle": { index: "./index.html" } })) {

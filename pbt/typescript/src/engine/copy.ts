@@ -1,6 +1,12 @@
 const TYPED_ARRAY: unknown = Object.getPrototypeOf(Uint8Array.prototype);
 
 /**
+ * Node's `Buffer`, where the runtime has one. It is a `Uint8Array` subclass, so its prototype
+ * sits one level below the typed array prototypes and the view check in `copyObject` misses it.
+ */
+const BufferCtor = (globalThis as { Buffer?: typeof Buffer }).Buffer;
+
+/**
  * Plain objects and dense arrays inside a snapshot whose fields are all ordinary, so a spread or
  * `slice()` copies them whole. Checking every field costs far more than the copy. Nobody else holds
  * a snapshot, so what was checked stays true.
@@ -85,6 +91,28 @@ function copyObject(value: object, seen: Map<object, unknown>): object {
   if (proto === ArrayBuffer.prototype) {
     // A slice can't be resized, so a resizable buffer is shared.
     return keep((value as { resizable?: boolean }).resizable ? value : (value as ArrayBuffer).slice(0));
+  }
+  if (BufferCtor !== undefined && proto === BufferCtor.prototype) {
+    const bytes = value as Buffer;
+    const backing = bytes.buffer;
+    if (bytes.byteLength !== backing.byteLength && seen.get(backing) === undefined) {
+      // A view into a larger backing store, such as Node's pool: copy only this
+      // Buffer's bytes, decided before the backing store is copied, so each draw
+      // does not copy the whole pool. Sibling views over the pool are not kept
+      // aliased, unlike the whole-buffer case below. Shared memory, detached and
+      // resizable buffers stay shared, as in the ArrayBuffer branch above.
+      const shared = typeof SharedArrayBuffer !== "undefined" && backing instanceof SharedArrayBuffer;
+      if (shared || (backing as { detached?: boolean }).detached || (backing as { resizable?: boolean }).resizable) {
+        return keep(value);
+      }
+      const out = new ArrayBuffer(bytes.byteLength);
+      new Uint8Array(out).set(bytes);
+      return keep(BufferCtor.from(out));
+    }
+    const buffer = copyShared(backing, seen);
+    // The buffer is shared memory, or couldn't be copied.
+    if (buffer === backing) return keep(value);
+    return keep(BufferCtor.from(buffer, bytes.byteOffset, bytes.byteLength));
   }
   if (proto === DataView.prototype || Object.getPrototypeOf(proto) === TYPED_ARRAY) {
     const view = value as DataView | Uint8Array;

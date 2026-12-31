@@ -11,7 +11,7 @@ import { Readable } from "node:stream";
 import { inspect } from "node:util";
 import { httpDestination } from "../system/hooks.ts";
 import { NULL_BODY } from "./body.ts";
-import { isFetchReset } from "./http-reset.ts";
+import { isFetchReset, refusalOf } from "./http-reset.ts";
 
 type Module = "node:http" | "node:https";
 
@@ -478,7 +478,7 @@ export class TearClientRequest extends EventEmitter {
       (err: unknown) => {
         if (this.destroyed) return;
         this.detach();
-        const out = isFetchReset(err) ? resetError("socket hang up") : err instanceof Error ? err : new Error(String(err));
+        const out = refusalOf(err) ?? (isFetchReset(err) ? resetError("socket hang up") : err instanceof Error ? err : new Error(String(err)));
         this.emit("error", out);
         this.closeRequest();
       },
@@ -771,7 +771,9 @@ export class TearHttpServer extends EventEmitter {
   handle(conn: string, req: Request): Promise<Response> {
     return new Promise<Response>((resolve) => {
       const u = new URL(req.url);
-      const msg = incoming({ method: req.method, url: u.pathname + u.search, headers: req.headers });
+      const headers = req.headers.has("host") ? req.headers : new Headers(req.headers);
+      if (!headers.has("host")) headers.set("host", u.host);
+      const msg = incoming({ method: req.method, url: u.pathname + u.search, headers });
       (msg.socket as { encrypted: boolean }).encrypted = this.module === "node:https";
       const res = new TearServerResponse(this.port, conn, msg, resolve);
       req.signal.addEventListener(

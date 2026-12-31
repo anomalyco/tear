@@ -1,7 +1,12 @@
 //! A host as a child process speaking the host protocol on its own channel (`TEAR_CHANNEL_FDS`),
 //! with its stdout and stderr kept as the trial's log.
 
-use super::{format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins};
+#[cfg(unix)]
+use super::format_write_timeout;
+use super::{
+    default_call_timeout, format_timeout, is_valid_close_reply, spawn_frame_reader, HostLink,
+    ReaderMsg, Standins, CLOSE_GRACE_TIMEOUT, MAX_CALL_TIMEOUT,
+};
 use crate::channel::ChannelWriter;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
@@ -326,6 +331,9 @@ pub struct ProcessLink {
     reused: bool,
     /// Whether the running process has answered an open since it started.
     opened: bool,
+    /// How long a write to the host may block before it counts as a hang-up.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    write_timeout: Duration,
     standins: Standins,
     stderr: Arc<Mutex<StderrTail>>,
     stderr_drain: Arc<StderrDrain>,
@@ -368,6 +376,7 @@ impl ProcessLink {
             spawns: 0,
             reused: false,
             opened: false,
+            write_timeout: default_call_timeout(),
             standins: Standins::default(),
             stderr: Arc::new(Mutex::new(StderrTail::new(STDERR_CAP_BYTES))),
             stderr_drain: Arc::new(StderrDrain::new(-1, Vec::new())),
@@ -560,6 +569,174 @@ impl ProcessLink {
             .as_mut()
             .is_some_and(|r| matches!(r.child.try_wait(), Ok(None)))
     }
+
+    /// Sends `close_frame` to a timed-out host and waits up to `grace` for a reply matching
+    /// `close_id` (or EOF), ignoring stale frames from earlier requests, then unconditionally
+    /// stops the process so a timed-out host is never reused.
+    fn graceful_close_on_timeout(&mut self, close_id: u64, close_frame: &[u8], grace: Duration) {
+        let deadline = Instant::now() + grace;
+        let sent = self
+            .child
+            .as_mut()
+            .and_then(|running| running.to_host.as_mut())
+            .is_some_and(|to_host| write_close_before_deadline(to_host, close_frame, deadline));
+        let mut answered = false;
+        if sent {
+            if let Some(running) = self.child.as_ref() {
+                while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match running.rx.recv_timeout(rem) {
+                        Ok(ReaderMsg::Frame(line)) => {
+                            if is_valid_close_reply(&line, close_id, self.limits) {
+                                answered = true;
+                                break;
+                            }
+                        }
+                        Ok(ReaderMsg::Closed) | Err(RecvTimeoutError::Disconnected) => {
+                            answered = true;
+                            break;
+                        }
+                        Ok(
+                            ReaderMsg::TooLarge(_)
+                            | ReaderMsg::ProtocolError(_)
+                            | ReaderMsg::IoError(_),
+                        )
+                        | Err(RecvTimeoutError::Timeout) => {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let stop_grace = if answered {
+            Duration::from_millis(50)
+        } else {
+            Duration::ZERO
+        };
+        let _ = self.stop(stop_grace);
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(to_host: &ChannelWriter) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = to_host.as_raw_fd();
+    // SAFETY: `fd` is the open pipe write end owned by `to_host`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is open; `F_SETFL` with `O_NONBLOCK` only changes this file description's
+    // status flags (the child's read end has its own file description).
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_writable_before_deadline(fd: libc::c_int, deadline: Instant) -> io::Result<()> {
+    loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        };
+        if rem.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        // Round any sub-millisecond remainder up to 1 ms so `poll(..., 0)` doesn't busy-spin
+        // or report a premature timeout during the final millisecond.
+        let timeout_ms = i32::try_from(rem.as_millis()).unwrap_or(i32::MAX).max(1);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a single valid `pollfd` for the open pipe writer.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            if Instant::now() >= deadline {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            continue;
+        }
+        if (pfd.revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EPIPE));
+        }
+        if (pfd.revents & libc::POLLOUT) != 0 {
+            return Ok(());
+        }
+    }
+}
+
+/// Writes all of `bytes` to a non-blocking Unix channel writer before `deadline`, waiting via
+/// `poll(POLLOUT)` whenever the pipe buffer is full.
+#[cfg(unix)]
+fn write_all_before_deadline(
+    to_host: &mut ChannelWriter,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = to_host.as_raw_fd();
+    while !bytes.is_empty() {
+        match to_host.write(bytes) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "failed to write whole frame to host channel",
+                ));
+            }
+            Ok(n) => {
+                bytes = &bytes[n..];
+                if !bytes.is_empty() && Instant::now() >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::from(io::ErrorKind::TimedOut));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wait_writable_before_deadline(fd, deadline)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    to_host.flush()
+}
+
+#[cfg(unix)]
+fn write_close_before_deadline(
+    to_host: &mut ChannelWriter,
+    close_frame: &[u8],
+    deadline: Instant,
+) -> bool {
+    write_all_before_deadline(to_host, close_frame, deadline).is_ok()
+}
+
+#[cfg(not(unix))]
+fn write_close_before_deadline(
+    to_host: &mut ChannelWriter,
+    close_frame: &[u8],
+    _deadline: Instant,
+) -> bool {
+    to_host
+        .write_all(close_frame)
+        .and_then(|()| to_host.flush())
+        .is_ok()
 }
 
 impl Drop for ProcessLink {
@@ -757,6 +934,9 @@ impl HostLink for ProcessLink {
         }
         let (channel, child_ends) = crate::channel::attach(&mut command)
             .map_err(|e| format!("failed to set up the host's channel: {e}"))?;
+        #[cfg(unix)]
+        set_nonblocking(&channel.to_child)
+            .map_err(|e| format!("failed to configure the host's channel: {e}"))?;
         // The app's stdout and stderr, together, in the order written: the trial's log.
         let (log_read, log_write) =
             io::pipe().map_err(|e| format!("failed to set up the host's log: {e}"))?;
@@ -851,13 +1031,33 @@ impl HostLink for ProcessLink {
             .to_host
             .as_mut()
             .ok_or("the host's channel is closed")?;
-        if let Err(err) = to_host.write_all(frame).and_then(|()| to_host.flush()) {
+        #[cfg(unix)]
+        let write_result =
+            write_all_before_deadline(to_host, frame, Instant::now() + self.write_timeout);
+        #[cfg(not(unix))]
+        let write_result = to_host.write_all(frame).and_then(|()| to_host.flush());
+        if let Err(err) = write_result {
+            #[cfg(unix)]
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) {
+                let _ = self.stop(Duration::ZERO);
+                return Err(format!(
+                    "host hung up: no write for {} (it stopped reading)",
+                    format_write_timeout(self.write_timeout)
+                ));
+            }
             return Err(match self.stop(Duration::from_millis(200)) {
                 Some(Some(st)) => format!("host exited with {st} before replying"),
-                _ => format!("failed to write request: {err}"),
+                _ => format!("host hung up: {err}"),
             });
         }
         Ok(())
+    }
+
+    fn set_write_timeout(&mut self, timeout: Duration) {
+        self.write_timeout = timeout.min(MAX_CALL_TIMEOUT);
     }
 
     /// A round's frames in one write, so they reach the host together.
@@ -866,6 +1066,14 @@ impl HostLink for ProcessLink {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.recv_with_timeout_close(timeout, None)
+    }
+
+    fn recv_with_timeout_close(
+        &mut self,
+        timeout: Duration,
+        close: Option<(u64, &[u8])>,
+    ) -> Result<Vec<u8>, String> {
         let running = self.child.as_ref().ok_or("host process is not running")?;
         match running.rx.recv_timeout(timeout) {
             Ok(ReaderMsg::Frame(line)) => {
@@ -900,7 +1108,11 @@ impl HostLink for ProcessLink {
                 Err(format!("host channel io error: {err}"))
             }
             Err(RecvTimeoutError::Timeout) => {
-                let _ = self.stop(Duration::ZERO);
+                if let Some((close_id, close_frame)) = close {
+                    self.graceful_close_on_timeout(close_id, close_frame, CLOSE_GRACE_TIMEOUT);
+                } else {
+                    let _ = self.stop(Duration::ZERO);
+                }
                 Err(format_timeout(timeout))
             }
         }
@@ -942,7 +1154,8 @@ impl HostLink for ProcessLink {
         self.child.is_some()
     }
 
-    fn opened(&mut self, _call_timeout: Duration) -> Result<(), String> {
+    fn opened(&mut self, call_timeout: Duration) -> Result<(), String> {
+        self.set_write_timeout(call_timeout);
         self.opened = true;
         Ok(())
     }
@@ -1512,5 +1725,153 @@ mod tests {
         let err = io::Error::from_raw_os_error(libc::ENOENT);
         let message = spawn_error(std::path::Path::new("bun"), &err, &sandbox);
         assert_eq!(message, format!("failed to spawn \"bun\": {err}"));
+    }
+
+    /// The deadline and the error both come from this value, so they name the same timeout.
+    #[test]
+    fn a_write_timeout_above_the_maximum_is_clamped() {
+        let mut link = ProcessLink::new(HostCommand::new("true"));
+        link.opened(Duration::MAX).expect("any timeout is taken");
+        assert_eq!(link.write_timeout, MAX_CALL_TIMEOUT);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_small_positive_write_timeout_is_not_reported_as_zero() {
+        let mut link = ProcessLink::new(HostCommand::new("sleep").arg("30").ring2_only());
+        link.start(0, None).expect("starts the host process");
+        link.set_write_timeout(Duration::from_millis(20));
+        let frame = vec![b'x'; 64 * 1024];
+        let problem = (0..256)
+            .find_map(|_| link.send(&frame).err())
+            .expect("the pipe fills up");
+        assert!(problem.contains("no write for 0.020s"), "{problem}");
+        assert!(!link.running(), "a timed-out write must stop the host");
+    }
+
+    #[cfg(unix)]
+    fn assert_a_stopped_process_times_out(
+        send: impl Fn(&mut ProcessLink) -> Result<(), String> + Send + 'static,
+    ) {
+        let mut link = ProcessLink::new(HostCommand::new("sleep").arg("30").ring2_only());
+        link.start(0, None).expect("starts the host process");
+        link.opened(Duration::from_millis(200))
+            .expect("its open answered");
+        let pid = link.pid().expect("running host has a pid");
+
+        let (tx, rx) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            let started = Instant::now();
+            let problem = (0..256)
+                .find_map(|_| send(&mut link).err())
+                .unwrap_or_else(|| "the frames never filled the pipe".to_owned());
+            let running = link.running();
+            let _ = tx.send((problem, started.elapsed(), running));
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok((problem, waited, running)) => {
+                assert!(
+                    problem.contains("hung up"),
+                    "a write that timed out is a hang-up, got {problem:?}"
+                );
+                assert!(
+                    problem.contains("no write for"),
+                    "a write timeout should say no write happened, got {problem:?}"
+                );
+                assert!(
+                    !running,
+                    "a timed-out send must stop the host so a half-written frame is never reused"
+                );
+                assert!(
+                    waited < Duration::from_secs(2),
+                    "the write gave up within its timeout, took {waited:?}"
+                );
+            }
+            Err(_) => {
+                // Unblock the writer so it doesn't outlive the test, then report.
+                if let Ok(pgid) = i32::try_from(pid) {
+                    // SAFETY: signals the process group ProcessLink created for this child.
+                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                }
+                let _ = sender.join();
+                panic!("send blocked on a host that stopped reading instead of timing out");
+            }
+        }
+        sender.join().unwrap();
+    }
+
+    /// A host process that stopped reading must not block the run forever: a write that can't
+    /// finish within the call timeout stops the host and reports a hang-up, the same as a
+    /// socket host.
+    #[cfg(unix)]
+    #[test]
+    fn a_send_to_a_host_that_stopped_reading_times_out() {
+        // Larger than the OS pipe buffer, so a write has to wait for the host to read.
+        let frame = vec![b'x'; 256 * 1024];
+        assert_a_stopped_process_times_out(move |link| link.send(&frame));
+    }
+
+    /// The same for `send_round`, which concatenates a round's frames into one write.
+    #[cfg(unix)]
+    #[test]
+    fn a_send_round_to_a_host_that_stopped_reading_times_out() {
+        let frames = vec![vec![b'x'; 128 * 1024], vec![b'y'; 128 * 1024]];
+        assert_a_stopped_process_times_out(move |link| link.send_round(frames.clone()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_pipe_write_completes_large_frame_against_slow_reader() {
+        let (mut reader, mut writer) = io::pipe().expect("pipe");
+        set_nonblocking(&writer).expect("set O_NONBLOCK");
+        let payload: Vec<u8> = (0..(256 * 1024))
+            .map(|i| ((i * 31 + 17) % 251) as u8)
+            .collect();
+        let payload_len = payload.len();
+        let consumer = thread::spawn(move || {
+            let mut got = Vec::with_capacity(payload_len);
+            let mut buf = [0u8; 8 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("pipe read failed: {e}"),
+                }
+            }
+            got
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        write_all_before_deadline(&mut writer, &payload, deadline)
+            .expect("slow reader drains the full frame before the deadline");
+        drop(writer);
+        let got = consumer.join().unwrap();
+        assert_eq!(got, payload);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonblocking_pipe_write_reports_broken_pipe_when_reader_closes() {
+        let (reader, mut writer) = io::pipe().expect("pipe");
+        set_nonblocking(&writer).expect("set O_NONBLOCK");
+        let payload = vec![b'y'; 256 * 1024];
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            drop(reader);
+        });
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(5);
+        let err = (0..256)
+            .find_map(|_| write_all_before_deadline(&mut writer, &payload, deadline).err())
+            .expect("closing the read end must fail the write");
+        closer.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "got {err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "broken pipe must surface immediately, took {:?}",
+            started.elapsed()
+        );
     }
 }

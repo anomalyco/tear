@@ -7,10 +7,11 @@ export type RunnableProperty = Property<any, any>;
 export type RunnablePropertyInput = RunnableProperty | (() => RunnableProperty);
 
 /**
- * What an adapter knows about the run when it builds a replay command. The test file is only
- * known when the runner exposes it (Vitest's or Jest's test state, `Bun.main`, node:test's
- * `filePath` or its single-file entry-script fallback); without it the command names the runner
- * alone, which can collect a different suite than the one that failed (and skip every test in it).
+ * What an adapter knows about the run when it builds a replay command. The test file comes from
+ * the runner when it exposes it (Vitest's or Jest's test state, `Bun.main`, node:test's
+ * `filePath`), or from Node's single-file entry-script fallback for the command; without a file
+ * the command names the runner alone, which can collect a different suite than the one that
+ * failed (and skip every test in it).
  */
 export interface ReplayContext {
   /** Absolute path of the test file that registered the property, when the runner tells. */
@@ -32,13 +33,15 @@ export function shellQuote(value: string): string {
  * A path for a replay command: relative to the working directory when it is under it, so the
  * printed line is short and copy-pastes from where the test ran, and absolute otherwise.
  * Relative paths are prefixed with `./` when they start with `-`, so they are not read as
- * options, or when `dotted` asks for it. Shell-quoted either way.
+ * options, or when `dotted` asks for it. Backslashes are normalized to forward slashes so the
+ * command reads the same across platforms, matching `normalizeIdentityFile` in engine/identity.ts.
+ * Shell-quoted either way.
  */
 export function replayCommandPath(file: string, dotted = false): string {
   const rel = path.relative(process.cwd(), file);
   const inside = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
   const shown = inside ? (dotted || rel.startsWith("-") ? "./" + rel : rel) : file;
-  return shellQuote(shown);
+  return shellQuote(shown.replace(/\\/g, "/"));
 }
 
 /** The file Vitest or Jest is running, from its `expect` state, set only inside a running test. */

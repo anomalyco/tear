@@ -5,8 +5,10 @@
  * the OS `kill` is never called. Also `js({ env })` unsetting an inherited variable.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { getSystemErrorMap } from "node:util";
 import { Effect } from "effect";
 import { js } from "../../src/js/index.ts";
 import { effect, effectHost } from "../../src/effect/index.ts";
@@ -117,7 +119,8 @@ async function opened(stop?: (app: App) => void) {
 
 const reset = (conn: string) => ({ conn, from: "client", to: "shell", kind: "reset", reason: "aborted" });
 const answer = (conn: string, v: unknown) => msg.response(conn, "shell", "client", JSON.stringify(v));
-const esrch = (pid: number) => ({ name: "Error", code: "ESRCH", errno: -3, syscall: "kill", message: `kill ESRCH ${pid}` });
+const ESRCH_ERRNO = [...getSystemErrorMap()].find(([, [name]]) => name === "ESRCH")?.[0] ?? -3;
+const esrch = (pid: number) => ({ name: "Error", code: "ESRCH", errno: ESRCH_ERRNO, syscall: "kill", message: `kill ESRCH ${pid}` });
 
 describe("process.kill on the trial's virtual children", () => {
   test("signal 0 probes a running child (true) and an exited one throws ESRCH", async () => {
@@ -289,6 +292,31 @@ describe("process.kill in a host process never calls the OS kill", () => {
     await h.send({ op: "close" });
     expect(await h.exit()).toBe(0);
     expect(await h.stderr).not.toContain("os kill");
+  });
+});
+
+describe("process.kill on an exited child has libuv's errno on Windows", () => {
+  const WINDOWS_ERRNO = join(import.meta.dir, "fixtures", "windows-errno-preload.ts");
+  const ESRCH = { code: "ESRCH", errno: -4040, syscall: "kill" };
+
+  test("a child of js({ spawn })", async () => {
+    const h = spawnHost(join(import.meta.dir, "fixtures", "spawn-host.ts"), [], undefined, [WINDOWS_ERRNO]);
+    const act = (way: string) => h.send({ op: "act", node: "solo", nowNs: T, action: { way }, schedules: {} });
+    try {
+      ok(await h.send({ op: "open", seed: 1n, nowNs: T, nodes: ["solo"], urls: SHELL_URLS, dataDir: "/tmp/opencode/tear-bun-trial", bug: null, restart: false }));
+      ok(await act("sleep"));
+      expect(ok(await act("probe sleeper")).result).toBe(true);
+      ok(await act("kill group"));
+      expect(ok(await act("probe sleeper")).result).toEqual(ESRCH);
+      ok(await h.send({ op: "close" }));
+    } finally {
+      await h.exit();
+    }
+  });
+
+  test("a real subprocess of a dst test", () => {
+    const seen = execFileSync("bun", ["--preload", WINDOWS_ERRNO, join(import.meta.dir, "fixtures", "dst-exited-kill.ts")], { encoding: "utf8" });
+    expect(JSON.parse(seen)).toEqual(ESRCH);
   });
 });
 

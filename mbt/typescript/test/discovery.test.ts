@@ -271,10 +271,33 @@ export function mount(root: HTMLElement) { root.textContent = ""; }
     expect(error.endsWith("…")).toBe(true);
   });
 
+  test("a load error lists the file's frames, without tear's own", async () => {
+    const file = put("bad-id.tear.ts", 'import { test } from "@tear/mbt";\nexport default test({ id: "", choices: () => [] });\n');
+    const { out } = await list(file);
+    expect(out["error"]).toBe('test "?": id must be a non-empty string');
+    expect(out["stack"]).toMatch(/^at [^\n]*bad-id\.tear\.ts:2:\d+\)?$/);
+  });
+
+  test("a load error with backslash paths leaves out tear's own frames too", async () => {
+    // Backslash separators in a stack frame match tear's directory on any OS (and carry the drive letter on Windows).
+    const own = CLI.replaceAll("/", "\\");
+    const stack = [
+      "Error: boom",
+      "    at limit (C:\\app\\limits.ts:2:9)",
+      `    at describeFile (${own}:12:3)`,
+      "    at C:\\app\\demo.tear.ts:5:9",
+      `    at main (${own}:300:15)`,
+    ].join("\n");
+    const file = put("windows.tear.ts", `throw Object.assign(new Error("boom"), { stack: ${JSON.stringify(stack)} });\n`);
+    const { out } = await list(file);
+    expect(out).toEqual({ error: "boom", stack: "at limit (C:\\app\\limits.ts:2:9)\nat C:\\app\\demo.tear.ts:5:9" });
+  });
+
   test("a file with no tests says what to export", async () => {
     const file = put("empty.tear.ts", "export const helper = 1;\n");
     const { out } = await list(file);
     expect((out["error"] as string)).toContain("export default test({...})");
+    expect(out).not.toHaveProperty("stack");
   });
 
   test("a file mixing local-host and process-host tests is refused", async () => {

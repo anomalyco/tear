@@ -10,7 +10,7 @@
   },
   "scripts": {
     "test": "bun test",
-    "typecheck": "../../node_modules/.bin/tsc --noEmit"
+    "typecheck": "bun ../../node_modules/typescript/bin/tsc --noEmit"
   },
   "dependencies": {
     "@tear/host": "workspace:*",

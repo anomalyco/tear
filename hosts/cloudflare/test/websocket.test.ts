@@ -44,6 +44,12 @@ test("accept, message, evict (hibernation): the socket and its attachment surviv
   expect(rig.frames(ws).at(-1)).toBe(JSON.stringify({ echo: "again", n: 2, mem: 1, tags: ["room"] }));
 });
 
+test("the handshake's headers reach the Worker, and the object it forwards them to", async () => {
+  rig.wsOpen("/ws/counter?name=w&tag=room", { authorization: "Bearer t" });
+  await rig.run();
+  expect(await sockets()).toMatchObject({ all: 1, attachments: [{ n: 0, token: "Bearer t" }] });
+});
+
 test("the server closes; a client close reaches webSocketClose and drops the socket", async () => {
   const a = rig.wsOpen("/ws/counter?name=w&tag=room");
   await rig.run();

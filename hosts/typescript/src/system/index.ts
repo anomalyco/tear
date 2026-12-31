@@ -113,7 +113,7 @@ export {
   encodeSystemRequest,
   messageToJson,
 } from "./protocol.ts";
-export { headerMapOf, headerOf, headerValues, webHeaders } from "./headers.ts";
+export { handshakeHeaders, headerMapOf, headerOf, headerValues, protocolsOf, webHeaders } from "./headers.ts";
 export { currentTimeHandler, setTimeHandler, suspendTimeHandler } from "./hooks.ts";
 export { type RawPrimitives, raw, rawMacrotask } from "./raw.ts";
 export {

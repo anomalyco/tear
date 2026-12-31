@@ -51,7 +51,7 @@ Writer C:
 - `mbt/external-services.mdx`: fake services: `services`, open calls and their JSON shape, `ReplyPart` and the `reply.*` builders, answering by call id, asserting on requests, streams that cross steps, and the chat walk-through.
 - `mbt/adapters.mdx`: platform and runtime adapters: `js()` and what it intercepts, preloads, `builtins()`, `effect()`/`effectHost()`, the escape watch, `patchBuiltins` for mixed hosts, spawn services, the host contract and the built-in checks.
 - `mbt/browser.mdx`: `@anomaly/tear-browser`: headless Chromium as one system node, virtual time, deterministic crypto, `fetch`/`EventSource`/`WebSocket`, iframes, workers, recording and limits.
-- `mbt/cloudflare.mdx`: `@anomaly/tear-cloudflare`: `wrangler.toml`, dynamic Durable Object nodes, input and output gates, alarms, eviction, `waitUntil`, isolates, KV, D1, Queues, hibernating WebSockets, and verification against `workerd` (`examples/cloudflare-probes`).
+- `mbt/cloudflare.mdx`: `@anomaly/tear-cloudflare`: the wrangler config, dynamic Durable Object nodes, input and output gates, alarms, eviction, `waitUntil`, isolates, KV, D1, Queues, hibernating WebSockets, and verification against `workerd` (`examples/cloudflare-probes`).
 - `mbt/dst-runners.mdx`: `tear export` and the Vitest pool, Jest runner and Bun runner: what a generated test looks like, `openHost`/`openSystem`/`openComponent`, Rings 0–3, and pinning a suite.
 - `mbt/visualizer.mdx`: `tear view` for recordings (player, frames, state, clock jumps, `--video`, `--info`) and `tear view --explore` for single-host tests, systems and components: the live tree, branches, hover previews and the failure node.
 

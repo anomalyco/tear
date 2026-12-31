@@ -1,19 +1,19 @@
 ---
 title: Cloudflare Workers and Durable Objects
-description: Test a Worker, its Durable Objects, KV, D1 and Queues deterministically with @anomaly/tear-cloudflare, from your wrangler.toml, and how the emulation is verified against real workerd.
+description: Test a Worker, its Durable Objects, KV, D1 and Queues deterministically with @anomaly/tear-cloudflare, from your wrangler config, and how the emulation is verified against real workerd.
 sidebar:
   order: 13
 ---
 
 import { Aside, FileTree } from '@astrojs/starlight/components';
 
-`@anomaly/tear-cloudflare` is a [platform adapter](/tear-docs/mbt/adapters/) that runs a Cloudflare Worker and its Durable Objects in Bun, from your `wrangler.toml`, as nodes of a [deterministic system](/tear-docs/mbt/systems/). Every request between them goes through tear's switch, every storage operation suspends at the object's input gate the way workerd's does, alarms run on tear's clock, and the platform's own concurrency (which queued event the gate lets in next, whether unawaited work survives a response, whether a KV read is stale) is a recorded choice. So a double-sold seat that needs a request and an alarm to meet at the gate at the same instant is found, replays from its token, and shrinks to the one gate decision that causes it.
+`@anomaly/tear-cloudflare` is a [platform adapter](/tear-docs/mbt/adapters/) that runs a Cloudflare Worker and its Durable Objects in Bun, from your `wrangler.toml`, `wrangler.jsonc` or `wrangler.json`, as nodes of a [deterministic system](/tear-docs/mbt/systems/). Every request between them goes through tear's switch, every storage operation suspends at the object's input gate the way workerd's does, alarms run on tear's clock, and the platform's own concurrency (which queued event the gate lets in next, whether unawaited work survives a response, whether a KV read is stale) is a recorded choice. So a double-sold seat that needs a request and an alarm to meet at the gate at the same instant is found, replays from its token, and shrinks to the one gate decision that causes it.
 
 <Aside type="tip" title="When to use this">
 - Your app is a Worker in front of Durable Objects, and the bugs you fear are about **order**: two requests interleaving across an outbound `fetch`, an alarm firing against a request, a queue redelivering a message, a KV read seeing an old value.
 - You want those tests to run natively in milliseconds per step, not against a deployed Worker.
 
-**When not to:** a Worker with no state and no fan-out is a single HTTP service: test it as one node. The emulation covers the bindings below; anything else your Worker uses (R2, service bindings, Workers AI) isn't emulated yet.
+**When not to:** a Worker with no state and no fan-out is a single HTTP service: test it as one node. The emulation covers the bindings below; anything else your Worker uses (R2, Workers AI) isn't emulated yet.
 </Aside>
 
 ## The seat-booking example
@@ -122,8 +122,8 @@ Each replays from its token, identically with `--twice`, and the fixed app passe
 
 | Option | Meaning |
 |---|---|
-| `wrangler` | `wrangler.toml`: the Worker's `main` (relative to the file), its Durable Object, KV, D1 and Queue bindings, and its `vars`. A string path resolves from the working directory; prefer `new URL(…, import.meta.url)`. |
-| `main` | The Worker's module, supplying or overriding `wrangler`'s `main` (so a `wrangler.toml` without one works). A string path resolves from the working directory; a `wrangler.toml`'s `main` resolves relative to the toml file's directory. |
+| `wrangler` | `wrangler.toml`, `wrangler.jsonc` or `wrangler.json`: the Worker's `main` (relative to the file), its Durable Object, KV, D1 and Queue bindings, and its `vars`. A string path resolves from the working directory; prefer `new URL(…, import.meta.url)`. |
+| `main` | The Worker's module, supplying or overriding `wrangler`'s `main` (so a wrangler config without one works). A string path resolves from the working directory; a wrangler config's `main` resolves relative to that file's directory. |
 | `bindings` | Durable Object bindings (`{ name, className }`) added to `wrangler`'s; binding names must be unique across the file and `bindings`. |
 | `runtime` | The runtime adapter: `effect({ patchBuiltins: true })` for most Workers, `effect()` when every class is wired as Effect. Default `builtins()`, for a Worker of plain code with no class wired as Effect. |
 | `durableObjects` | Classes run as Effect, by class name: `layer(tear, state, env)` builds the object's layer from its `state` and `env` as the production class does, composed with `tear.runtime` and `tear.httpClient`; `fetch`, `alarm`, `webSocketMessage` and `webSocketClose` are the effects its handlers run. Other classes are instantiated from the Worker's module and called as they are. |
@@ -141,7 +141,7 @@ Each replays from its token, identically with `--twice`, and the fixed app passe
 
 - The Worker is the static node `worker`.
 - A Durable Object is the **dynamic** node `do:<Class>/<name>`, created the first time a namespace's `get(id)` makes its stub: `<name>` is the name given to `idFromName` (`do:Inventory/concert-42`), or the object's id. It's reported in the reply's `nodes`, and instantiated lazily, when its first event is delivered. Links and actions use the full name or a pattern (`do:Inventory/*`).
-- **Isolates.** The Worker and each Durable Object class run in an isolate of their own: one copy of the Worker's module per isolate per trial, so module globals are shared by every object of a class (as in workerd) and are reset only by an isolate reset, never by eviction.
+- **Isolates.** The Worker and each Durable Object class run in an isolate of their own: one copy of the Worker's module per isolate per trial, so module globals and `env` are shared by every object of a class (as in workerd) and are reset only by an isolate reset, never by eviction.
 
 **Worker actions.** An action routed to `worker` is one request through its `fetch` (`{ method?, path, headers?, body? }`, whose result is `{ status, body }`), or one of three platform events:
 
@@ -155,8 +155,9 @@ Each replays from its token, identically with `--twice`, and the fixed app passe
 
 Requests, alarms and WebSocket frames for an object queue at its **input gate**, and are delivered only while it's open:
 
-- Every asynchronous storage operation (`get`, `put`, `delete`, `list`, `getAlarm`, `setAlarm`, `deleteAlarm`, `transaction`) **suspends the invocation**: the platform completes it on a later settle round, never synchronously, and the gate is closed while it's in flight. Storage is `bun:sqlite` per object, in the trial's `dataDir`, transactional; a synchronous SQLite call would never exercise the gate, so the API in front of it is asynchronous, as workerd's is. `ctx.storage.sql.exec` is synchronous, as in workerd.
+- Every asynchronous storage operation (`get`, `put`, `delete`, `list`, `getAlarm`, `setAlarm`, `deleteAlarm`, `transaction`) **suspends the invocation**: the platform completes it on a later settle round, never synchronously, and the gate is closed while it's in flight. Storage is `bun:sqlite` per object, in the trial's `dataDir`, transactional; a synchronous SQLite call would never exercise the gate, so the API in front of it is asynchronous, as workerd's is. `ctx.storage.sql.exec` and `ctx.storage.transactionSync` are synchronous, as in workerd.
 - `blockConcurrencyWhile` and `transaction` keep the gate closed until their callback settles, **even across an outbound `fetch`**.
+- A throw in a `blockConcurrencyWhile` callback resets the object, as workerd does: its requests in progress and queued fail with the error, code after the call never runs (not even a `catch`), and the rest is as for `ctx.abort`. In a constructor, the next event tries again with a new instance. An alarm that had fired is tried again with the usual backoff. It counts as a retry (`retryCount`, and the limit of 6) only if `alarm()` had started, not if it was still waiting at the gate or for the constructor.
 - An outbound `fetch` outside them leaves the gate open, so a queued request can interleave.
 - When the gate is open and two or more queued items could go next (events, and binding I/O completing), the object's platform stream picks one: a `platform:<node>` choice point labelled like `gate do:Inventory/*: POST /pay` or `alarm do:Inventory/*`. Whether a request or the object's due alarm *arrives* first is the switch's choice (`timers@<node>` against the message); the platform only orders what already waits at the gate. Responses to the object's own outbound requests are never gated.
 
@@ -177,13 +178,15 @@ Work passed to `ctx.waitUntil` runs to completion after the Worker responded. Ot
 
 | Binding | Emulation |
 |---|---|
-| Durable Object namespaces and stubs | `idFromName`, `idFromString`, `newUniqueId`, `get`, `getByName`; `stub.fetch()` is a `request` through the switch, and a stub `fetch` with `Upgrade: websocket` is a `ws-open` |
-| Durable Object storage | `bun:sqlite` per object behind the asynchronous API, transactions, `sql.exec`, alarms; under Ring 1 (`libtear_det`), loads `sqlite3_tearsqlite_init` and swaps per-DO `TEAR_SHM` RNG slots (below) |
+| Durable Object namespaces and stubs | `idFromName`, `idFromString`, `newUniqueId`, `get`, `getByName`; `stub.fetch()` is a `request` through the switch, and a stub `fetch` with `Upgrade: websocket` is a `ws-open` with the request's other headers |
+| Durable Object storage | `bun:sqlite` per object behind the asynchronous API, transactions (`transaction` and the synchronous `transactionSync`), `sql.exec`, alarms; under Ring 1 (`libtear_det`), loads `sqlite3_tearsqlite_init` and swaps per-DO `TEAR_SHM` RNG slots (below) |
 | WebSockets | Both accept modes: hibernation with `ctx.acceptWebSocket` (tags, `webSocketMessage`, `webSocketClose`, `serializeAttachment`) and a live pair end with `ws.accept()` (its `message` and `close` listeners); `WebSocketPair` and `new Response(null, { status: 101, webSocket })`; frames are `ws-message`s, and incoming `ws-ping`s (optional payload up to 125 bytes, echoed) are auto-answered with `ws-pong` while open (including hibernated objects, without waking them; Cloudflare's API exposes no ping/pong events). Eviction keeps hibernated sockets and their attachments for the next instance; live sockets close with 1006 and are never persisted |
 | KV (`kv_namespaces`) | `get`, `getWithMetadata`, `put`, `delete`, `list` (prefix, limit, cursor), in `${dataDir}/kv/`, with Miniflare's result shapes and validation errors. **Eventual consistency:** a write is seen at once by the node that made it; another node reading the key within 60 s of the write may still see the previous value, a `platform:<node>` choice point (`kv <BINDING>/<key>: fresh`, the default, or `: stale`). Once a node has seen a version it never sees an older one; `list` is always fresh |
 | D1 (`d1_databases`) | `prepare`/`bind`/`all`/`first`/`run`/`raw`, `batch` (rolled back as a whole on an error), `exec`, over `bun:sqlite`, with Miniflare's result shapes and errors (`D1_ERROR: <message>: SQLITE_<CODE>`). Foreign keys are enforced as D1 enforces them (`PRAGMA foreign_keys = on`; `defer_foreign_keys` can postpone checks to the end of a batch). Under Ring 1 (`libtear_det`), D1 and Durable Object SQLite connections load `sqlite3_tearsqlite_init` with zero SQL rewriting: `CURRENT_TIMESTAMP`, `datetime('now')`, `unixepoch()` and `DEFAULT CURRENT_TIMESTAMP` DDL defaults read Ring 1's virtual clock `T` natively, and `random()` / `randomblob(n)` read `TEAR_SHM`'s active per-node RNG slot. Each call is the node's I/O: it completes on a later settle round and leaves a Durable Object's gate open, as a network call does |
 | Queues (`queues.producers`, `queues.consumers`) | `send` and `sendBatch` are `enqueue` messages to the consuming Worker, whose `queue(batch, env, ctx)` gets one `enqueue` as a batch. A retried message (`msg.retry()`, `batch.retryAll()`, or a throwing handler) comes back with `attempts + 1`, up to `max_retries`; redelivery of an acknowledged batch is the `redeliver` action |
-| Outbound `fetch` | A `request` to a peer or fake service; a `data:` URL is read locally, outside the switch; a `blob:` URL rejects with workerd's `TypeError: Fetch API cannot load: <url>`; anything else fails as `unhooked-traffic` |
+| Outbound `fetch` | A `request` to a peer or fake service; a `data:` URL is read locally, outside the switch; a `blob:` URL rejects with workerd's `TypeError: Fetch API cannot load: <url>`; anything else fails as `unhooked-traffic`. At the top of the Worker's file, a peer, fake service, `data:` or `blob:` URL rejects with workerd's `Disallowed operation called within global scope` |
+| Service bindings (`services`) | `fetch()` is a `request` to the peer or fake service named `service`, whatever the `entrypoint`. Its other methods aren't supported yet: calling one (`env.API.getUser()`) fails the trial, unless the `env` option gives a fake binding with the same name |
+| Workflows (`workflows`) | Not supported yet. A Worker that defines a Workflow class can't load, because it imports `cloudflare:workers`. For a Workflow in another Worker (`script_name`), using one (`env.SIGNUP.create()`) fails the trial, unless the `env` option gives a fake binding with the same name |
 | `vars` | Plain `env` entries |
 
 `request.cf` is present on a `Request` a node received on its inbound connection (with deterministic `colo: "SJC"` and the other default properties), and follows that same `Request` when a Worker forwards it to a Durable Object stub. A `Request` the app builds itself, such as with `new Request(...)` or `stub.fetch(url, { method, ... })`, has `cf` null.
@@ -201,7 +204,7 @@ When the host runs under Ring 1 (`libtear_det` / `TEAR_SHM`, see [Determinism](/
 An emulator that's wrong produces false bugs or hides real ones, so `@anomaly/tear-cloudflare` is checked against real `workerd`, through Miniflare, in `examples/cloudflare-probes`:
 
 - **Ten probes** of Cloudflare semantics, each run against both `@anomaly/tear-cloudflare` and workerd, with workerd's outcomes recorded in `golden/workerd.json`: `storage-transaction`, `alarm-fires`, `eviction-keeps-storage`, `input-gate-holds`, `outbound-fetch`, `d1`, `kv`, `queues`, `hibernating-websockets` and `wait-until`. The unmodified probe app and its `wrangler.toml` run on both sides.
-- **A platform trace model** (`src/platform-model.ts`) generates seeded traces over storage (`get`, `put`, `delete` and their batch forms, `list`, `deleteAll`), transactions that commit or throw, `sql.exec`, alarms, eviction (a restart, `ctx.abort`), D1 and KV, and runs each serially on both targets; 20 traces must agree step for step.
+- **A platform trace model** (`src/platform-model.ts`) generates seeded traces over storage (`get`, `put`, `delete` and their batch forms, `list`, `deleteAll`), transactions that commit or throw (`transaction` and `transactionSync`), `sql.exec`, alarms, eviction (a restart, `ctx.abort`), D1 and KV, and runs each serially on both targets; 20 traces must agree step for step.
 - **Planted bugs** in the probes fail on both sides, so the probes can't pass by checking nothing.
 
 A real runtime can only be driven one thing at a time, so the probes that need an order force it through the app's own I/O, never a sleep: in `input-gate-holds`, request B is sent from inside the outbound handler while A is known to be suspended, and A is released only once the Worker reports that B left for the object. Building the platform model caught four places where the emulator differed from workerd, all fixed: `sql.exec` errors carry SQLite's result code, a SQLite-backed `deleteAll()` also drops the object's tables and alarm, `setAlarm` needs an `alarm()` handler, and a server's WebSocket close waits for the client's answering close.

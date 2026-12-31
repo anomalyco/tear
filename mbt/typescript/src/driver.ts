@@ -18,6 +18,7 @@ import {
   encodeDriverReply,
   FrameReassembler,
   ProtocolError,
+  raw,
   type CollectLabel,
   type Command,
   type DriverReply,
@@ -477,7 +478,10 @@ export async function serveDriverOn(
   target: Test<any, any, any, any>,
   lines: AsyncIterable<string>,
   write: (frame: string) => void,
+  options?: { readonly preemptClose?: boolean; readonly preemptDelayMs?: number },
 ): Promise<void> {
+  const preemptClose = options?.preemptClose === true;
+  const preemptDelayMs = Math.max(0, options?.preemptDelayMs ?? 0);
   const driver = new Driver(target);
   const reassembler = new FrameReassembler();
   let streamId = 1;
@@ -491,26 +495,156 @@ export async function serveDriverOn(
     }
     for (const chunk of encodeChunkedFrame(frame, streamId++)) write(chunk);
   };
-  for await (const line of lines) {
-    if (line.trim() === "") continue;
-    const assembled = reassembler.pushLine(line);
-    if (assembled === null) continue;
-    let decoded: { id: number; request: DriverRequest };
-    try {
-      decoded = decodeDriverRequest(assembled);
-    } catch (err) {
-      if (err instanceof ProtocolError && err.id !== undefined) {
-        send({ id: err.id, ok: false, error: { kind: "protocol", message: err.message } });
-        continue;
+  if (!preemptClose) {
+    for await (const line of lines) {
+      if (line.trim() === "") continue;
+      const assembled = reassembler.pushLine(line);
+      if (assembled === null) continue;
+      let decoded: { id: number; request: DriverRequest };
+      try {
+        decoded = decodeDriverRequest(assembled);
+      } catch (err) {
+        if (err instanceof ProtocolError && err.id !== undefined) {
+          send({ id: err.id, ok: false, error: { kind: "protocol", message: err.message } });
+          continue;
+        }
+        throw err;
       }
-      throw err;
+      send(await driver.handle(decoded.id, decoded.request));
     }
-    send(await driver.handle(decoded.id, decoded.request));
+    reassembler.finish();
+    return;
   }
+
+  let generation = 0;
+  let inFlight: Promise<void> = Promise.resolve();
+  let inFlightCount = 0;
+  let hasFatalError = false;
+  let fatalError: unknown;
+  const ABORT = Symbol("abort");
+  type NextLine = IteratorResult<string> | typeof ABORT;
+  let wakeRead: (() => void) | null = null;
+  const abortRead = (): void => {
+    const wake = wakeRead;
+    wakeRead = null;
+    wake?.();
+  };
+  const recordFatal = (gen: number, err: unknown): void => {
+    if (gen === generation && !hasFatalError) {
+      hasFatalError = true;
+      fatalError = err;
+      abortRead();
+    }
+  };
+  const enqueue = (gen: number, task: () => Promise<void> | void): void => {
+    inFlightCount += 1;
+    const run = async (): Promise<void> => {
+      try {
+        if (gen !== generation || hasFatalError) return;
+        await task();
+      } catch (err) {
+        recordFatal(gen, err);
+      } finally {
+        inFlightCount -= 1;
+      }
+    };
+    inFlight = inFlight.then(run);
+  };
+  const iter = lines[Symbol.asyncIterator]();
+  const nextLine = (): Promise<NextLine> => {
+    if (hasFatalError) return Promise.resolve(ABORT);
+    return new Promise<NextLine>((resolve, reject) => {
+      let settled = false;
+      const done = (value: NextLine) => {
+        if (settled) return;
+        settled = true;
+        wakeRead = null;
+        resolve(value);
+      };
+      wakeRead = () => done(ABORT);
+      iter.next().then(
+        (res) => done(res),
+        (err) => {
+          if (settled) return;
+          settled = true;
+          wakeRead = null;
+          reject(err);
+        },
+      );
+    });
+  };
+  try {
+    for (;;) {
+      const next = await nextLine();
+      if (next === ABORT || next.done) break;
+      const line = next.value;
+      if (line.trim() === "") continue;
+      let assembled: string | null;
+      let decoded: { id: number; request: DriverRequest };
+      try {
+        assembled = reassembler.pushLine(line);
+        if (assembled === null) continue;
+        decoded = decodeDriverRequest(assembled);
+      } catch (err) {
+        if (err instanceof ProtocolError && err.id !== undefined) {
+          const errId = err.id;
+          const errMessage = err.message;
+          const gen = generation;
+          enqueue(gen, () => {
+            send({ id: errId, ok: false, error: { kind: "protocol", message: errMessage } });
+          });
+          continue;
+        }
+        if (inFlightCount > 0) {
+          const gen = generation;
+          enqueue(gen, () => {
+            throw err;
+          });
+          break;
+        }
+        throw err;
+      }
+      if (decoded.request.op === "close" && inFlightCount > 0) {
+        if (preemptDelayMs > 0) {
+          let timer: ReturnType<typeof raw.setTimeout> | undefined;
+          try {
+            const waitIdle = async (): Promise<void> => {
+              while (inFlightCount > 0) {
+                await inFlight;
+                if (hasFatalError) return;
+              }
+            };
+            const delay = new Promise<void>((resolve) => {
+              timer = raw.setTimeout(resolve, preemptDelayMs);
+            });
+            await Promise.race([waitIdle(), delay]);
+          } finally {
+            if (timer !== undefined) raw.clearTimeout(timer);
+          }
+          if (hasFatalError) break;
+        }
+        if (inFlightCount > 0) {
+          generation += 1;
+          send(await driver.handle(decoded.id, decoded.request));
+          return;
+        }
+      }
+      const gen = generation;
+      enqueue(gen, async () => {
+        const reply = await driver.handle(decoded.id, decoded.request);
+        if (gen === generation && !hasFatalError) send(reply);
+      });
+    }
+  } finally {
+    wakeRead = null;
+    void iter.return?.().catch(() => {});
+  }
+  await inFlight;
+  if (hasFatalError) throw fatalError;
   reassembler.finish();
 }
 
 /** Serves a test's hooks on the channel tear gave this process. */
 export async function serveDriver(target: Test<any, any, any, any>): Promise<void> {
-  await serveChannel((lines, write) => serveDriverOn(target, lines, write));
+  await serveChannel((lines, write, opts) => serveDriverOn(target, lines, write, opts));
 }

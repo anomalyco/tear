@@ -103,6 +103,44 @@ export function collect(tag: string, category?: string): void {
  */
 const DEFECT_NAMES = new Set(["TypeError", "ReferenceError", "RangeError", "SyntaxError"]);
 
+/** `err instanceof ctor`, but false where a proxy's trap throws or the proxy is revoked. */
+export function isInstance<T>(err: unknown, ctor: abstract new (...args: never[]) => T): err is T {
+  try {
+    return err instanceof ctor;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The `Error` options that keep `thrown` as the cause, or none when reading it (or one of its own
+ * causes or `AggregateError` errors) throws: Jest and Vitest read those to print them, and Jest
+ * drops the whole file then.
+ */
+export function causeOptions(thrown: unknown): ErrorOptions | undefined {
+  if (thrown === undefined) return undefined;
+  try {
+    const seen = new Set<unknown>();
+    const pending: unknown[] = [thrown];
+    while (pending.length > 0) {
+      const value = pending.pop();
+      if ((typeof value !== "object" && typeof value !== "function") || value === null) continue;
+      if (seen.has(value)) continue;
+      seen.add(value);
+      const { message, stack } = value as { message?: unknown; stack?: unknown };
+      void [value instanceof Error, message, stack];
+      if ("cause" in value) pending.push(value.cause);
+      if ("errors" in value) {
+        const errors = value.errors;
+        if (Array.isArray(errors)) for (const error of errors) pending.push(error);
+      }
+    }
+    return { cause: thrown };
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether `err` is an Error, including one from another JavaScript realm (a `node:vm` context,
  * an iframe, jsdom): there `instanceof Error` is false, so fall back to the realm-independent
@@ -136,7 +174,16 @@ function isDefect(err: unknown): boolean {
   return false;
 }
 
+/** The thrown value's origin. Never throws: a value that can't be inspected is an assertion failure. */
 export function extractFailureOrigin(err: unknown, defaultPropertyId: string): FailureOrigin {
+  try {
+    return inspectFailureOrigin(err, defaultPropertyId);
+  } catch {
+    return { property: defaultPropertyId, operator: "assertion", verdict: "assertionFailed" };
+  }
+}
+
+function inspectFailureOrigin(err: unknown, defaultPropertyId: string): FailureOrigin {
   if (err && typeof err === "object" && "failureOrigin" in err) {
     const partial = (err as { failureOrigin?: Partial<FailureOrigin> }).failureOrigin;
     if (partial && typeof partial === "object") {

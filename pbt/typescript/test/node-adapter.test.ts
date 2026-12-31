@@ -8,7 +8,12 @@ import {
   gen,
   property,
 } from "@tear/pbt";
-import { createNodePropTest, type NodeTestFn, type NodeTestOptions } from "@tear/pbt/node";
+import {
+  createNodePropTest,
+  nodeLoadingFlags,
+  type NodeTestFn,
+  type NodeTestOptions,
+} from "@tear/pbt/node";
 import { replayCommandPath } from "../src/adapters/shared.ts";
 
 type Registration = {
@@ -199,6 +204,88 @@ describe("node replay commands name the file and its loader flags", () => {
       "node --import 'tsx' --experimental-transform-types --test " +
         "--test-name-pattern='named$' 'checks/rates.node.ts'",
     );
+  });
+
+  test("mixed preloads, imports, conditions and loaders retain their values in order", async () => {
+    const command = await replayCommand({
+      testFile: () => "example.ts",
+      execArgv: () => [
+        "-r", "./first.cjs",
+        "--require=./second file.cjs",
+        "--require", "./third.cjs",
+        "-r", "./last.cjs",
+        "--import=./one.mjs",
+        "--import", "./two.mjs",
+        "-C", "dev",
+        "--conditions=test",
+        "--conditions", "worker",
+        "--experimental-loader=./hook.mjs",
+        "--experimental-loader", "./other.mjs",
+        "--loader=./a.mjs",
+        "--loader", "./b.mjs",
+      ],
+    });
+    expect(command).toBe(
+      "node --require './first.cjs' --require './second file.cjs' " +
+        "--require './third.cjs' --require './last.cjs' --import './one.mjs' --import './two.mjs' " +
+        "--conditions 'dev' --conditions 'test' --conditions 'worker' " +
+        "--loader './hook.mjs' --loader './other.mjs' --loader './a.mjs' --loader './b.mjs' " +
+        "--test --test-name-pattern='named$' 'example.ts'",
+    );
+  });
+
+  test("flags that turn an option on or off are printed as what they add up to", () => {
+    const [transform, strip] = ["--experimental-transform-types", "--experimental-strip-types"];
+    const [noTransform, noStrip] = [
+      "--no-experimental-transform-types",
+      "--no-experimental-strip-types",
+    ];
+    const cases: [given: string[], printed: string[]][] = [
+      [["--strip-types"], [strip]],
+      [["--no-strip-types"], [noStrip]],
+      [["--strip-types", "--import", "tsx", "--no-strip-types"], ["--import 'tsx'", noStrip]],
+      // What an isolated child gets for `node --no-experimental-strip-types --test`.
+      [["--no-strip-types", noStrip], [noStrip]],
+      // Transforming types turns stripping on, but doesn't keep it on.
+      [["--no-strip-types", transform], [transform]],
+      [[transform, "--strip-types"], [transform]],
+      [[transform, "--no-strip-types"], [transform, noStrip]],
+      [["--no-strip-types", transform, noTransform], [noTransform, strip]],
+      [[noTransform], [noTransform]],
+      [
+        ["--no-experimental-detect-module", "--experimental-detect-module"],
+        ["--experimental-detect-module"],
+      ],
+    ];
+    for (const [given, printed] of cases) expect(nodeLoadingFlags(given)).toEqual(printed);
+  });
+
+  test("underscores in the name of a long option are read as dashes", () => {
+    expect(
+      nodeLoadingFlags([
+        "--experimental_loader=./my_hook.mjs",
+        "--no-strip-types",
+        "--strip_types",
+        "--no_experimental_detect_module",
+      ]),
+    ).toEqual([
+      "--loader './my_hook.mjs'",
+      "--experimental-strip-types",
+      "--no-experimental-detect-module",
+    ]);
+  });
+
+  test("non-option values whose suffix matches a type flag are ignored", () => {
+    expect(
+      nodeLoadingFlags([
+        "--test",
+        "--test-name-pattern",
+        ".*experimental-transform-types",
+        ".*experimental-strip-types",
+        "xxxxxexperimental-detect-module",
+        "--experimental-transform-types=1",
+      ]),
+    ).toEqual([]);
   });
 
   test("a test file outside the working directory is printed absolute", async () => {

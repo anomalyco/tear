@@ -8,6 +8,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { type ActOutcome, type PlatformAdapter, type Ran, type RuntimeAdapter, SystemFailure, type VirtualClock } from "../system/contract.ts";
+import { libuvErrno } from "../system/errno.ts";
 import { importApp, installPreloadHooks, registeredPreloadHooks } from "../system/preload.ts";
 import { nodeLoader } from "../system/runtime-state.ts";
 import { raw, rawMacrotask } from "../system/raw.ts";
@@ -17,7 +18,7 @@ import { type HeaderMap, type Message, type NodeInfo, type Schedule, type Schedu
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
 import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
 import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
-import { markFetchReset } from "./http-reset.ts";
+import { fetchRefusedError, fetchResetError } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
 import { type SpawnApi, currentNetTarget, isBunRuntime, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
@@ -28,10 +29,12 @@ import { type HttpPort, TearHttpServer, clientRequest, incoming } from "./node-h
 import { builtins } from "../builtins/runtime.ts";
 import {
   type BunWebSocketHandlers,
+  type SocketArguments,
   type WsPort,
   type WsServerHost,
   WsServer,
   WsSocket,
+  TearBunClientWebSocket,
   TearClientWebSocket,
   TearServerWebSocket,
   Topics,
@@ -171,6 +174,7 @@ type Slot = () => Message[];
 interface ClientConn {
   readonly conn: string;
   readonly to: string;
+  readonly url: string;
   /** Whether it's a `HEAD` request: its response has no body, whatever the server sent. */
   readonly head: boolean;
   state: "waiting" | "streaming" | "closed";
@@ -337,7 +341,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const self = this;
     this.wsPort = {
       node: () => this.nodeName(),
-      send: (m) => this.send(m),
+      trial: () => this.trial,
+      send: (m) => (m instanceof Promise ? this.sendRead(m) : this.send(m)),
       fail: (err) => this.lateFailures.push(err),
     };
     this.httpPort = {
@@ -761,6 +766,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.bodies.clear();
     for (const s of this.serverConns.values()) s.state = "closed";
     this.serverConns.clear();
+    this.trial += 1; // a message still being read belongs to the trial that ended
     this.outbox = [];
     this.events = [];
     this.escapes = [];
@@ -895,7 +901,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     };
     let c!: ClientConn;
     const response = new Promise<Response>((resolve, reject) => {
-      c = { conn, to: route.name, head: req.method === "HEAD", state: "waiting", resolve, reject, sent: () => entry.msg !== null };
+      c = { conn, to: route.name, url: req.url, head: req.method === "HEAD", state: "waiting", resolve, reject, sent: () => entry.msg !== null };
     });
     this.clientConns.set(conn, c);
     if (signal !== undefined && signal !== null) {
@@ -935,7 +941,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       return true;
     }
     if (this.exitedPids.has(target)) {
-      throw Object.assign(new Error(`kill ESRCH ${pid}`), { code: "ESRCH", errno: -3, syscall: "kill" });
+      throw Object.assign(new Error(`kill ESRCH ${pid}`), { code: "ESRCH", errno: libuvErrno("ESRCH"), syscall: "kill" });
     }
     return false;
   }
@@ -1004,8 +1010,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   /** The app's answer to `req`: from the route that matches, as in Bun, else from `fetch`. */
-  private answer({ options, routes, server }: BunHandler, req: Request): unknown {
-    const handler = matchRoute(routes, req) || options.fetch;
+  private answer({ options, routes, server }: BunHandler, req: Request, upgrade = false): unknown {
+    const handler = matchRoute(routes, req, upgrade) || options.fetch;
     return handler ? handler.call(server, req, server) : new Response(null, { status: 404 });
   }
 
@@ -1080,15 +1086,15 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.handler = { kind: "node", server };
   }
 
-  /** `new WebSocket(url, protocols)` in-band, or an escape for a destination outside the system. */
-  webSocket(url: string, protocols: string[]): object {
-    const route = this.route(url);
-    if (route === undefined || !/^wss?:/.test(url)) throw this.escape("WebSocket", url);
+  /** `new WebSocket()` in-band, or an escape for a destination outside the system. */
+  webSocket(asked: SocketArguments): object {
+    const route = this.route(asked.url);
+    if (route === undefined || !/^wss?:/.test(asked.url)) throw this.escape("WebSocket", asked.url);
     const conn = `${this.nodeName()}/${this.nextConn++}`;
-    // The configured engine's default; without one, that of the runtime this host runs on.
-    const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
-    const binaryType = engine === "node" ? "blob" : "nodebuffer";
-    const ws = new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, binaryType);
+    const ws =
+      this.engine() === "node"
+        ? new TearClientWebSocket(this.wsPort, conn, route.name, asked, "blob")
+        : new TearBunClientWebSocket(this.wsPort, conn, route.name, asked, "nodebuffer");
     this.wsClients.set(conn, ws);
     return ws;
   }
@@ -1100,7 +1106,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   /** The `ws` package's `WebSocket` client, as the shim over the in-band `WebSocket`. */
   wsClient(args: unknown[]): object {
-    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined);
+    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined, args[2] as ConstructorParameters<typeof WsSocket>[2], this.engine());
+  }
+
+  /** The configured engine; without one, that of the runtime this host runs on. */
+  engine(): "bun" | "node" {
+    return this.options.engine ?? (isBunRuntime ? "bun" : "node");
   }
 
   captureWsServer(server: WsServer): void {
@@ -1241,6 +1252,28 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.outbox.push(() => [m]);
   }
 
+  /**
+   * Keeps a place for a message still being read, which is the node's local I/O. Its sender handles
+   * a failed read. One read after its turn ended early goes out in a later turn of the same trial.
+   */
+  private sendRead(m: Promise<Message | null>): void {
+    const { trial } = this;
+    let read: Message | null = null;
+    let drained = false;
+    this.outbox.push(() => {
+      drained = true;
+      return read === null ? [] : [read];
+    });
+    trackLocalIo(m).then(
+      (msg) => {
+        if (msg === null) return;
+        read = msg;
+        if (drained && this.trial === trial) this.send(msg);
+      },
+      () => {},
+    );
+  }
+
   private abortClient(c: ClientConn, reason: unknown): void {
     if (c.state === "closed") return;
     const was = c.state;
@@ -1294,8 +1327,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         }
         return;
       case "reset": {
-        const err = markFetchReset(new TypeError(`fetch failed: ${c.to} reset the connection (${m.reason})`));
+        const engine = this.engine();
         const was = c.state;
+        const err =
+          was === "waiting" && m.refused === true
+            ? fetchRefusedError(`fetch failed: ${c.to} refused the connection (${m.reason})`, c.url, engine)
+            : fetchResetError(`fetch failed: ${c.to} reset the connection (${m.reason})`, engine);
         c.state = "closed";
         c.detach?.();
         if (was === "waiting") c.reject(err);
@@ -1317,26 +1354,32 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     s.reader?.cancel(m.reason).catch(() => {});
   }
 
+  /** A connection a peer opened, now being handled. */
+  private serverConn(m: WireMessage, abort: AbortController): ServerConn {
+    const s: ServerConn = { conn: m.conn, peer: m.from, abort, state: "handling", status: 0, headers: {}, parts: [], ended: false, error: undefined, failed: false };
+    this.serverConns.set(m.conn, s);
+    return s;
+  }
+
+  /** What `Bun.serve` answers when its handler throws: the `error` handler's response, else a 500. */
+  private async answerError({ options, server }: Extract<Handler, { kind: "bun" }>, req: Request, err: unknown): Promise<Response> {
+    try {
+      const res: unknown = await options.error?.call(server, err);
+      if (res instanceof Response) return withCookies(req, res);
+    } catch {
+      // As without `error`.
+    }
+    return new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 });
+  }
+
   private async inbound(m: Extract<WireMessage, { kind: "request" }>): Promise<void> {
     const node = this.nodeName();
     const handler = this.handler;
-    const s: ServerConn = {
-      conn: m.conn,
-      peer: m.from,
-      abort: new AbortController(),
-      state: "handling",
-      status: 0,
-      headers: {},
-      parts: [],
-      ended: false,
-      error: undefined,
-      failed: false,
-    };
-    this.serverConns.set(m.conn, s);
+    const s = this.serverConn(m, new AbortController());
     if (handler === null) {
       s.state = "closed";
       this.serverConns.delete(m.conn);
-      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason: `${node} isn't serving (no Bun.serve)` });
+      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason: `${node} isn't serving (no Bun.serve)`, refused: true });
       return;
     }
     const init: RequestInit = { method: m.method, headers: webHeaders(m.headers), signal: s.abort.signal };
@@ -1347,18 +1390,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       if (handler.kind === "node") {
         res = await handler.server.handle(m.conn, req);
       } else {
-        const { options, server } = handler;
         try {
           res = await this.answer(handler, req);
+          if (res instanceof Response) res = withCookies(req, res);
         } catch (err) {
-          try {
-            res = await options.error?.call(server, err);
-          } catch {
-            // Answered below, as without `error`.
-          }
-          if (!(res instanceof Response)) return this.respond(s, new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 }));
+          res = await this.answerError(handler, req, err);
         }
-        if (res instanceof Response) res = withCookies(req, res);
       }
       this.respond(s, res);
     });
@@ -1368,25 +1405,25 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   /**
    * A `ws-open` from a peer: a `ws` `WebSocketServer` takes it if one listens on its path, else
    * `Bun.serve`'s route or fetch handler gets it as an upgrade request; `server.upgrade()` accepts it
-   * (`ws-accept`, then the `open` handler), and any other answer refuses it (a `reset`).
+   * (`ws-accept`, then the `open` handler), and any other answer refuses it (a `response`).
+   * Nothing serving is a `reset`.
    */
   private async inboundWs(m: Extract<WireMessage, { kind: "ws-open" }>): Promise<void> {
     const node = this.nodeName();
-    const refuse = (reason: string) => {
+    const reset = (reason: string, refused?: true) => {
       this.closedConns.add(m.conn);
-      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason });
+      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason, ...(refused && { refused }) });
     };
     const httpUrl = m.url.replace(/^ws(s?):/, "http$1:");
     const key = Buffer.from(m.conn.padEnd(16, "=").slice(0, 16)).toString("base64");
     const parsedUrl = new URL(httpUrl);
-    const headers: Record<string, string> = {
-      upgrade: "websocket",
-      connection: "Upgrade",
-      "sec-websocket-version": "13",
-      "sec-websocket-key": key,
-      host: parsedUrl.host,
-    };
-    if (m.protocols.length > 0) headers["sec-websocket-protocol"] = m.protocols.join(", ");
+    const headers = webHeaders(m.headers ?? {});
+    if (!headers.has("host")) headers.set("host", parsedUrl.host);
+    headers.set("upgrade", "websocket");
+    headers.set("connection", "Upgrade");
+    headers.set("sec-websocket-version", "13");
+    headers.set("sec-websocket-key", key);
+    if (m.protocols.length > 0) headers.set("sec-websocket-protocol", m.protocols.join(", "));
     const shim = this.wsShimServers.find((w) => w.accepts(parsedUrl));
     if (shim !== undefined) {
       const check = shim.ownCheck();
@@ -1394,7 +1431,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       const req = incoming({
         method: "GET",
         url: parsedUrl.pathname + parsedUrl.search,
-        headers: new Headers(headers),
+        headers,
       });
       (req.socket as { encrypted: boolean }).encrypted = parsedUrl.protocol === "https:";
       req.complete = true;
@@ -1411,8 +1448,19 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const abort = new AbortController();
     const req = new Request(httpUrl, { method: "GET", headers, signal: abort.signal });
     const handler = this.handler;
-    if (handler === null || handler.kind !== "bun" || handler.options.websocket === undefined) {
-      refuse(`${node} serves no WebSockets`);
+    if (handler?.kind !== "bun") {
+      // Another path than its WebSocketServer's: ws refuses with a 400. No upgrade listener: Node
+      // answers as any request.
+      const other = this.wsShimServers.some((w) => w.ownCheck() === null);
+      if (!other) {
+        if (handler === null) return reset(`${node} isn't serving`, true);
+        if (handler.server.listenerCount("upgrade") > 0) return reset(`${node} serves no WebSockets`);
+      }
+      const s = this.serverConn(m, abort);
+      const ran = await this.run(async () => {
+        this.respond(s, other || handler === null ? new Response("Bad Request", { status: 400 }) : await handler.server.handle(m.conn, req));
+      });
+      if (!ran.done) ran.result.catch(() => {});
       return;
     }
     const { options } = handler;
@@ -1422,9 +1470,10 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const ran = await this.run(async () => {
       let res: unknown;
       try {
-        res = await this.answer(handler, req);
+        res = await this.answer(handler, req, true);
+        if (res instanceof Response) res = withCookies(req, res);
       } catch (err) {
-        res = err;
+        if (pending.upgraded === null) res = await this.answerError(handler, req, err);
       } finally {
         if (this.pendingUpgrades.get(m.conn) === pending) this.pendingUpgrades.delete(m.conn);
       }
@@ -1432,7 +1481,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       if (pending.cancelled) return;
       const up = pending.upgraded;
       if (up === null) {
-        refuse(`${node} refused the upgrade${res instanceof Response ? ` (${res.status})` : res instanceof Error ? ` (${res.message})` : ""}`);
+        this.respond(this.serverConn(m, abort), res);
         return;
       }
       if (res instanceof Response) this.checkFailed("response-twice", `${m.conn}: the fetch handler upgraded the request and also returned a Response`);

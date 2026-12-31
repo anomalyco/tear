@@ -65,6 +65,12 @@ function shellEnvAssignment(name: string, value: string): string {
   );
 }
 
+/**
+ * The file Jest is running, from its test state, available only inside a running test. Jest does
+ * not expose the CLI's `--config` or `--testMatch` flags to the worker, so a project that runs
+ * these tests under its own config or match pattern must pass `testCommand` to print those flags
+ * in the replay line.
+ */
 function jestTestFile(): string | undefined {
   return expectTestFile(importedJestExpect ?? (globalThis as Record<string, unknown>).expect);
 }

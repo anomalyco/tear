@@ -2,7 +2,10 @@
 
 use super::driver::DriverProcess;
 use super::transcript::{hash as transcript_hash, write_data_root, Divergence, Transcript};
-use crate::host_link::{default_call_timeout, HostCommand, HostLink, ProcessLink};
+use crate::host_link::{
+    default_call_timeout, encode_close_frame, with_timeout_hint, HostCommand, HostLink,
+    ProcessLink, CALL_TIMEOUT_ENV, MAX_CALL_TIMEOUT,
+};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -13,7 +16,7 @@ use tear_mbt_core::system::{
     MessageKind, NodeInfo, SystemAdapter, SystemAnswer, SystemNeed, SystemReply, TurnItem,
 };
 use tear_protocol::{
-    check_reply_labels, decode_reassembled_reply, encode_chunked_frame, encode_request, DoneEntry,
+    check_reply_labels, decode_reassembled_reply, encode_request, frame_lines, DoneEntry,
     ErrorKind, Limits, ReplyOutcome, Request, Schedule, StepSchedules, TurnBody,
 };
 
@@ -193,11 +196,11 @@ impl SystemHosts {
     }
 
     /// How long a host has for each reply (default 10 s) and for `open` (default 30 s, a first
-    /// start included).
+    /// start included), each at most 24 h.
     #[must_use]
     pub fn with_timeouts(mut self, call: Duration, open: Duration) -> Self {
-        self.call_timeout = call;
-        self.open_timeout = open;
+        self.call_timeout = call.min(MAX_CALL_TIMEOUT);
+        self.open_timeout = open.min(MAX_CALL_TIMEOUT);
         if let Some(driver) = self.driver.as_mut() {
             driver.set_call_timeout(call);
         }
@@ -347,6 +350,7 @@ impl SystemHosts {
         } else {
             self.call_timeout
         };
+        let timeout_env = (!matches!(req, Request::Open { .. })).then_some(CALL_TIMEOUT_ENV);
         let limits = self.limits;
         let h = &mut self.hosts[i];
         let id = h.next_id;
@@ -355,7 +359,7 @@ impl SystemHosts {
             Ok(f) => f,
             Err(e) => return (Vec::new(), Err(e.to_string())),
         };
-        let wire_chunks = match encode_chunked_frame(&frame, id, limits) {
+        let wire_chunks = match frame_lines(&frame, id, limits) {
             Ok(chunks) => chunks,
             Err(e) => return (frame, Err(e.to_string())),
         };
@@ -373,14 +377,26 @@ impl SystemHosts {
             }
         };
         let mut send_res = Ok(());
+        h.link.set_write_timeout(timeout);
         for chunk in &wire_chunks {
             if let Err(err) = h.link.send(chunk) {
                 send_res = Err(err);
                 break;
             }
         }
+        let close = if !matches!(req, Request::Close | Request::Describe) {
+            let close_id = h.next_id;
+            encode_close_frame(close_id).map(|f| (close_id, f))
+        } else {
+            None
+        };
+        let close_ref = close.as_ref().map(|(cid, f)| (*cid, f.as_slice()));
         let result = send_res
-            .and_then(|()| h.link.recv(timeout))
+            .and_then(|()| {
+                h.link
+                    .recv_with_timeout_close(timeout, close_ref)
+                    .map_err(|problem| with_timeout_hint(problem, timeout_env))
+            })
             .map_err(|p| with_log(h, p))
             .and_then(|line| {
                 let reply = decode_reassembled_reply(&line, limits).map_err(|e| {
@@ -1026,6 +1042,58 @@ mod tests {
         let hosts = hosts.with_record_dir("/rec");
         assert_eq!(hosts.record_dir("a"), Some(PathBuf::from("/rec/a")));
         assert_eq!(hosts.record_dir("b c"), Some(PathBuf::from("/rec/b_c")));
+    }
+
+    #[test]
+    fn timeouts_above_the_maximum_are_clamped() {
+        let hosts = SystemHosts::new(vec![spec("a")], ["a"], Path::new("/t"))
+            .with_timeouts(Duration::MAX, Duration::MAX);
+        assert_eq!(hosts.call_timeout, MAX_CALL_TIMEOUT);
+        assert_eq!(hosts.open_timeout, MAX_CALL_TIMEOUT);
+    }
+
+    /// A host may take longer than a call to read its open. A later write to it, and every write
+    /// to the driver, gets the call timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_gets_the_open_timeout_to_read_its_open() {
+        let dir = tempfile::tempdir().unwrap();
+        // More than a pipe holds: writing a frame with it takes a process that reads.
+        let big = "x".repeat(256 * 1024);
+        let host = SystemHostSpec {
+            nodes: vec![big.clone()],
+            command: crate::host_link::late_host(),
+            ..spec("a")
+        };
+        let mut hosts = SystemHosts::new(vec![host], ["a"], dir.path())
+            .with_timeouts(Duration::from_millis(100), Duration::from_secs(30))
+            .with_driver(DriverProcess::new(
+                HostCommand::new("sleep").arg("30").ring2_only(),
+            ));
+        hosts
+            .answer(SystemNeed::Open {
+                host: "a".to_owned(),
+                seed: 1,
+                now_ns: 0,
+                nodes: Vec::new(),
+                bug: None,
+            })
+            .expect("the host reads its open after longer than a call");
+        let act = SystemNeed::Act {
+            id: 1,
+            node: big.clone(),
+            action: Value::Null,
+            now_ns: 0,
+            schedules: BTreeMap::new(),
+        };
+        let driver_open = SystemNeed::DriverOpen {
+            seed: 1,
+            bug: Some(big),
+        };
+        for need in [act, driver_open] {
+            let problem = hosts.answer(need).expect_err("it never reads this");
+            assert!(problem.contains("no write for 0.1s"), "{problem}");
+        }
     }
 
     /// Its `dataDir` would be the shared directory, wiped when it opens.

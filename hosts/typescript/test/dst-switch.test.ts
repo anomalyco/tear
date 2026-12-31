@@ -117,6 +117,32 @@ describe("ReplaySwitch service headers", () => {
     });
   });
 
+  test("a json reply has its length in bytes, unless its headers have one", () => {
+    const get = (conn: string): Message => ({
+      conn,
+      from: "app",
+      to: "api",
+      kind: "request",
+      method: "GET",
+      url: "http://api.tear.test/a",
+      headers: {},
+      body: null,
+    });
+    const sw = makeSwitch();
+    sw.absorb("app", "h", replyWith([get("c1"), get("c2"), get("c3")]));
+    const json = { a: "\u00e9" };
+    sw.replyService("api", "api#1", { kind: "respond", status: 200, json });
+    sw.replyService("api", "api#2", { kind: "respond", status: 200, headers: { "Content-Length": "99" }, json });
+    sw.replyService("api", "api#3", { status: 200, json });
+
+    const type = "application/json";
+    expect(sw.ready().map((item) => (sw.take(item).msg as { headers?: unknown }).headers)).toEqual([
+      { "content-type": type, "content-length": "10" },
+      { "content-type": type, "content-length": "99" },
+      { "content-type": type, "content-length": "10" },
+    ]);
+  });
+
   test("replyService parses raw HTTP text when headers is explicitly null", () => {
     const sw = makeSwitch();
     sw.absorb(
@@ -150,5 +176,36 @@ describe("ReplaySwitch service headers", () => {
       headers: { "content-type": "text/plain" },
       body: { text: "hi" },
     });
+  });
+
+  test("replyService drops framing headers and non-object headers on plain responses, matching servicePart", () => {
+    const get = (conn: string): Message => ({
+      conn,
+      from: "app",
+      to: "api",
+      kind: "request",
+      method: "GET",
+      url: "http://api.tear.test/a",
+      headers: {},
+      body: null,
+    });
+    const sw = makeSwitch();
+    sw.absorb("app", "h", replyWith([get("c1"), get("c2"), get("c3"), get("c4"), get("c5"), get("c6")]));
+    sw.replyService("api", "api#1", { status: 200, headers: { "Transfer-Encoding": "chunked", "Content-Length": "999", Connection: "keep-alive", "X-Tag": "a" }, json: { ok: true } });
+    sw.replyService("api", "api#2", { status: 200, headers: { "TRANSFER-ENCODING": ["gzip", "chunked"], "X-Tag": "b" }, text: "ok" });
+    sw.replyService("api", "api#3", { status: 200, headers: ["a"], text: "ok" });
+    sw.replyService("api", "api#4", { status: 200, headers: "x", text: "ok" });
+    sw.replyService("api", "api#5", { status: 200, headers: null, text: "ok" });
+    // Low-level tagged respond keeps caller headers as given.
+    sw.replyService("api", "api#6", { kind: "respond", status: 200, headers: { "Transfer-Encoding": "chunked", "Content-Length": "99" }, json: { ok: true } });
+
+    expect(sw.ready().map((item) => (sw.take(item).msg as { headers?: unknown }).headers)).toEqual([
+      { "x-tag": "a", "content-type": "application/json", "content-length": "11" },
+      { "x-tag": "b" },
+      {},
+      {},
+      {},
+      { "transfer-encoding": "chunked", "content-length": "99", "content-type": "application/json" },
+    ]);
   });
 });

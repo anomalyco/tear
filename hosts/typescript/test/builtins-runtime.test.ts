@@ -9,6 +9,7 @@ import { builtins } from "../src/builtins/index.ts";
 import { effect } from "../src/effect/system/index.ts";
 import { createVirtualClock } from "../src/system/contract.ts";
 import { currentTimeHandler } from "../src/system/hooks.ts";
+import { virtualTrialClock } from "../src/virtual-clock.ts";
 import { T0 } from "./wire.ts";
 
 test("builtins(): a timer that fired another one inside it can still clear itself by id", async () => {
@@ -660,6 +661,197 @@ describe("builtins(): timer failure drains and round limits", () => {
       rt.uninstall();
     }
   });
+
+  test("a timer that a clock move or a later request fires runs its nextTicks before its promises", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    const order: string[] = [];
+    const arm = (name: string, ms: number) =>
+      setTimeout(() => {
+        void Promise.resolve().then(() => order.push(`${name} promise`));
+        process.nextTick(() => order.push(`${name} tick`));
+      }, ms);
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => {
+        arm("moved", 5);
+        arm("late", 10);
+      }, T0);
+      expect(await rt.advance("a", T0 + 5n * MS)).toBe(1);
+      await rt.run("a", () => {}, T0 + 10n * MS);
+      expect(order).toEqual(["moved tick", "moved promise", "late tick", "late promise"]);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("a node entered again while advance waits stays the active node when it finishes", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => void setTimeout(() => {}, 5), T0);
+      rt.enter("b");
+      let entered: ReturnType<typeof currentTimeHandler> = null;
+      const move = rt.advance("a", T0 + 5n * MS);
+      void Promise.resolve().then(() => {
+        rt.enter("a");
+        entered = currentTimeHandler();
+      });
+      await move;
+      expect(entered).not.toBeNull();
+      expect(currentTimeHandler()).toBe(entered);
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("advance purge: previous node purged while waiting clears active handler", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => void setTimeout(() => {}, 5), T0);
+      rt.enter("b");
+      const move = rt.advance("a", T0 + 5n * MS);
+      rt.purge("b");
+      await move;
+      expect(currentTimeHandler()).toBeNull();
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("advance purge: nested advance restores outer node then clears purged current", async () => {
+    const rt = builtins();
+    const clock = createVirtualClock(T0);
+    let bHandler!: ReturnType<typeof currentTimeHandler>;
+    let firedHandler!: ReturnType<typeof currentTimeHandler>;
+    rt.install(1n, clock);
+    try {
+      await rt.run("a", () => void setTimeout(() => {}, 5), T0);
+      await rt.run("b", () => {
+        setTimeout(() => {
+          void rt.advance("a", T0 + 5n * MS);
+          void Promise.resolve().then(() => rt.purge("c"));
+        }, 5);
+        setTimeout(() => {
+          firedHandler = currentTimeHandler();
+        }, 10);
+      }, T0);
+      bHandler = currentTimeHandler();
+      rt.enter("c");
+      await rt.advance("b", T0 + 10n * MS);
+      expect(firedHandler).toBe(bHandler);
+      expect(currentTimeHandler()).toBeNull();
+    } finally {
+      rt.uninstall();
+    }
+  });
+
+  test("advance purge: one runtime restores another runtime's active handler", async () => {
+    const rt1 = builtins();
+    const rt2 = builtins();
+    const clock = createVirtualClock(T0);
+    rt1.install(1n, clock);
+    rt2.install(2n, clock);
+    try {
+      await rt1.run("a", () => void setTimeout(() => {}, 5), T0);
+      rt1.enter("b");
+      rt2.enter("x");
+      const x = currentTimeHandler();
+      const move = rt1.advance("a", T0 + 5n * MS);
+      rt1.purge("b");
+      await move;
+      expect(currentTimeHandler()).toBe(x);
+    } finally {
+      rt2.uninstall();
+      rt1.uninstall();
+    }
+  });
+
+  // Each move starts next to a promise chain, which finishes before the timer it would fire.
+  const soon = async (then: () => void) => {
+    for (let i = 0; i < 20; i++) await null;
+    then();
+  };
+  const moves: [name: string, move: (rt: ReturnType<typeof builtins>, trial: ReturnType<typeof virtualTrialClock>) => Promise<unknown>, fired: unknown, seenAt: number][] = [
+    ["advance", (rt) => rt.advance("a", T0 + 10n * MS), 0, 4],
+    ["runAllTimers", (_rt, trial) => trial.handle.runAllTimers({ maxMs: 9 }), 0, 4],
+    ["a later request", (rt, trial) => (trial.clock.setNowNs(T0 + 10n * MS), rt.run("a", () => "ran", T0 + 10n * MS)), { done: true, value: "ran" }, 10],
+  ];
+  test("advanceToNextTimer goes to the timer that is next once queued microtasks have run", async () => {
+    for (const [change, moved, ran] of [
+      ["clear", null, []],
+      ["set", 1, ["t1 at 5"]],
+      ["refresh", 10, ["t10 at 14"]],
+    ] as const) {
+      const rt = builtins();
+      const trial = virtualTrialClock(rt, "a", T0);
+      const log: string[] = [];
+      const at = () => Date.now() - Number(T0 / MS);
+      rt.install(1n, trial.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await rt.run("a", () => void (id = setTimeout(() => log.push(`t10 at ${at()}`), 10)), T0);
+        await trial.handle.advanceMs(4);
+        void rt.run("a", () => soon(() => {
+          if (change === "clear") clearTimeout(id);
+          else if (change === "set") setTimeout(() => log.push(`t1 at ${at()}`), 1);
+          else id.refresh();
+        }), T0 + 4n * MS);
+        expect([change, await trial.handle.advanceToNextTimer(), log, trial.handle.nowMs() - Number(T0 / MS)]).toEqual([change, moved, [...ran], 4 + (moved ?? 0)]);
+      } finally {
+        rt.uninstall();
+      }
+    }
+  });
+
+  for (const [name, move, fired, seenAt] of moves) {
+    test(`a queued microtask can clear or refresh the timer that ${name} is about to fire`, async () => {
+      const rt = builtins();
+      const trial = virtualTrialClock(rt, "a", T0);
+      const log: string[] = [];
+      const at = () => Date.now() - Number(T0 / MS);
+      rt.install(1n, trial.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await rt.run("a", () => void (id = setTimeout(() => log.push(`cleared ran at ${at()}`), 10)), T0);
+        await rt.advance("a", T0 + 4n * MS);
+        trial.clock.setNowNs(T0 + 4n * MS);
+        void soon(() => clearTimeout(id));
+        expect(await move(rt, trial)).toEqual(fired);
+        expect(log).toEqual([]);
+        expect(rt.pendingTimers("a")).toEqual([]);
+        // Nothing ran, so the clock stays where it was before the move.
+        expect(trial.handle.nowMs() - Number(T0 / MS)).toBe(seenAt);
+      } finally {
+        rt.uninstall();
+      }
+
+      const again = builtins();
+      const second = virtualTrialClock(again, "a", T0);
+      again.install(1n, second.clock);
+      try {
+        let id!: ReturnType<typeof setTimeout>;
+        await again.run("a", () => void (id = setTimeout(() => log.push(`ran at ${at()}`), 10)), T0);
+        // Due at 10, until the microtask refreshes it for another 10 ms from the time it reads.
+        await again.advance("a", T0 + 4n * MS);
+        second.clock.setNowNs(T0 + 4n * MS);
+        void soon(() => {
+          log.push(`microtask at ${at()}`);
+          id.refresh();
+        });
+        await move(again, second);
+        expect(log).toEqual([`microtask at ${seenAt}`]);
+        second.clock.setNowNs(T0 + 30n * MS);
+        await again.run("a", () => {}, T0 + 30n * MS);
+        expect(log.slice(1)).toEqual([`ran at ${seenAt + 10}`]);
+      } finally {
+        again.uninstall();
+      }
+    });
+  }
 
   test("immediates that start clock moves still count toward maxRounds", async () => {
     const rt = builtins({ maxRounds: 10 });

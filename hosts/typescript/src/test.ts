@@ -32,6 +32,7 @@ import {
   encodeChunkedFrame,
   encodeSystemReply,
   unencodable,
+  unicodeOnly,
 } from "./system/protocol.ts";
 import type { Schedule, ScheduleLog } from "./protocol.ts";
 import type { SchedulerProgress } from "./schedule.ts";
@@ -347,13 +348,78 @@ function preview(value: unknown): string {
   } catch {
     text = String(value);
   }
-  return text.length > MAX_PREVIEW ? text.slice(0, MAX_PREVIEW) + "…" : text;
+  // Half a character can't be sent to tear, so none is kept and the cut doesn't make one.
+  const clean = (text as string & { toWellFormed(): string }).toWellFormed();
+  if (clean.length <= MAX_PREVIEW) return clean;
+  const last = clean.charCodeAt(MAX_PREVIEW - 1);
+  return clean.slice(0, last >= 0xd800 && last <= 0xdbff ? MAX_PREVIEW - 1 : MAX_PREVIEW) + "…";
 }
 
-/** Whether a and b are the same JSON value: objects by keys, arrays in order. */
+/**
+ * A failed assertion's value as the failure carries it, serialized once so a toJSON or getter
+ * runs once: its preview when tear can't take it (a bigint, a cycle, half a character).
+ */
+function jsonSafe(value: unknown): unknown {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? undefined : JSON.parse(unicodeOnly(text));
+  } catch {
+    return preview(value);
+  }
+}
+
+/** A built-in's kind and what it holds where Object.keys can't see it; undefined for any other object. */
+function hiddenContent(value: object): unknown[] | undefined {
+  const { types } = util;
+  if (types.isMap(value)) return ["map"]; // their entries are compared by sameEntries
+  if (types.isSet(value)) return ["set"];
+  if (types.isDate(value)) return ["date", value.getTime()];
+  if (types.isRegExp(value)) return ["regexp", value.source, value.flags];
+  if (types.isNativeError(value)) return ["error", value.name, value.message];
+  if (types.isSharedArrayBuffer(value)) return ["sab", Buffer.from(value).toString("latin1")];
+  if (types.isArrayBuffer(value)) {
+    const { detached } = value as { detached?: boolean }; // ES2024. Reading a detached buffer throws.
+    return ["ab", detached || Buffer.from(value).toString("latin1")];
+  }
+  // Not instanceof, which misses these from another realm.
+  const tag = Object.prototype.toString.call(value);
+  if (tag === "[object URL]") return ["url", (value as URL).href];
+  try {
+    if (tag === "[object Headers]" || tag === "[object URLSearchParams]" || tag === "[object FormData]") return [tag, [...(value as Iterable<unknown>)]];
+    // Node tags a File as File, Bun as Blob. The bytes can't be read without waiting.
+    if (tag === "[object Blob]" || tag === "[object File]") {
+      const { size, type, name } = value as File;
+      if (typeof size === "number") return ["blob", size, type, name];
+    }
+  } catch {
+    // A prototype, or an object that only claims the tag: compared by its keys.
+  }
+  return undefined;
+}
+
+type Entries = ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>;
+
+/** Whether two Maps, or two Sets, hold deeply equal entries, in any order. */
+function sameEntries(a: Entries, b: Entries): boolean {
+  if (a.size !== b.size) return false;
+  const x = new Map<unknown, unknown>(a.entries());
+  const y = new Map<unknown, unknown>(b.entries());
+  const unmatched = (from: typeof x, to: typeof x) => [...from].filter(([key, value]) => !to.has(key) || !deepEqual(value, to.get(key)));
+  // An object key or member has no lookup by content, so those are matched one by one.
+  const rest = unmatched(y, x);
+  return unmatched(x, y).every((entry) => {
+    const at = rest.findIndex((other) => deepEqual(entry, other));
+    if (at >= 0) rest.splice(at, 1);
+    return at >= 0;
+  });
+}
+
+/** Whether a and b are deeply equal: objects by keys, arrays in order, Maps, Sets, Dates and the like by content. */
 export function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (!deepEqual(hiddenContent(a), hiddenContent(b))) return false;
+  if ((util.types.isMap(a) || util.types.isSet(a)) && !sameEntries(a, b as Entries)) return false;
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
@@ -371,7 +437,7 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 
 /** Whether value matches pattern: every field the pattern names equals, others ignored. */
 export function matchesPattern(value: unknown, pattern: unknown): boolean {
-  if (pattern === null || typeof pattern !== "object") return deepEqual(value, pattern);
+  if (pattern === null || typeof pattern !== "object" || hiddenContent(pattern) !== undefined) return deepEqual(value, pattern);
   if (Array.isArray(pattern)) {
     if (!Array.isArray(value) || value.length !== pattern.length) return false;
     for (let i = 0; i < pattern.length; i++) if (!matchesPattern(value[i], pattern[i])) return false;
@@ -402,8 +468,8 @@ export function expect<T>(actual: T, name: string): { toEqual(expected: T): void
       throw new TestFailure({
         name: assertion,
         message: "expected " + preview(expected) + ", observed " + preview(actual),
-        expected,
-        observed: actual,
+        expected: jsonSafe(expected),
+        observed: jsonSafe(actual),
       });
     },
     toMatch(pattern: DeepPartial<T>): void {
@@ -411,8 +477,8 @@ export function expect<T>(actual: T, name: string): { toEqual(expected: T): void
       throw new TestFailure({
         name: assertion,
         message: "observed " + preview(actual) + " does not match pattern " + preview(pattern),
-        pattern,
-        observed: actual,
+        pattern: jsonSafe(pattern),
+        observed: jsonSafe(actual),
       });
     },
   };
@@ -534,7 +600,12 @@ function servicePart(part: unknown): unknown {
     throw new Failed("defect", "a service reply part kind is respond, send, end or cut");
   }
   const status = typeof p["status"] === "number" ? p["status"] : 200;
-  const headers: Record<string, unknown> = typeof p["headers"] === "object" && p["headers"] !== null ? { ...(p["headers"] as Record<string, unknown>) } : {};
+  const own = p["headers"];
+  const headers: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(typeof own === "object" && own !== null && !Array.isArray(own) ? own : {})) {
+    // Framed below: HTTP clients refuse a second Content-Length, or a Transfer-Encoding beside it.
+    if (!["content-length", "transfer-encoding", "connection"].includes(name.toLowerCase())) headers[name] = value;
+  }
   let body = "";
   if (typeof p["json"] !== "undefined") {
     body = JSON.stringify(p["json"]);
@@ -777,6 +848,7 @@ export class LocalTrial {
   private readonly seed: bigint;
   private readonly bug: string | undefined;
   private readonly entries: HostEntry[] = [];
+  private readonly openedEntries: HostEntry[] = [];
   private readonly byName = new Map<string, HostEntry>();
   private readonly executor: LocalExecutor;
   private readonly serviceNames: readonly string[];
@@ -808,6 +880,9 @@ export class LocalTrial {
   /** How many decisions each stream has already reported. */
   private readonly reported = new Map<DecisionStream, { decisions: number; forced: number }>();
   private closed = false;
+  private closePromise: Promise<void> | null = null;
+  private pendingOpen: Promise<void> | null = null;
+  private lateCloseError: unknown;
   private readonly world: AnyCheckWorld;
 
   constructor(
@@ -897,12 +972,37 @@ export class LocalTrial {
   async open(): Promise<void> {
     this.events = [];
     this.reportedEvents = 0;
-    const opened: HostEntry[] = [];
     try {
       for (const entry of this.entries) {
-        entry.app = await this.executor.run(entry.name, () => entry.host.open(entry.ctx), false);
-        opened.push(entry);
+        if (this.closed) return;
+        let donePending!: () => void;
+        this.pendingOpen = new Promise<void>((resolve) => {
+          donePending = resolve;
+        });
+        let openedOk = false;
+        try {
+          const app = await this.executor.run(entry.name, () => entry.host.open(entry.ctx), false);
+          if (this.closed) {
+            try {
+              await entry.host.close?.(app, entry.ctx);
+            } catch (closeErr) {
+              if (this.lateCloseError === undefined) this.lateCloseError = closeErr;
+            }
+            return;
+          }
+          entry.app = app;
+          this.openedEntries.push(entry);
+          openedOk = true;
+        } finally {
+          this.pendingOpen = null;
+          donePending();
+        }
+        if (!openedOk) return;
         const made = await this.executor.run(entry.name, () => entry.host.scheduler?.(entry.app), false);
+        if (this.closed) {
+          for (const scheduler of schedulersOf(made)) scheduler.teardown();
+          return;
+        }
         entry.schedulers = schedulersOf(made);
         // A db scheduler orders statements and runs none of the app's tasks, so it may share the
         // builtins runtime; a runtime scheduler runs the app itself and cannot.
@@ -910,19 +1010,15 @@ export class LocalTrial {
           throw new Failed("defect", 'host "' + entry.name + '": clock: "virtual" and a runtime scheduler are exclusive: use one or the other');
         }
       }
+      if (this.closed) return;
       await this.settleHosts();
+      if (this.closed) return;
       await this.observeHosts();
+      if (this.closed) return;
       await this.checkOn();
     } catch (err) {
-      for (const entry of opened.reverse()) {
-        try {
-          await this.executor.run(entry.name, () => entry.host.close?.(entry.app, entry.ctx), false);
-        } catch {
-          // The trial is over either way.
-        }
-        for (const scheduler of entry.schedulers) scheduler.teardown();
-      }
-      this.executor.teardown();
+      if (this.closed) return;
+      await this.close().catch(() => {});
       throw this.named(err, "open");
     }
   }
@@ -980,14 +1076,17 @@ export class LocalTrial {
         }
         await this.raceStall(stall, Promise.all(work));
       } catch (err) {
+        if (this.closed) return { commands: [], events: [], state: this.state, replies: [], results: [] };
         throw this.named(err, "act", actions.length === 1 ? actionTag(actions[0]) : "round");
       } finally {
         this.recording = null;
       }
+      if (this.closed) return { commands: [], events: [], state: this.state, replies: [], results: [] };
       if (this.hasState) this.replaceState(this.state);
 
       try {
         const performed = await this.raceStall(stall, this.perform(recorded, actions.length > 1));
+        if (this.closed) return { commands: [], events: [], state: this.state, replies: [], results: [] };
         // Report what the schedulers already observed before this act's reply is written: a wait
         // the app made belongs to this act, and a stuck one fails it as no-quiet here.
         await this.raceStall(stall, this.flushSchedulers());
@@ -1194,24 +1293,35 @@ export class LocalTrial {
     return labels;
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closePromise !== null) return this.closePromise;
     this.closed = true;
-    // Before any host closes: an app's `pool.end()` waits for a statement still blocked in the
-    // server, and only releasing the trial's connections ends it.
-    this.abortSchedulers();
-    let error: unknown;
-    for (const entry of [...this.entries].reverse()) {
-      try {
-        await this.executor.run(entry.name, () => entry.host.close?.(entry.app, entry.ctx), false);
-      } catch (err) {
-        if (error === undefined) error = err;
-      } finally {
-        for (const scheduler of entry.schedulers) scheduler.teardown();
+    const run = async (): Promise<void> => {
+      // Before any host closes: an app's `pool.end()` waits for a statement still blocked in the
+      // server, and only releasing the trial's connections ends it.
+      this.abortSchedulers();
+      let error: unknown;
+      for (const entry of [...this.openedEntries].reverse()) {
+        try {
+          await this.executor.run(entry.name, () => entry.host.close?.(entry.app, entry.ctx), false);
+        } catch (err) {
+          if (error === undefined) error = err;
+        } finally {
+          for (const scheduler of entry.schedulers) scheduler.teardown();
+        }
       }
-    }
-    this.executor.teardown();
-    if (error !== undefined) throw this.named(error, "close");
+      this.openedEntries.length = 0;
+      if (this.pendingOpen !== null) {
+        await this.pendingOpen;
+      }
+      if (error === undefined && this.lateCloseError !== undefined) {
+        error = this.lateCloseError;
+      }
+      this.executor.teardown();
+      if (error !== undefined) throw this.named(error, "close");
+    };
+    this.closePromise = run();
+    return this.closePromise;
   }
 
   // --- internals ---------------------------------------------------------------------------
@@ -1282,7 +1392,12 @@ export class LocalTrial {
   /** Lets each scheduler report the observations that are due when the act's work finished. */
   private async flushSchedulers(): Promise<void> {
     for (const entry of this.entries) {
-      for (const scheduler of entry.schedulers) await scheduler.flush?.();
+      if (this.closed) return;
+      for (const scheduler of entry.schedulers) {
+        if (this.closed) return;
+        await scheduler.flush?.();
+        if (this.closed) return;
+      }
     }
   }
 
@@ -1307,12 +1422,16 @@ export class LocalTrial {
   }
 
   private async settleHosts(): Promise<void> {
+    if (this.closed) return;
     this.resumeSchedulers();
     try {
       for (const entry of this.entries) {
+        if (this.closed) return;
         let nextTimerNs: bigint | null = null;
         for (const scheduler of entry.schedulers) {
+          if (this.closed) return;
           const out = await this.executor.run(entry.name, () => scheduler.settle(), false);
+          if (this.closed) return;
           if (!out.settled) {
             // The step can't finish: let the app's blocked statements go now, so the close that
             // follows can't wait on them.
@@ -1321,16 +1440,19 @@ export class LocalTrial {
           }
           if (out.nextTimerNs !== null && (nextTimerNs === null || out.nextTimerNs < nextTimerNs)) nextTimerNs = out.nextTimerNs;
         }
+        if (this.closed) return;
         if (entry.schedulers.length > 0) this.schedulerNextTimerNs = nextTimerNs;
         await this.executor.run(entry.name, () => entry.host.settle?.(entry.app, entry.ctx), false);
+        if (this.closed) return;
       }
-      if (!this.executor.virtual) await this.executor.quiet();
+      if (!this.closed && !this.executor.virtual) await this.executor.quiet();
     } finally {
       this.pauseSchedulers();
     }
   }
 
   private async observeHosts(): Promise<void> {
+    if (this.closed) return;
     const snapshots: Record<string, unknown> = {};
     this.beginObserveSchedulers();
     // An observe hook reads the app's own gated pool, so a statement blocked in the server must
@@ -1338,19 +1460,21 @@ export class LocalTrial {
     const stall = this.stallWatch();
     try {
       for (const entry of this.entries) {
+        if (this.closed) return;
         if (entry.host.observe === undefined) {
           snapshots[entry.name] = null;
           continue;
         }
         const read = () => entry.host.observe!(entry.app, entry.ctx);
         snapshots[entry.name] = wireValue(await this.raceStall(stall, this.executor.run(entry.name, read, true)));
+        if (this.closed) return;
       }
       await this.settleObserved();
     } finally {
       stall?.stop();
       this.endObserveSchedulers();
     }
-    this.snapshots = snapshots;
+    if (!this.closed) this.snapshots = snapshots;
   }
 
   /** Runs a read-only hook: settles schedulers, forbids new timers, and freezes the state. */
@@ -1359,9 +1483,12 @@ export class LocalTrial {
       // The guard settles while the hook is not observing yet, so a statement the app started in
       // the gap before this request is caught as leaked work instead of being released unlogged.
       for (const entry of this.entries) {
+        if (this.closed) return undefined as A;
         for (const scheduler of entry.schedulers) {
+          if (this.closed) return undefined as A;
           const before = schedulerProgress(scheduler);
           const out = await this.executor.run(entry.name, () => scheduler.settle(), false);
+          if (this.closed) return undefined as A;
           if (!out.settled) {
             this.abortSchedulers();
             throw noQuiet(out);
@@ -1372,6 +1499,7 @@ export class LocalTrial {
           }
         }
       }
+      if (this.closed) return undefined as A;
       this.beginObserveSchedulers();
       // A hook that reads the app's own gated pool must fail as no-quiet at the gates' deadline,
       // not hang until the host call timeout.
@@ -1387,7 +1515,9 @@ export class LocalTrial {
         } else {
           await this.executor.quiet();
         }
+        if (this.closed) return undefined as A;
         const value = await this.raceStall(stall, Promise.resolve(invoke()));
+        if (this.closed) return value;
         if (before !== this.pendingTimersKey()) throw new Failed("settle-did-work", "the app scheduled a timer while it was only being observed");
         await this.settleObserved();
         return value;
@@ -1405,8 +1535,11 @@ export class LocalTrial {
    */
   private async settleObserved(): Promise<void> {
     for (const entry of this.entries) {
+      if (this.closed) return;
       for (const scheduler of entry.schedulers) {
+        if (this.closed) return;
         const out = await this.executor.run(entry.name, () => scheduler.settle(), false);
+        if (this.closed) return;
         if (!out.settled) {
           this.abortSchedulers();
           throw noQuiet(out);
@@ -1463,12 +1596,15 @@ export class LocalTrial {
   private async runReplies(replies: Replies): Promise<void> {
     if (this.test.reply === undefined) return;
     for (const { sent, reply } of replies) {
+      if (this.closed) return;
       const tag = actionTag(sent.action) ?? sent.host;
       try {
         await this.test.reply(this.world, sent, reply);
       } catch (err) {
+        if (this.closed) return;
         throw replyFailure(err, sent, tag);
       }
+      if (this.closed) return;
       if (this.hasState) this.replaceState(this.state);
     }
   }
@@ -1558,6 +1694,7 @@ export class LocalTrial {
     this.checkCommandOrder(recorded, concurrent);
     const commands: Command[] = [];
     const replies: { sent: Sent; reply: unknown }[] = [];
+    if (this.closed) return { commands, replies };
     const sends = recorded.filter((r) => r.local !== undefined).map((r) => r.local!);
     if (concurrent && sends.length > 0) {
       const groups = new Map<string, { action: unknown; sent: Sent }[]>();
@@ -1568,9 +1705,11 @@ export class LocalTrial {
       }
       await Promise.all(
         [...groups].map(async ([name, batch]) => {
+          if (this.closed) return;
           const entry = this.byName.get(name)!;
           if (batch.length > 1 && entry.host.round !== undefined) {
             const values = await this.executor.run(name, () => entry.host.round!(entry.app, batch.map((b) => b.action), entry.ctx), false);
+            if (this.closed) return;
             if (!Array.isArray(values) || values.length !== batch.length) {
               throw new Failed("defect", 'host "' + name + '" round() must return one reply for each of its ' + batch.length + " action(s)");
             }
@@ -1582,7 +1721,9 @@ export class LocalTrial {
                 const out: { sent: Sent; reply: unknown }[] = [];
                 await Promise.all(
                   batch.map(async (item) => {
+                    if (this.closed) return;
                     const reply = await entry.host.act(entry.app, item.action, entry.ctx);
+                    if (this.closed) return;
                     out.push({ sent: item.sent, reply: wireValue(reply) });
                   }),
                 );
@@ -1596,10 +1737,12 @@ export class LocalTrial {
       );
     }
     for (const item of recorded) {
+      if (this.closed) break;
       if (item.local !== undefined) {
         if (concurrent) continue;
         const entry = this.byName.get(item.local.host)!;
         const reply = await this.executor.run(entry.name, () => entry.host.act(entry.app, item.local!.action, entry.ctx), false);
+        if (this.closed) break;
         replies.push({ sent: item.local.sent, reply: wireValue(reply) });
       } else if ("serviceReply" in item.command) {
         commands.push(item.command);
@@ -1930,6 +2073,11 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
     }
     return due;
   };
+  // Microtasks already queued run first: they may still set, clear or refresh a timer.
+  const settledNext = async (): Promise<bigint | null> => {
+    if (next() !== null) await rawMacrotask();
+    return next();
+  };
   const moveTo = async (target: bigint, maxTimers?: number): Promise<number> => {
     let fired = 0;
     const limit = maxTimers ?? Infinity;
@@ -1977,7 +2125,7 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
     },
     async advanceToNextTimer() {
       return runtime.serialize(nodes[0]!, async () => {
-        const due = next();
+        const due = await settledNext();
         if (due === null) return null;
         const from = clock.nowNs();
         await moveTo(due);
@@ -1991,8 +2139,7 @@ function trialVirtualClock(runtime: BuiltinsRuntime, nodes: readonly string[], s
       return runtime.serialize(nodes[0]!, async () => {
         const limit = maxMs === null ? null : clock.nowNs() + maxMs;
         let fired = 0;
-        for (;;) {
-          const due = next();
+        for (let due = await settledNext(); ; due = next()) {
           if (due === null || (limit !== null && due > limit)) return fired;
           if (fired >= maxTimers) throw new Error("clock.runAllTimers: fired " + maxTimers + " timers and still more pending (an interval never runs out; pass maxMs)");
           fired += await moveTo(due, maxTimers - fired);
@@ -2143,13 +2290,21 @@ export async function serveTestsOn(
   tests: readonly AnyTest[],
   lines: AsyncIterable<string>,
   rawWrite: (frame: string) => void,
+  options?: { readonly preemptClose?: boolean; readonly preemptDelayMs?: number },
 ): Promise<void> {
+  const preemptClose = options?.preemptClose === true;
+  const preemptDelayMs = Math.max(0, options?.preemptDelayMs ?? 0);
   let nextStreamId = 1;
   const write = (frame: string): void => {
     for (const chunk of encodeChunkedFrame(frame, nextStreamId++)) rawWrite(chunk);
   };
   let trial: LocalTrial | undefined;
+  let activeTrial: LocalTrial | undefined;
+  let generation = 0;
   const running = new Set<Promise<void>>();
+  const emit = (gen: number, build: () => string): void => {
+    if (gen === generation) write(build());
+  };
 
   const reply = (
     id: number,
@@ -2208,13 +2363,13 @@ export async function serveTestsOn(
     }
   };
 
-  const openTrial = async (id: number, request: Extract<SystemRequest, { op: "open" }>): Promise<void> => {
+  const openTrial = async (id: number, request: Extract<SystemRequest, { op: "open" }>, gen: number): Promise<void> => {
     if (trial) {
-      write(reply(id, trial, { kind: "protocol", message: "the trial is already open" }));
+      emit(gen, () => reply(id, trial, { kind: "protocol", message: "the trial is already open" }));
       return;
     }
     if (request.nodes.length !== 1) {
-      write(reply(id, undefined, { kind: "unknown-node", message: "a test host holds one node, but open names " + request.nodes.length }));
+      emit(gen, () => reply(id, undefined, { kind: "unknown-node", message: "a test host holds one node, but open names " + request.nodes.length }));
       return;
     }
     const requested = request.test;
@@ -2226,7 +2381,7 @@ export async function serveTestsOn(
         : tests.find((candidate) => candidate.id === requested);
     if (test === undefined) {
       const names = tests.map((candidate) => candidate.id).join(", ");
-      write(
+      emit(gen, () =>
         reply(id, undefined, {
           kind: "protocol",
           message:
@@ -2240,7 +2395,7 @@ export async function serveTestsOn(
     try {
       testInfo(test);
     } catch (err) {
-      write(reply(id, undefined, failureOf(err)));
+      emit(gen, () => reply(id, undefined, failureOf(err)));
       return;
     }
     const node = request.nodes[0]!;
@@ -2260,18 +2415,25 @@ export async function serveTestsOn(
       });
     } catch (err) {
       executor.teardown();
-      write(reply(id, undefined, failureOf(err)));
+      emit(gen, () => reply(id, undefined, failureOf(err)));
       return;
     }
+    activeTrial = t;
     try {
       await t.open();
     } catch (err) {
-      await t.close().catch(() => {});
-      write(reply(id, undefined, failureOf(err)));
+      if (gen !== generation) return;
+      try {
+        await t.close().catch(() => {});
+      } finally {
+        if (activeTrial === t) activeTrial = undefined;
+      }
+      emit(gen, () => reply(id, undefined, failureOf(err)));
       return;
     }
+    if (gen !== generation) return;
     trial = t;
-    write(reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() }));
+    emit(gen, () => reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() }));
   };
 
   type Settled = { id: number; outcome: { result: unknown } | SystemError };
@@ -2281,29 +2443,30 @@ export async function serveTestsOn(
   let roundSchedules: { runtime: Schedule | undefined; db: Schedule | undefined; nowNs: bigint } | null = null;
   let expectedRoundCalls = 1;
 
+  let onRoundFatal: ((gen: number, err: unknown) => void) | undefined;
+
   const launchRound = (
     t: LocalTrial,
     batch: { id: number; action: unknown }[],
     schedule: Schedule | undefined,
     db: Schedule | undefined,
     nowNs: bigint,
+    gen: number,
   ): Promise<void> => {
     const run = async (): Promise<void> => {
+      let builders: Array<() => string>;
       try {
         const out = await t.act(batch.map((item) => item.action), {
           nowNs,
           ...(schedule === undefined ? {} : { schedule }),
           ...(db === undefined ? {} : { db }),
         });
-        for (const [i, item] of batch.entries()) {
-          write(reply(item.id, t, { result: out.results[i] ?? null }, { events: i === 0 ? out.events : [] }));
-        }
+        builders = batch.map((item, i) => () => reply(item.id, t, { result: out.results[i] ?? null }, { events: i === 0 ? out.events : [] }));
       } catch (err) {
         const error = failureOf(err);
-        for (const [i, item] of batch.entries()) {
-          write(reply(item.id, t, error, { events: i === 0 ? t.takeEvents() : [] }));
-        }
+        builders = batch.map((item, i) => () => reply(item.id, t, error, { events: i === 0 ? t.takeEvents() : [] }));
       }
+      for (const build of builders) emit(gen, build);
     };
     return run();
   };
@@ -2317,26 +2480,29 @@ export async function serveTestsOn(
     }
   };
 
-  const handle = async (id: number, request: SystemRequest): Promise<"stop" | void> => {
+  const handle = async (id: number, request: SystemRequest, gen: number): Promise<"stop" | void> => {
     if (request.op === "describe") {
+      let build: () => string;
       try {
-        write(reply(id, undefined, { result: { tests: tests.map((test) => testInfo(test)) } }));
+        const list = tests.map((test) => testInfo(test));
+        build = () => reply(id, undefined, { result: { tests: list } });
       } catch (err) {
-        write(reply(id, undefined, failureOf(err)));
+        build = () => reply(id, undefined, failureOf(err));
       }
+      emit(gen, build);
       return;
     }
     if (request.op === "open") {
-      await openTrial(id, request);
+      await openTrial(id, request, gen);
       return;
     }
     if (!trial) {
-      write(reply(id, undefined, { kind: "not-open", message: request.op + " outside a trial: a trial starts with open" }));
+      emit(gen, () => reply(id, undefined, { kind: "not-open", message: request.op + " outside a trial: a trial starts with open" }));
       return "stop";
     }
     const t = trial;
     if ("node" in request && request.node !== t.nodeName) {
-      write(reply(id, t, { kind: "unknown-node", message: "no node '" + request.node + "' on this host (it holds '" + t.nodeName + "')" }));
+      emit(gen, () => reply(id, t, { kind: "unknown-node", message: "no node '" + request.node + "' on this host (it holds '" + t.nodeName + "')" }));
       return;
     }
     if (request.op !== "act" && roundBatch.length > 0) {
@@ -2346,38 +2512,46 @@ export async function serveTestsOn(
       const error: SystemError = { kind: "protocol", message: "a round of " + expectedRoundCalls + " acts got only " + got + " before " + request.op };
       if (request.op === "close") {
         trial = undefined;
-        await Promise.allSettled(running);
-        await closeTrial(t);
-        write(reply(id, undefined, error));
+        try {
+          await Promise.allSettled(running);
+          if (gen !== generation) return;
+          await closeTrial(t);
+        } finally {
+          if (activeTrial === t) activeTrial = undefined;
+        }
+        emit(gen, () => reply(id, undefined, error));
         return;
       }
-      write(reply(id, t, error));
+      emit(gen, () => reply(id, t, error));
       return;
     }
     if (roundBatch.length === 0) await Promise.allSettled(running);
+    if (gen !== generation) return;
     switch (request.op) {
       case "act": {
         const calls = request.schedules.runtime?.calls ?? 1;
         const concurrency = t.allowConcurrency();
         if (calls > 1 && concurrency < 2) {
-          write(reply(id, t, { kind: "protocol", message: "host doesn't support concurrent rounds" }));
+          emit(gen, () => reply(id, t, { kind: "protocol", message: "host doesn't support concurrent rounds" }));
           return;
         }
         if (calls > 1 && calls > concurrency) {
-          write(reply(id, t, { kind: "protocol", message: "a round of " + calls + " acts exceeds the test's concurrency: " + concurrency }));
+          emit(gen, () => reply(id, t, { kind: "protocol", message: "a round of " + calls + " acts exceeds the test's concurrency: " + concurrency }));
           return;
         }
         if (calls <= 1 && roundBatch.length === 0) {
+          let build: () => string;
           try {
             const out = await t.act([request.action], {
               nowNs: request.nowNs,
               ...(request.schedules.runtime === undefined ? {} : { schedule: request.schedules.runtime }),
               ...(request.schedules.db === undefined ? {} : { db: request.schedules.db }),
             });
-            write(reply(id, t, { result: out.results[0] ?? null }, { events: out.events, commands: out.commands }));
+            build = () => reply(id, t, { result: out.results[0] ?? null }, { events: out.events, commands: out.commands });
           } catch (err) {
-            write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+            build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
           }
+          emit(gen, build);
           return;
         }
         if (roundBatch.length === 0) {
@@ -2389,94 +2563,266 @@ export async function serveTestsOn(
         const batch = roundBatch.splice(0);
         const schedules = roundSchedules!;
         roundSchedules = null;
-        const pending = launchRound(t, batch, schedules.runtime, schedules.db, schedules.nowNs);
+        const pending = launchRound(t, batch, schedules.runtime, schedules.db, schedules.nowNs, gen);
         running.add(pending);
-        void pending.finally(() => running.delete(pending));
+        void pending.catch((err) => onRoundFatal?.(gen, err)).finally(() => running.delete(pending));
         return;
       }
       case "turn": {
         if ("deliver" in request) {
-          write(reply(id, t, { kind: "protocol", message: "a test host takes no messages" }));
+          emit(gen, () => reply(id, t, { kind: "protocol", message: "a test host takes no messages" }));
           return;
         }
+        let build: () => string;
         try {
           await t.settleHostsOnly(request.nowNs, request.schedules.runtime, request.schedules.db);
-          write(reply(id, t, {}, { nextTimerNs: t.nextTimerNs(), events: t.takeEvents() }));
+          build = () => reply(id, t, {}, { nextTimerNs: t.nextTimerNs(), events: t.takeEvents() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "settle": {
+        let build: () => string;
         try {
           const observed = await t.settleAndObserve(request.nowNs);
-          write(reply(id, t, { result: wireValue(observed) }, { events: t.takeEvents() }));
+          build = () => reply(id, t, { result: wireValue(observed) }, { events: t.takeEvents() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "choices": {
+        let build: () => string;
         try {
           const choices = await t.choices(request.calls, request.nowNs);
-          write(reply(id, t, { result: { choices: choices.map((c) => wireChoice(c)) } }, { events: t.takeEvents() }));
+          build = () => reply(id, t, { result: { choices: choices.map((c) => wireChoice(c)) } }, { events: t.takeEvents() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "reply": {
+        let build: () => string;
         try {
           await t.reply(request.calls, request.nowNs);
-          write(reply(id, t, {}, { events: t.takeEvents() }));
+          build = () => reply(id, t, {}, { events: t.takeEvents() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "check": {
+        let build: () => string;
         try {
           await t.check(request.calls, request.nowNs);
-          write(reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() }));
+          build = () => reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "evict":
-        write(reply(id, t, { kind: "protocol", message: "a test host's nodes aren't evicted" }));
+        emit(gen, () => reply(id, t, { kind: "protocol", message: "a test host's nodes aren't evicted" }));
         return;
       case "close": {
         trial = undefined;
-        const error = await closeTrial(t);
-        write(reply(id, undefined, error ?? {}, { events: t.takeEvents() }));
+        let error: SystemError | null;
+        try {
+          error = await closeTrial(t);
+        } finally {
+          if (activeTrial === t) activeTrial = undefined;
+        }
+        emit(gen, () => reply(id, undefined, error ?? {}, { events: t.takeEvents() }));
         return;
       }
     }
   };
 
   const reassembler = new FrameReassembler();
-  for await (const line of lines) {
-    if (line.trim() === "") continue;
-    const assembled = reassembler.pushLine(line);
-    if (assembled === null) continue;
-    let decoded: { id: number; request: SystemRequest };
-    try {
-      decoded = decodeSystemRequest(assembled);
-    } catch (err) {
-      if (err instanceof ProtocolError && err.id !== undefined) {
-        write(reply(err.id, trial, { kind: "protocol", message: err.message }));
-        if (!trial) return;
-        continue;
+  if (!preemptClose) {
+    for await (const line of lines) {
+      if (line.trim() === "") continue;
+      const assembled = reassembler.pushLine(line);
+      if (assembled === null) continue;
+      let decoded: { id: number; request: SystemRequest };
+      try {
+        decoded = decodeSystemRequest(assembled);
+      } catch (err) {
+        if (err instanceof ProtocolError && err.id !== undefined) {
+          write(reply(err.id, trial, { kind: "protocol", message: err.message }));
+          if (!trial) return;
+          continue;
+        }
+        throw err;
       }
-      throw err;
+      if ((await handle(decoded.id, decoded.request, generation)) === "stop") return;
     }
-    if ((await handle(decoded.id, decoded.request)) === "stop") return;
+
+    await Promise.allSettled(running);
+    await (trial ?? activeTrial)?.close().catch(() => {});
+    reassembler.finish();
+    return;
   }
 
+  let inFlight: Promise<void> = Promise.resolve();
+  let inFlightCount = 0;
+  let stopped = false;
+  let preempted = false;
+  let hasFatalError = false;
+  let fatalError: unknown;
+  const ABORT = Symbol("abort");
+  type NextLine = IteratorResult<string> | typeof ABORT;
+  let wakeRead: (() => void) | null = null;
+  const abortRead = (): void => {
+    const wake = wakeRead;
+    wakeRead = null;
+    wake?.();
+  };
+  const recordFatal = (gen: number, err: unknown): void => {
+    if (gen === generation && !hasFatalError) {
+      hasFatalError = true;
+      fatalError = err;
+      abortRead();
+    }
+  };
+  onRoundFatal = recordFatal;
+  const enqueue = (gen: number, task: () => Promise<void> | void): void => {
+    inFlightCount += 1;
+    const run = async (): Promise<void> => {
+      try {
+        if (gen !== generation || stopped || hasFatalError) return;
+        await task();
+      } catch (err) {
+        recordFatal(gen, err);
+      } finally {
+        inFlightCount -= 1;
+      }
+    };
+    inFlight = inFlight.then(run);
+  };
+  const iter = lines[Symbol.asyncIterator]();
+  const nextLine = (): Promise<NextLine> => {
+    if (stopped || hasFatalError) return Promise.resolve(ABORT);
+    return new Promise<NextLine>((resolve, reject) => {
+      let settled = false;
+      const done = (value: NextLine) => {
+        if (settled) return;
+        settled = true;
+        wakeRead = null;
+        resolve(value);
+      };
+      wakeRead = () => done(ABORT);
+      iter.next().then(
+        (res) => done(res),
+        (err) => {
+          if (settled) return;
+          settled = true;
+          wakeRead = null;
+          reject(err);
+        },
+      );
+    });
+  };
+  try {
+    for (;;) {
+      const next = await nextLine();
+      if (next === ABORT || next.done) break;
+      const line = next.value;
+      if (line.trim() === "") continue;
+      let assembled: string | null;
+      let decoded: { id: number; request: SystemRequest };
+      try {
+        assembled = reassembler.pushLine(line);
+        if (assembled === null) continue;
+        decoded = decodeSystemRequest(assembled);
+      } catch (err) {
+        if (err instanceof ProtocolError && err.id !== undefined) {
+          const errId = err.id;
+          const errMessage = err.message;
+          const gen = generation;
+          enqueue(gen, () => {
+            emit(gen, () => reply(errId, trial, { kind: "protocol", message: errMessage }));
+            if (!trial) {
+              stopped = true;
+              abortRead();
+            }
+          });
+          continue;
+        }
+        if (inFlightCount > 0 || running.size > 0) {
+          const gen = generation;
+          enqueue(gen, () => {
+            throw err;
+          });
+          break;
+        }
+        throw err;
+      }
+      if (decoded.request.op === "close" && (inFlightCount > 0 || running.size > 0)) {
+        if (preemptDelayMs > 0) {
+          let timer: ReturnType<typeof raw.setTimeout> | undefined;
+          try {
+            const waitIdle = async (): Promise<void> => {
+              while (inFlightCount > 0 || running.size > 0) {
+                if (inFlightCount > 0) await inFlight;
+                if (running.size > 0) await Promise.allSettled([...running]);
+                if (hasFatalError || stopped) return;
+              }
+            };
+            const delay = new Promise<void>((resolve) => {
+              timer = raw.setTimeout(resolve, preemptDelayMs);
+            });
+            await Promise.race([waitIdle(), delay]);
+          } finally {
+            if (timer !== undefined) raw.clearTimeout(timer);
+          }
+          if (hasFatalError || stopped) break;
+        }
+        if (inFlightCount > 0 || running.size > 0) {
+          generation += 1;
+          roundBatch = [];
+          roundSchedules = null;
+          const t = trial ?? activeTrial;
+          trial = undefined;
+          activeTrial = undefined;
+          preempted = true;
+          if (t === undefined) {
+            write(reply(decoded.id, undefined, { kind: "not-open", message: "close outside a trial: a trial starts with open" }));
+          } else {
+            const error = await closeTrial(t);
+            write(reply(decoded.id, undefined, error ?? {}, { events: t.takeEvents() }));
+          }
+          return;
+        }
+      }
+      const gen = generation;
+      enqueue(gen, async () => {
+        if ((await handle(decoded.id, decoded.request, gen)) === "stop") {
+          stopped = true;
+          abortRead();
+        }
+      });
+    }
+  } finally {
+    wakeRead = null;
+    void iter.return?.().catch(() => {});
+  }
+
+  if (preempted) return;
+  await inFlight;
   await Promise.allSettled(running);
-  await trial?.close().catch(() => {});
-  reassembler.finish();
+  const remaining = trial ?? activeTrial;
+  trial = undefined;
+  activeTrial = undefined;
+  await remaining?.close().catch(() => {});
+  if (hasFatalError) throw fatalError;
+  if (!stopped) reassembler.finish();
 }
 
 /**
@@ -2488,5 +2834,5 @@ export async function serveTestsOn(
  * - with neither, stdin and stdout, for driving a host by hand.
  */
 export async function serveTests(tests: readonly AnyTest[]): Promise<void> {
-  await serveChannel((lines, write) => serveTestsOn(tests, lines, write));
+  await serveChannel((lines, write, opts) => serveTestsOn(tests, lines, write, opts));
 }

@@ -56,6 +56,7 @@ export function generateTrace(seed: number, length = 16): ModelStep[] {
     () => ({ kind: "object", object: obj(), op: { op: "list", prefix: pick([undefined, "a", "b"]), limit: pick([undefined, 2]), reverse: pick([undefined, true]) } }),
     () => ({ kind: "object", object: obj(), op: { op: "deleteAll" } }),
     () => ({ kind: "object", object: obj(), op: { op: "txn", writes: [{ key: key(), value: value() ?? 7 }, { key: key(), value: pick([null, 8]) }], fail: r() < 0.5 } }),
+    () => ({ kind: "object", object: obj(), op: { op: "txnSync", key: key(), innerFails: r() < 0.5, fail: r() < 0.5 } }),
     () => ({ kind: "object", object: obj(), op: { op: "setAlarm", inMs: pick([60_000, 3_600_000]) } }),
     () => ({ kind: "object", object: obj(), op: { op: "getAlarm" } }),
     () => ({ kind: "object", object: obj(), op: { op: "deleteAlarm" } }),

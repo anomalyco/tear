@@ -185,7 +185,7 @@ fn trace_message(
     }
     match &m.kind {
         MessageKind::Response { status, .. } => e["status"] = json!(status),
-        MessageKind::Reset { reason } | MessageKind::WsClose { reason, .. }
+        MessageKind::Reset { reason, .. } | MessageKind::WsClose { reason, .. }
             if !reason.is_empty() =>
         {
             e["reason"] = json!(reason);
@@ -1069,7 +1069,11 @@ impl<'c> Fabric<'c> {
                 }
                 let data;
                 (data, ended) = if framing.chunked {
-                    dechunk(&mut framing.buf)?
+                    let (data, ended) = dechunk(&mut framing.buf)?;
+                    if ended && !framing.buf.is_empty() {
+                        return Err(format!("{} bytes after the last chunk", framing.buf.len()));
+                    }
+                    (data, ended)
                 } else {
                     (std::mem::take(&mut framing.buf), false)
                 };
@@ -1085,6 +1089,7 @@ impl<'c> Fabric<'c> {
             ReplyPart::End => out.push(msg(MessageKind::End)),
             ReplyPart::Cut => out.push(msg(MessageKind::Reset {
                 reason: "cut".to_owned(),
+                refused: false,
             })),
         }
         if ended
@@ -1197,6 +1202,7 @@ impl<'c> Fabric<'c> {
                         to: to.clone(),
                         kind: MessageKind::Reset {
                             reason: "cut".to_owned(),
+                            refused: false,
                         },
                     },
                     generation,
@@ -1249,8 +1255,14 @@ fn parse_head(head: &[u8]) -> Result<(u16, Headers), String> {
         .filter(|s: &u16| (100..=599).contains(s))
         .ok_or_else(|| format!("bad status line {status_line:?}"))?;
     let mut headers = Headers::new();
-    for (k, v) in lines.filter_map(|l| l.split_once(':')) {
-        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim());
+    for line in lines {
+        let (k, v) = line
+            .split_once(':')
+            .ok_or_else(|| format!("header line {line:?} has no colon"))?;
+        if !is_header_name(k) {
+            return Err(format!("bad header name {k:?}"));
+        }
+        let (k, v) = (k.to_ascii_lowercase(), v.trim());
         match headers.get_mut(&k) {
             Some(values) => values.push(v),
             None => {
@@ -1261,12 +1273,26 @@ fn parse_head(head: &[u8]) -> Result<(u16, Headers), String> {
     Ok((status, headers))
 }
 
+/// Whether `name` can name a header (RFC 9110 `token`): not empty, no whitespace. `fetch` rejects a
+/// whole response over any other name.
+fn is_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 fn is_chunked(headers: &Headers) -> bool {
-    headers.get("transfer-encoding").is_some_and(|v| {
-        v.values()
-            .iter()
-            .any(|v| v.to_ascii_lowercase().contains("chunked"))
-    })
+    headers
+        .get("transfer-encoding")
+        .and_then(|v| {
+            v.values()
+                .iter()
+                .flat_map(|s| s.split(','))
+                .map(|t| t.trim_matches(|c| c == ' ' || c == '\t'))
+                .rfind(|t| !t.is_empty())
+        })
+        .is_some_and(|last| last.eq_ignore_ascii_case("chunked"))
 }
 
 /// Parses a whole HTTP/1.1 response from a stand-in codec.
@@ -1280,24 +1306,77 @@ fn parse_response(bytes: &[u8]) -> Result<ParsedResponse, String> {
     let (status, headers) = parse_head(&bytes[..end])?;
     let mut rest = bytes[end + 4..].to_vec();
     let body = if is_chunked(&headers) {
-        dechunk(&mut rest)?.0
+        let (data, ended) = dechunk(&mut rest)?;
+        // Nothing follows a whole reply, so what's left is a cut-off chunk or bytes after the last.
+        if !rest.is_empty() {
+            return Err(if ended {
+                format!("{} bytes after the last chunk", rest.len())
+            } else {
+                format!("response ends inside a chunk ({} bytes left)", rest.len())
+            });
+        }
+        data
     } else {
         rest
     };
     Ok((status, headers, body))
 }
 
+/// Validates the raw bytes after the first `;` in a chunk-size line, matching RFC 9112 and Node:
+/// control bytes (other than HTAB) and DEL are refused everywhere; obs-text (`0x80..=0xff`) is
+/// allowed only inside a quoted string, tracking `\` escapes.
+fn valid_chunk_ext(ext: &[u8]) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for &b in ext {
+        if b != b'\t' && (b < 0x20 || b == 0x7f) {
+            return false;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+        } else {
+            if b >= 0x80 {
+                return false;
+            }
+            if b == b'"' {
+                in_quotes = true;
+            }
+        }
+    }
+    !in_quotes && !escaped
+}
+
 /// Takes every complete chunk out of `buf`; returns their data and whether the terminating chunk
-/// was seen.
+/// was seen. A size is hex digits only and a trailer line needs a valid name, as Node and
+/// `tear export` require.
 fn dechunk(buf: &mut Vec<u8>) -> Result<(Vec<u8>, bool), String> {
     let mut data = Vec::new();
     let mut pos = 0;
     let mut ended = false;
     while let Some(line_end) = buf[pos..].windows(2).position(|w| w == b"\r\n") {
-        let size_text =
-            std::str::from_utf8(&buf[pos..pos + line_end]).map_err(|_| "bad chunk size")?;
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| format!("bad chunk size {size_text:?}"))?;
+        let raw_line = &buf[pos..pos + line_end];
+        let (hex_bytes, ext_bytes) = match raw_line.iter().position(|&b| b == b';') {
+            Some(semi) => (&raw_line[..semi], Some(&raw_line[semi + 1..])),
+            None => (raw_line, None),
+        };
+        let valid_hex = !hex_bytes.is_empty() && hex_bytes.iter().all(u8::is_ascii_hexdigit);
+        let valid_ext = ext_bytes.is_none_or(valid_chunk_ext);
+        let size = if valid_hex && valid_ext {
+            std::str::from_utf8(hex_bytes)
+                .ok()
+                .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+        } else {
+            None
+        }
+        .ok_or_else(|| format!("bad chunk size {:?}", String::from_utf8_lossy(raw_line)))?;
         let start = pos + line_end + 2;
         if size == 0 {
             // The last chunk: optional trailer lines, then an empty line. Any of it may come in
@@ -1309,26 +1388,30 @@ fn dechunk(buf: &mut Vec<u8>) -> Result<(Vec<u8>, bool), String> {
                     pos = at + 2;
                     break;
                 }
-                let line = &buf[at..at + len];
-                if !line.contains(&b':') {
-                    return Err(format!(
-                        "bad chunk trailer {:?}",
-                        String::from_utf8_lossy(line)
-                    ));
+                let line = String::from_utf8_lossy(&buf[at..at + len]);
+                let named = line
+                    .split_once(':')
+                    .is_some_and(|(name, _)| is_header_name(name));
+                if !named || line.contains(['\r', '\n']) {
+                    return Err(format!("bad chunk trailer {line:?}"));
                 }
                 at += len + 2;
             }
             break;
         }
         let Some(next) = start.checked_add(size).and_then(|e| e.checked_add(2)) else {
-            return Err(format!("chunk size {size_text:?} is too large"));
+            return Err(format!(
+                "chunk size {:?} is too large",
+                String::from_utf8_lossy(raw_line)
+            ));
         };
         if buf.len() < next {
             break;
         }
         if &buf[start + size..next] != b"\r\n" {
             return Err(format!(
-                "chunk of size {size_text:?} isn't followed by CRLF"
+                "chunk of size {:?} isn't followed by CRLF",
+                String::from_utf8_lossy(raw_line)
             ));
         }
         data.extend_from_slice(&buf[start..start + size]);
@@ -1750,6 +1833,53 @@ mod status_tests {
             b"HTTP/1.1 0 Zero",
         ] {
             assert!(parse_head(bad).is_err(), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// A header name `fetch` rejects is an error too, not a header with a repaired name.
+    #[test]
+    fn a_stand_in_reply_needs_valid_header_names() {
+        let (_, headers) = parse_head(b"HTTP/1.1 200 OK\r\nX-Id:  7 \r\nx.y!z:").unwrap();
+        assert_eq!(headers["x-id"].values(), ["7"]);
+        assert_eq!(headers["x.y!z"].values(), [""]);
+        for bad in ["X-Space : 1", " X-Fold: 1", "X Y: 1", ": 1", "X\u{e9}: 1"] {
+            let head = format!("HTTP/1.1 200 OK\r\n{bad}");
+            assert!(parse_head(head.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    /// A header line without a colon is an error too, not a header left out.
+    #[test]
+    fn a_stand_in_reply_needs_a_colon_in_every_header_line() {
+        for bad in ["BrokenHeader", "X-Id: 7\r\nBrokenHeader"] {
+            let head = format!("HTTP/1.1 200 OK\r\n{bad}");
+            assert!(parse_head(head.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A whole chunked reply that ends inside a chunk, or goes on after the last one, is an error,
+    /// not a shorter body. One may end after any whole chunk.
+    #[test]
+    fn a_whole_chunked_reply_holds_whole_chunks_only() {
+        let parse = |chunks: &str| {
+            let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}");
+            parse_response(raw.as_bytes()).map(|(_, _, body)| String::from_utf8(body).unwrap())
+        };
+        for whole in [
+            "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+            "3\r\nabc\r\n2\r\nde\r\n",
+            "5;x=1\r\nabcde\r\n0\r\nX-Sum: 1\r\n\r\n",
+        ] {
+            assert_eq!(parse(whole).unwrap(), "abcde", "{whole:?}");
+        }
+        for bad in [
+            "3\r\nabc\r\n5\r\nde",
+            "3\r\nabc\r\n5",
+            "3\r\nabc",
+            "3\r\nabc\r\n0\r\n",
+            "3\r\nabc\r\n0\r\n\r\njunk",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
         }
     }
 }
@@ -2327,6 +2457,118 @@ mod reused_conn_r2_tests {
         assert!(dechunk(&mut buf).unwrap_err().contains("trailer"));
         let mut buf = b"3\r\nabcXY4\r\nmore\r\n".to_vec();
         assert!(dechunk(&mut buf).unwrap_err().contains("CRLF"));
+    }
+
+    /// A chunk size is hex digits and an optional extension. Bun and Node refuse a sign, white space
+    /// or a bare CR or LF there.
+    #[test]
+    fn a_chunk_size_is_only_hex_digits() {
+        let read = |size: &str, last: &str| {
+            dechunk(&mut format!("{size}\r\nabc\r\n{last}\r\n\r\n").into_bytes())
+        };
+        for size in [
+            "3",
+            "0003",
+            "3;a=1",
+            "3; a=\"b;c\"",
+            "3;a=\"\u{e9}\"",
+            "3;a=\"x\ty\"",
+        ] {
+            assert_eq!(read(size, "0"), Ok((b"abc".to_vec(), true)), "{size:?}");
+        }
+        // Quoted obs-text (0x80..=0xff) is valid per RFC 9112 and Node; unquoted is refused.
+        assert_eq!(
+            dechunk(&mut b"3;a=\"\xff\"\r\nabc\r\n0\r\n\r\n".to_vec()),
+            Ok((b"abc".to_vec(), true))
+        );
+        assert!(dechunk(&mut b"3;\xff\r\nabc\r\n0\r\n\r\n".to_vec())
+            .unwrap_err()
+            .contains("chunk size"));
+        for size in [
+            "+3",
+            " 3",
+            "3 ",
+            "\t3",
+            "3 ;a=1",
+            "\u{85}3",
+            "3;a=\u{e9}",
+            "3;a=\"unclosed",
+            "3;a=\"\\\"",
+            "3;a=\"\0\"",
+            "3;a\nb",
+            "3;a\rb",
+            "3;\0",
+            "3;a\0b",
+            "3;a=\x0b",
+            "3;a=\x7f",
+        ] {
+            assert!(
+                read(size, "0").unwrap_err().contains("chunk size"),
+                "{size:?}"
+            );
+        }
+        for last in ["+0", "0 "] {
+            assert!(
+                read("3", last).unwrap_err().contains("chunk size"),
+                "{last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_final_chunked_transfer_encoding_token_dechunks() {
+        let framed = "3\r\nabc\r\n0\r\n\r\n";
+        for te in ["x-chunked", "chunked, gzip"] {
+            let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {te}\r\n\r\n{framed}");
+            let (_, _, body) = parse_response(raw.as_bytes()).expect("non-chunked reply");
+            assert_eq!(body, framed.as_bytes(), "{te}");
+        }
+        for te in ["chunked", "CHUNKED", "gzip, chunked"] {
+            let raw = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {te}\r\n\r\n{framed}");
+            let (_, _, body) = parse_response(raw.as_bytes()).expect("chunked reply");
+            assert_eq!(body, b"abc", "{te}");
+        }
+    }
+
+    #[test]
+    fn a_streamed_send_refuses_bytes_after_the_last_chunk() {
+        let cfg = cfg();
+        let mut f = Fabric::new(&cfg);
+        let call = msg(json!({"conn": "server/0", "to": "llm", "kind": "request",
+            "method": "POST", "url": "http://llm.tear.test/v1/chat"}));
+        let c = send(&mut f, "server", vec![call]).requests[0].conn;
+        let stream =
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\njunk";
+        let err = f
+            .service_reply(
+                c,
+                &ReplyPart::Send {
+                    bytes: stream.to_vec(),
+                },
+            )
+            .unwrap_err();
+        assert!(err.contains("bytes after the last chunk"), "{err}");
+    }
+
+    /// A trailer line needs a valid name, as a header line does, and no bare CR or LF.
+    #[test]
+    fn a_trailer_line_needs_a_valid_name() {
+        let read = |lines: &str| dechunk(&mut format!("0\r\n{lines}\r\n\r\n").into_bytes());
+        for lines in ["X-Sum: 1", "X-Sum:", "x.y!z: 1\r\nX-Sum: a:b"] {
+            assert_eq!(read(lines), Ok((Vec::new(), true)), "{lines:?}");
+        }
+        for lines in [
+            ": 1",
+            " : 1",
+            "X Y: 1",
+            "X-Sum : 1",
+            "X\u{e9}: 1",
+            "X-Sum: 1\r\n folded: 2",
+            "X-Sum: 1\nX-Id: 2",
+            "X-Sum: 1\rX-Id: 2",
+        ] {
+            assert!(read(lines).unwrap_err().contains("trailer"), "{lines:?}");
+        }
     }
 
     /// S3-11: a stream ended in a `Send` drops its framing: the next `Send` is a new head.

@@ -35,7 +35,20 @@ export function effectIntlSystem(engine: "bun" | "node") {
         try {
           const Temporal = (globalThis as { Temporal?: Record<string, any> }).Temporal;
           if (Temporal !== undefined) {
-            // Keep this first: earlier ICU work can warm the calendar and hide the clock read.
+            // Keep these first, ISO before Hebrew: earlier ICU work can warm the calendar and hide a clock read.
+            // ISO fields aren't authorized, so a native clock read in any of them fails the turn.
+            for (const iso of [
+              new Temporal["PlainDate"](2020, 1, 1),
+              new Temporal["PlainDateTime"](2020, 1, 1, 12),
+              new Temporal["PlainYearMonth"](2020, 1),
+              new Temporal["PlainMonthDay"](1, 1),
+            ]) {
+              const proto = Object.getPrototypeOf(iso);
+              for (const name of Object.getOwnPropertyNames(proto)) {
+                if (Object.getOwnPropertyDescriptor(proto, name)?.get !== undefined) void iso[name];
+              }
+              expect(iso.calendarId === "iso8601" && iso.monthCode === "M01", "cold ISO fields");
+            }
             const hebrewDay = Temporal["PlainMonthDay"].from(new Temporal["PlainDate"](2020, 1, 1, "hebrew"));
             expect(
               hebrewDay.calendarId === "hebrew" && hebrewDay.monthCode === "M04" && hebrewDay.day === 4,

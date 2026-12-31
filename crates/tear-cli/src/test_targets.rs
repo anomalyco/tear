@@ -1,7 +1,7 @@
 //! What `tear test` runs: test files (*.tear.ts), systems and components (*.system.ts,
 //! *.tear.tsx), Rust crates that depend on `tear-host`, and host commands given with --host.
 
-use crate::output::CliResult;
+use crate::output::{with_stack, CliResult};
 use crate::rust_host::{is_crate_target, CrateHost};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -282,11 +282,11 @@ pub fn crate_host(path: &Path) -> CliResult<CrateHost> {
     CrateHost::load(path)
 }
 
-/// Lists a host's tests (the `describe` need, before any trial).
+/// Lists a host's tests (the `describe` need, before any trial). An error keeps the host's stack.
 pub(crate) fn describe<L: HostLink>(host: &mut LinkHost<L>) -> Result<Vec<TestInfo>, String> {
     match host.answer(Need::Describe) {
         Reply::Described(Ok(tests)) => Ok(tests),
-        Reply::Described(Err(e)) => Err(e.message()),
+        Reply::Described(Err(e)) => Err(with_stack(&e.message, e.stack.as_deref())),
         _ => Err("the host answered describe with the wrong reply".to_owned()),
     }
 }

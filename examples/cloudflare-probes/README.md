@@ -28,9 +28,9 @@ left for the object. Hibernation is workerd's ten idle seconds on the real side 
 
 **The platform model** (`src/platform-model.ts`) generates traces from a seed over Durable Object
 storage (`get`, `put`, `delete` and their batch forms, `list`, `deleteAll`), transactions that
-commit or throw, `sql.exec`, alarms (set, get, delete, fire), eviction (a restart, `ctx.abort`),
-D1 and KV, and runs each one serially on both targets. Building it caught four places where the
-emulator differed from workerd, all fixed in `@anomaly/tear-cloudflare`: `sql.exec` errors carry the
+commit or throw (`transaction` and `transactionSync`), `sql.exec`, alarms (set, get, delete, fire),
+eviction (a restart, `ctx.abort`), D1 and KV, and runs each one serially on both targets.
+Building it caught four places where the emulator differed from workerd, all fixed in `@anomaly/tear-cloudflare`: `sql.exec` errors carry the
 SQLite result code (`: SQLITE_CONSTRAINT (extended: …)`); a SQLite-backed `deleteAll()` also drops
 the object's SQL tables and its alarm; `setAlarm` needs an `alarm()` handler; and a server's
 WebSocket close waits for the client's answering close before `webSocketClose` runs.

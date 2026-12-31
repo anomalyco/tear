@@ -8,6 +8,7 @@ import { decodeToken, encodeToken } from "../src/core/token.ts";
 import { ChoiceAtom } from "../src/engine/atom.ts";
 import { PlainTape } from "../src/engine/tape.ts";
 import { ScopedFailureFile } from "../src/engine/failure-scope.ts";
+import { normalizeIdentityFile } from "../src/engine/identity.ts";
 import { runAdapterProperty } from "../src/property.ts";
 import { type HostTestFn, createPropTest } from "../src/adapters/shared.ts";
 import { type NodeTestFn, createNodePropTest } from "../src/adapters/node/index.ts";
@@ -342,6 +343,22 @@ describe("saved failures belong to one test file and property (#290)", () => {
     expect(
       await asyncError(registered[2]!({ filePath: resolve("a.test.ts"), fullName: name })),
     ).toBeInstanceOf(PropertyFailureError);
+  });
+
+  test("without node:test's context, a saved failure belongs to the entry script", async () => {
+    const savedArgv = process.argv;
+    process.argv = ["node", fileURLToPath(import.meta.url)];
+    try {
+      const registered: (() => Promise<void>)[] = [];
+      const host = ((_: string, run: () => Promise<void>) => registered.push(run)) as NodeTestFn;
+      createNodePropTest(host)(name, options(), fails());
+      savedValue(await asyncError(registered[0]!()));
+      expect(entries().map((e) => e.testFile)).toEqual([
+        normalizeIdentityFile(fileURLToPath(import.meta.url)),
+      ]);
+    } finally {
+      process.argv = savedArgv;
+    }
   });
 
   test("duplicate properties in the same file and scope warn", async () => {

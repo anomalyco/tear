@@ -49,6 +49,95 @@ fn export_answers_the_right_request_when_the_second_call_is_answered_first() {
     );
 }
 
+const JSON_REPLY: &str = include_str!("fixtures/export-json/json.system.ts");
+
+#[test]
+fn export_sends_a_json_reply_as_it_was_recorded() {
+    // The fixture's own body is too large a number for `json:`, so it is exported as `body:`.
+    sends_the_recorded_json_reply(JSON_REPLY, "body: ");
+}
+
+#[test]
+fn export_sends_a_json_literal_with_its_recorded_length() {
+    let literal = JSON_REPLY.replace(r#"'{"id":12345678901234567890}'"#, r#"'{"ok":true}'"#);
+    assert_ne!(literal, JSON_REPLY);
+    sends_the_recorded_json_reply(&literal, "json: { ok: true }");
+}
+
+fn sends_the_recorded_json_reply(system: &str, exported_as: &str) {
+    let project = Project::new();
+    project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
+    project.install("json.system.ts", system);
+    let run = json(&project.tear(&["test", "json.system.ts", "--runs", "1"]), 1);
+    assert_eq!(
+        run["failure"]["origin"]["operator"], "assert:exact-reply",
+        "{run}"
+    );
+    let token = run["failure"]["replayToken"].as_str().unwrap();
+    let export = json(
+        &project.tear(&[
+            "export",
+            "json.system.ts",
+            "--replay",
+            token,
+            "--out",
+            "json.test.ts",
+        ]),
+        0,
+    );
+    assert!(
+        export["code"].as_str().unwrap().contains(exported_as),
+        "{}",
+        export["code"]
+    );
+    let result = project.bun("json.test.ts");
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "{}\n{}",
+        export["code"],
+        said(&result)
+    );
+    assert!(
+        said(&result).contains("the app got the recorded reply"),
+        "{}",
+        said(&result)
+    );
+}
+
+#[test]
+fn a_reply_with_a_malformed_chunk_size_fails_its_exported_test_too() {
+    let project = Project::new();
+    project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
+    let system = JSON_REPLY.replace(
+        r"content-length: ${body.length}\r\n\r\n${body}",
+        r"transfer-encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n",
+    );
+    assert_ne!(system, JSON_REPLY);
+    project.install("json.system.ts", &system);
+    let run = json(&project.tear(&["test", "json.system.ts", "--runs", "1"]), 1);
+    assert_eq!(run["failure"]["origin"]["operator"], "error:act", "{run}");
+    let token = run["failure"]["replayToken"].as_str().unwrap();
+    let args = ["export", "json.system.ts", "--replay", token];
+    let export = json(
+        &project.tear(&[&args[..], &["--out", "json.test.ts"]].concat()),
+        0,
+    );
+    let result = project.bun("json.test.ts");
+    assert_eq!(
+        result.status.code(),
+        Some(1),
+        "{}\n{}",
+        export["code"],
+        said(&result)
+    );
+    assert!(
+        said(&result).contains("bad chunk size"),
+        "{}",
+        said(&result)
+    );
+}
+
 fn capture_token(project: &Project) -> String {
     let rep = json(
         &project.tear(&["test", "explore.system.ts", "--plant-bug", "--runs", "30"]),

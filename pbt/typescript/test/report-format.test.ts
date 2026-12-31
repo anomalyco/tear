@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_MAX_VALUE_CHARS,
   PropertyFailureError,
+  UsageError,
   formatValue,
   gen,
   parseMaxValueChars,
   property,
+  sample,
   truncateValueText,
 } from "../src/index.ts";
 
@@ -181,5 +183,89 @@ describe("thrown values without a string message", () => {
   test("a value that can't be printed still reports the failure", () => {
     const err = checkFails(Object.assign(new Error("x"), { message: Symbol("m") }));
     expect(err.message).toContain("Error:   [unprintable]");
+  });
+
+  const trap = (): never => {
+    throw new Error("trap");
+  };
+  const caught = (run: () => unknown): unknown => {
+    try {
+      run();
+    } catch (error) {
+      return error;
+    }
+    throw new Error("expected an error");
+  };
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  test.each([
+    ["a proxy whose getPrototypeOf trap throws", new Proxy({}, { getPrototypeOf: trap })],
+    ["a proxied Error whose getPrototypeOf trap throws", new Proxy(new Error("x"), { getPrototypeOf: trap })],
+    ["a proxy whose has trap throws", new Proxy({}, { has: trap })],
+    ["a revoked proxy", revoked.proxy],
+    ["an object whose failureOrigin getter throws", Object.defineProperty({}, "failureOrigin", { get: trap })],
+  ])("%s still reports the failure", async (_name, thrown) => {
+    const opts = { seed: 123n, maxRuns: 1, failureDir: "none", env: {} } as const;
+    const sync = checkFails(thrown);
+
+    const prop = property(gen.constant(7), async () => {
+      throw thrown;
+    });
+    const err = await prop.check(opts).then(
+      () => null,
+      (error: unknown) => error as PropertyFailureError,
+    );
+    expect(err).toBeInstanceOf(PropertyFailureError);
+    expect(err!.minimalArgs).toEqual([7]);
+    expect(err!.message).toContain("Minimal counterexample:\n    7\n");
+    expect(err!.token).toBe(sync.token);
+
+    const broken = gen.constant(7).map((): number => {
+      throw thrown;
+    });
+    const generatorError = caught(() => property(broken, () => {}).check(opts)) as Error;
+    expect(generatorError.message).toStartWith("Generator threw: ");
+    expect(generatorError.message).toContain("PBT_SEED=123 ");
+    expect(caught(() => sample(broken, { seed: 1, count: 1 })) === thrown).toBe(true);
+  });
+
+  test("a value that can't be inspected is left out as the cause, any other is kept", () => {
+    const callable = Proxy.revocable(() => {}, {});
+    callable.revoke();
+    for (const thrown of [
+      revoked.proxy,
+      callable.proxy,
+      new Proxy(() => {}, { getPrototypeOf: trap }),
+      new Error("outer", { cause: revoked.proxy }),
+      new AggregateError([new Error("inner"), revoked.proxy]),
+      new AggregateError([new Error("inner", { cause: revoked.proxy })]),
+      Object.defineProperty(new Error("outer"), "errors", { get: trap }),
+    ]) {
+      expect("cause" in checkFails(thrown)).toBe(false);
+    }
+
+    const circular = new AggregateError([], "circular");
+    circular.errors.push(circular);
+    circular.cause = circular;
+    for (const thrown of [
+      circular,
+      new Error("outer", { cause: new Error("inner") }),
+      new AggregateError([new Error("inner"), "text"]),
+      () => {},
+      "text",
+      { code: 1, errors: 2 },
+    ]) {
+      expect(checkFails(thrown).cause).toBe(thrown);
+    }
+  });
+
+  test("a UsageError whose message can't be read still ends the run", () => {
+    const thrown = new Proxy(new UsageError("x"), {
+      get: (target, key) => (key === "message" ? trap() : Reflect.get(target, key)),
+    });
+    const prop = property(gen.constant(7), () => {
+      throw thrown;
+    });
+    expect(caught(() => prop.check({ seed: 123n, failureDir: "none", env: {} })) === thrown).toBe(true);
   });
 });

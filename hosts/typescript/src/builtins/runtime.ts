@@ -403,6 +403,12 @@ class NodeRuntime implements ActiveNode {
     return this.pickDue(batch);
   }
 
+  /** Whether {@link due} would find a timer: unlike it, picks none and records no decision. */
+  hasDue(limit: bigint): boolean {
+    for (const t of this.timers.values()) if (t.dueNs <= limit) return true;
+    return false;
+  }
+
   /** The earliest ref'd timer: an unref'd one never makes tear move time by itself. */
   next(): bigint | null {
     let next: bigint | null = null;
@@ -439,6 +445,21 @@ class NodeRuntime implements ActiveNode {
   }
 }
 
+/** Errors an app can leave unhandled, because the platform being simulated carries on after them. */
+export const harmlessRejections = new WeakSet<object>();
+
+/**
+ * Whether an app can leave `reason` unhandled: one of `harmlessRejections`, or an `AggregateError`
+ * (`Promise.any`'s) of nothing else. An empty one is the app's own mistake, from `Promise.any([])`.
+ * `parents` are the ones `reason` is in, as an `AggregateError` can hold itself.
+ */
+export function isHarmlessRejection(reason: unknown, parents: readonly unknown[] = []): boolean {
+  if (harmlessRejections.has(reason as object)) return true;
+  if (!(reason instanceof AggregateError) || parents.includes(reason)) return false;
+  const { errors } = reason;
+  return Array.isArray(errors) && errors.length > 0 && errors.every((err) => isHarmlessRejection(err, [...parents, reason]));
+}
+
 /**
  * Patches the globals onto tear's clock and a seeded random stream per node, and runs each
  * invocation until the node is quiet: due timers fire in due-then-registration order, and
@@ -469,7 +490,7 @@ export class BuiltinsRuntime implements RuntimeAdapter {
    * so a sibling runtime in the same process (two hosts in one test) is never blamed.
    */
   private readonly onUnhandled = (reason: unknown, promise: Promise<unknown>) => {
-    if (this.current === null || active()?.owner !== this) return;
+    if (this.current === null || active()?.owner !== this || isHarmlessRejection(reason)) return;
     this.current.rejections.set(promise, reason);
   };
   /** A rejection handled after it was reported (`try { await slow; await fast } catch`) fails nothing. */
@@ -622,16 +643,18 @@ export class BuiltinsRuntime implements RuntimeAdapter {
    */
   private async catchUp(n: NodeRuntime, target: bigint): Promise<void> {
     try {
-      for (let i = 0; ; i++) {
-        const t = n.due(target);
-        if (t === null) return;
-        if (i >= this.maxRounds) {
-          throw new Error(`builtins(): node ${n.name} fired ${this.maxRounds} timers catching up to ${target} and still has more due`);
-        }
-        n.cursorNs = t.dueNs;
-        tearShm()?.writeRealtimeNs(t.dueNs);
-        n.fire(t);
-        await this.settle(n);
+      for (let i = 0; n.hasDue(target); i++) {
+        await this.fireAndSettle(n, () => {
+          const t = n.due(target);
+          if (t === null) return false;
+          if (i >= this.maxRounds) {
+            throw new Error(`builtins(): node ${n.name} fired ${this.maxRounds} timers catching up to ${target} and still has more due`);
+          }
+          n.cursorNs = t.dueNs;
+          tearShm()?.writeRealtimeNs(t.dueNs);
+          n.fire(t);
+          return true;
+        });
         if (n.failures.length > 0) return;
       }
     } finally {
@@ -641,12 +664,18 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   }
 
   /**
-   * Lets every settled promise chain finish (and anything they schedule at once), local I/O
-   * included. With `budget`, counts the timers it fires and stops past its `max`.
+   * Fires a timer with `fireNext`, then lets every settled promise chain finish (and anything they
+   * schedule at once), local I/O included. With `budget`, counts the timers it fires after that one
+   * and stops past its `max`.
+   *
+   * `fireNext` runs in a native turn of its own, as in `pollDue`. Microtasks already queued run
+   * before it and can clear or put off a timer, so it picks the timer itself, and returns false
+   * when none is due any more.
    */
-  private async settle(n: NodeRuntime, budget?: { fired: number; max: number }): Promise<void> {
+  private async fireAndSettle(n: NodeRuntime, fireNext: () => boolean, budget?: { fired: number; max: number }): Promise<void> {
     n.draining++;
     try {
+      if (!(await rawMacrotask(() => n.failures.length === 0 && fireNext()))) return;
       for (let i = 0; i < this.maxRounds; i++) {
         const fired = await this.pollDue(n, 0, false, budget);
         if (fired) continue;
@@ -716,22 +745,19 @@ export class BuiltinsRuntime implements RuntimeAdapter {
   }
 
   private async pollDue(n: NodeRuntime, fromId: number, skipAdvancing: boolean, budget?: { fired: number; max: number }): Promise<boolean> {
-    const t = await rawMacrotask(() => {
-      if ((skipAdvancing && n.advancing > 0) || n.failures.length > 0 || n.asyncGate.hasReadyOps()) return null;
+    return rawMacrotask(() => {
+      if ((skipAdvancing && n.advancing > 0) || n.failures.length > 0 || n.asyncGate.hasReadyOps()) return false;
       const t = n.due(n.nowNs(), fromId);
-      if (t === null) return null;
+      if (t === null) return false;
       if (budget !== undefined) {
         if (budget.fired >= budget.max) throw new Error(`builtins(): node ${n.name} fired ${budget.fired} timers and still has more due`);
         budget.fired++;
       }
-      // An immediate runs inside the native turn. After await, promises queued by its callback
-      // would drain ahead of process.nextTick; adding another setImmediate would add a poll.
-      if (t.kind === "immediate") n.fire(t);
-      return t;
+      // The callback runs inside the native turn. After await, promises it queues would drain
+      // ahead of process.nextTick; adding another setImmediate would add a poll.
+      n.fire(t);
+      return true;
     });
-    if (t === null) return false;
-    if (t.kind !== "immediate") n.fire(t);
-    return true;
   }
 
   private async drainLoop(n: NodeRuntime, fromId = 0): Promise<void> {
@@ -820,28 +846,39 @@ export class BuiltinsRuntime implements RuntimeAdapter {
     const outer = n.failures;
     n.failures = [];
     const resume = active();
+    const current = this.current;
     enter(n);
     try {
-      for (;;) {
-        const t = n.due(target);
-        if (t === null) return budget.fired;
-        if (budget.fired >= budget.max || budget.fired >= this.maxRounds) {
-          throw new Error(`builtins(): node ${n.name} fired ${budget.fired} timers moving to ${target} and still has more due`);
-        }
-        const at = previous !== null && previous > t.dueNs ? previous : t.dueNs;
-        n.cursorNs = at;
-        tearShm()?.writeRealtimeNs(at);
-        opts.onFire?.(at);
-        budget.fired++;
-        n.fire(t);
-        await this.settle(n, budget);
+      while (n.hasDue(target)) {
+        await this.fireAndSettle(
+          n,
+          () => {
+            const t = n.due(target);
+            if (t === null) return false;
+            if (budget.fired >= budget.max || budget.fired >= this.maxRounds) {
+              throw new Error(`builtins(): node ${n.name} fired ${budget.fired} timers moving to ${target} and still has more due`);
+            }
+            const at = previous !== null && previous > t.dueNs ? previous : t.dueNs;
+            n.cursorNs = at;
+            tearShm()?.writeRealtimeNs(at);
+            opts.onFire?.(at);
+            budget.fired++;
+            n.fire(t);
+            return true;
+          },
+          budget,
+        );
         if (n.failures.length > 0) throw n.failures[0];
       }
+      return budget.fired;
     } finally {
       n.failures = outer;
       n.cursorNs = previous;
       tearShm()?.writeRealtimeNs(previous ?? target);
-      if (active() === n) enter(resume);
+      if (active() === n) {
+        if (this.current === current) enter(resume);
+        else if (this.current === null) enter(resume === current ? null : resume);
+      }
       n.endMove();
     }
   }
