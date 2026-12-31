@@ -525,7 +525,7 @@ const SURROGATE_ESCAPE = /\\u[dD][89a-fA-F]/;
  * never changed. Only a line that escapes a surrogate (or holds a raw one, from `JSON.rawJSON`) is
  * parsed again to find out.
  */
-function unicodeOnly(line: string): string {
+export function unicodeOnly(line: string): string {
   if (!SURROGATE_ESCAPE.test(line) && (line as Unicode).isWellFormed()) return line;
   JSON.parse(line, function (key, value) {
     if (!(key as Unicode).isWellFormed()) throw new ProtocolError(halfCharacter("an app key", key));

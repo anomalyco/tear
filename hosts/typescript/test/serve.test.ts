@@ -907,6 +907,13 @@ describe("serveTestsOn: a test host over its local hosts", () => {
       node.self = node;
       return node;
     };
+    let calls = 0;
+    const onlyOnce = {
+      toJSON: () => {
+        if (++calls > 1) throw new Error("toJSON ran twice");
+        return { calls };
+      },
+    };
     const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
       kind: "tear-test",
       id: "unencodable",
@@ -917,12 +924,17 @@ describe("serveTestsOn: a test host over its local hosts", () => {
         if (action === "cycle") tearExpect<unknown>(cycle(1), "node").toMatch({ v: 2 });
         // The message is cut at 2,000 characters, here inside the emoji.
         if (action === "cut") tearExpect("x".repeat(1998) + "👋", "title").toEqual("");
+        if (action === "lone") tearExpect("hello\uD83D", "lone").toEqual("");
+        if (action === "once") tearExpect<unknown>(onlyOnce, "once").toEqual({});
       },
     };
-    const got = await run([t], [open(1), act(2, "bigint"), act(3, "cycle"), act(4, "cut")]);
+    const got = await run([t], [open(1), act(2, "bigint"), act(3, "cycle"), act(4, "cut"), act(5, "lone"), act(6, "once")]);
     expect(got[1]).toMatchObject({ error: { kind: "assert", failure: { name: "balance", expected: "{ total: 11n }", observed: "{ total: 10n }" } } });
     expect(got[2]).toMatchObject({ error: { kind: "assert", failure: { name: "node", pattern: { v: 2 } } } });
-    expect(got[3]).toMatchObject({ error: { kind: "assert", failure: { name: "title", expected: "" } } });
+    // Cut before the emoji, with no replacement character left in its place.
+    expect(got[3]).toMatchObject({ error: { kind: "assert", message: expect.stringMatching(/^[^\uFFFD]*x…$/), failure: { name: "title", expected: "" } } });
+    expect(got[4]).toMatchObject({ error: { kind: "assert", failure: { name: "lone", expected: "" } } });
+    expect(got[5]).toMatchObject({ error: { kind: "assert", failure: { name: "once", expected: {}, observed: { calls: 1 } } } });
   });
 
   test("expect compares Maps, Sets, Dates and other built-ins by content", () => {

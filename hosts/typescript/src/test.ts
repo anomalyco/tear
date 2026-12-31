@@ -32,6 +32,7 @@ import {
   encodeChunkedFrame,
   encodeSystemReply,
   unencodable,
+  unicodeOnly,
 } from "./system/protocol.ts";
 import type { Schedule, ScheduleLog } from "./protocol.ts";
 import type { SchedulerProgress } from "./schedule.ts";
@@ -347,15 +348,21 @@ function preview(value: unknown): string {
   } catch {
     text = String(value);
   }
-  // The cut may land inside an emoji, and half a character can't be sent to tear.
-  return text.length > MAX_PREVIEW ? (text.slice(0, MAX_PREVIEW) as string & { toWellFormed(): string }).toWellFormed() + "…" : text;
+  // Half a character can't be sent to tear, so none is kept and the cut doesn't make one.
+  const clean = (text as string & { toWellFormed(): string }).toWellFormed();
+  if (clean.length <= MAX_PREVIEW) return clean;
+  const last = clean.charCodeAt(MAX_PREVIEW - 1);
+  return clean.slice(0, last >= 0xd800 && last <= 0xdbff ? MAX_PREVIEW - 1 : MAX_PREVIEW) + "…";
 }
 
-/** A failed assertion's value as the failure carries it: its preview when JSON can't hold it (a bigint, a cycle). */
+/**
+ * A failed assertion's value as the failure carries it, serialized once so a toJSON or getter
+ * runs once: its preview when tear can't take it (a bigint, a cycle, half a character).
+ */
 function jsonSafe(value: unknown): unknown {
   try {
-    JSON.stringify(value);
-    return value;
+    const text = JSON.stringify(value);
+    return text === undefined ? undefined : JSON.parse(unicodeOnly(text));
   } catch {
     return preview(value);
   }
