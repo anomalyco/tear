@@ -42,6 +42,14 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
   };
   createServer((req, res) => {
     if (req.url === "/foreign") return void sendForeign(res);
+    if (req.url === "/encoding") {
+      try {
+        res.write("ab", "bogus" as never);
+      } catch (err) {
+        res.end(`${(err as { code?: unknown }).code}, headersSent ${res.headersSent}`);
+      }
+      return;
+    }
     res.setHeader("set-cookie", ["a=1; Path=/", "b=2; Path=/"]);
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(`hello ${req.url}`);

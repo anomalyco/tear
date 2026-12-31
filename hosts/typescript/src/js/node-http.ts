@@ -82,19 +82,24 @@ function appendLine(h: HeaderLines, name: string, value: string | readonly strin
 }
 
 /**
- * A body chunk's bytes. A `Uint8Array` of any realm is taken, and other buffers and views are refused.
- * But Bun's server takes them all, and its client before 1.5.0 only its own realm's `Uint8Array`.
+ * Throws for a buffer or view the runtime refuses. A `Uint8Array` of any realm is taken, and others are
+ * refused. But Bun's server takes them all, and its client before 1.5.0 only its own realm's `Uint8Array`.
  */
-function toBuffer(side: "client" | "server", chunk: unknown, encoding?: unknown): Buffer {
+function checkChunk(side: "client" | "server", chunk: unknown): void {
+  if (!ArrayBuffer.isView(chunk) && !types.isAnyArrayBuffer(chunk)) return;
+  if ((onBun && side === "server") || (onOldBun ? chunk instanceof Uint8Array : types.isUint8Array(chunk))) return;
+  const name = chunk.constructor?.name;
+  const received = name ? `an instance of ${name}` : onBun ? Bun.inspect(chunk) : inspect(chunk, { depth: -1 });
+  const message = `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${received}`;
+  throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+}
+
+/** The bytes of a body chunk that passed {@link checkChunk}. */
+function toBuffer(chunk: unknown, encoding?: unknown): Buffer {
   if (typeof chunk === "string") return Buffer.from(chunk, (typeof encoding === "string" ? encoding : "utf8") as BufferEncoding);
-  const view = ArrayBuffer.isView(chunk);
-  if (!view && !types.isAnyArrayBuffer(chunk)) return Buffer.from(String(chunk));
-  const taken = (onBun && side === "server") || (onOldBun ? chunk instanceof Uint8Array : types.isUint8Array(chunk));
-  if (!taken) {
-    const message = `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received an instance of ${chunk.constructor.name}`;
-    throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
-  }
-  return view ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (types.isAnyArrayBuffer(chunk)) return Buffer.from(chunk);
+  return Buffer.from(String(chunk));
 }
 
 const STATUS_TEXT: Record<number, string> = { 200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error" };
@@ -440,7 +445,8 @@ export class TearClientRequest extends EventEmitter {
       this.emit("error", Object.assign(new Error("write after end"), { code: "ERR_STREAM_WRITE_AFTER_END" }));
       return false;
     }
-    this.parts.push(toBuffer("client", chunk, encoding));
+    checkChunk("client", chunk);
+    this.parts.push(toBuffer(chunk, encoding));
     this.touch();
     const done = typeof encoding === "function" ? (encoding as () => void) : cb;
     if (done !== undefined) queueMicrotask(done);
@@ -450,7 +456,10 @@ export class TearClientRequest extends EventEmitter {
   end(chunk?: unknown, encoding?: unknown, cb?: () => void): this {
     if (this.writableEnded || this.destroyed) return this;
     if (typeof chunk === "function") cb = chunk as () => void;
-    else if (chunk !== undefined && chunk !== null) this.parts.push(toBuffer("client", chunk, encoding));
+    else if (chunk !== undefined && chunk !== null) {
+      checkChunk("client", chunk);
+      this.parts.push(toBuffer(chunk, encoding));
+    }
     if (typeof encoding === "function") cb = encoding as () => void;
     this.writableEnded = true;
     this.headersSent = true;
@@ -636,8 +645,9 @@ export class TearServerResponse extends EventEmitter {
     // The connection is gone (the client reset it, or the app destroyed it): like Node, drop it.
     if (this.destroyed) return false;
     // Before the head goes out: the app can still answer 500 to a chunk Node refuses.
-    const bytes = toBuffer("server", chunk, encoding);
+    checkChunk("server", chunk);
     this.send();
+    const bytes = toBuffer(chunk, encoding);
     if (this.controller !== null) this.controller.enqueue(new Uint8Array(bytes));
     else this.pending.push(new Uint8Array(bytes));
     const done = typeof encoding === "function" ? (encoding as () => void) : cb;

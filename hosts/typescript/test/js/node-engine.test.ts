@@ -88,11 +88,12 @@ describe("a js({ engine: \"node\" }) host process", () => {
     await h.exit();
   });
 
-  test("node:http takes another realm's Uint8Array, and refuses other buffers before the head goes out, as real Node does", async () => {
+  test("node:http takes another realm's Uint8Array, and refuses other buffers before the head goes out but an encoding after it, as real Node does", async () => {
     const h = probes();
     okay(await h.open());
-    const served = okay(await h.deliver({ conn: "c1", from: "client", to: "solo", kind: "request", method: "GET", url: "http://solo.tear.test/foreign", headers: {}, body: null }));
-    expect(served.out).toMatchObject([{ kind: "response", status: 500, body: { text: "4" } }]);
+    const get = (path: string) => h.deliver({ conn: path, from: "client", to: "solo", kind: "request", method: "GET", url: `http://solo.tear.test/${path}`, headers: {}, body: null });
+    expect(okay(await get("foreign")).out).toMatchObject([{ kind: "response", status: 500, body: { text: "4" } }]);
+    expect(okay(await get("encoding")).out).toMatchObject([{ kind: "response", status: 200, body: { text: "ERR_UNKNOWN_ENCODING, headersSent true" } }]);
     const sent = okay(await h.act({ probe: "http foreign" }));
     expect(sent.result).toBe("ERR_INVALID_ARG_TYPE");
     expect(sent.out).toMatchObject([{ kind: "request", body: { text: "4" } }]);

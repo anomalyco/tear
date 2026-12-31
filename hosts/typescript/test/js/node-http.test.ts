@@ -23,7 +23,7 @@ const track = (h: ReturnType<typeof drive>) => (open.push(h), h);
 const foreign: Uint8Array = runInNewContext("Uint8Array.of(97, 98)");
 const shared = new SharedArrayBuffer(2);
 new Uint8Array(shared).set([97, 98]);
-const BUFFERS = [foreign, foreign.buffer, shared, new DataView(foreign.buffer)];
+const BUFFERS = [foreign, foreign.buffer, shared, new DataView(foreign.buffer), Object.setPrototypeOf(Uint8Array.of(97, 98).buffer, null)];
 
 describe("node:http clients through the switch", () => {
   function client() {
