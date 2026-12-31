@@ -1851,9 +1851,9 @@ describe("Bun.serve's websocket handlers", () => {
   });
 
   // What Bun 1.4.4, 1.4.5 and 1.5.0 do over a real connection.
-  test("Bun.serve's sockets send the bytes of a Blob, or another realm's or a detached buffer, in the order of the calls, or throw, as Bun does", async () => {
-    type Send = "ping" | "pong" | "send" | "sendBinary";
-    type Socket = Record<Send, (data: unknown) => number> & Record<"publish" | "publishBinary", (topic: string, data: unknown) => number> & { close(): void };
+  test("Bun.serve's sockets send the bytes of a Blob, or another realm's or a detached buffer, in the order of the calls, or throw for what a call doesn't take, as Bun does", async () => {
+    type Send = "ping" | "pong" | "send" | "sendText" | "sendBinary";
+    type Socket = Record<Send, (data: unknown) => number> & Record<"publish" | "publishText" | "publishBinary", (topic: string, data: unknown) => number> & { close(): void };
     let sock: Socket | null = null;
     let server: { publish(topic: string, data: unknown): number } | null = null;
     let next: () => unknown = () => null;
@@ -1892,8 +1892,8 @@ describe("Bun.serve's websocket handlers", () => {
         }
       };
       const r = ok(await h.act({}));
-      const frames = json(r.out) as { conn: string; kind: string; body: { bytes: string } }[];
-      return [r.result, ...frames.map((m) => [m.conn, m.kind, Buffer.from(m.body.bytes, "base64").toString("latin1")])];
+      const frames = json(r.out) as { conn: string; kind: string; body: { text: string } | { bytes: string } }[];
+      return [r.result, ...frames.map((m) => [m.conn, m.kind, "text" in m.body ? m.body.text : Buffer.from(m.body.bytes, "base64").toString("latin1")])];
     };
 
     const parts = () => new Blob(["a", new Uint8Array([0, 255]), new Blob(["b"])]);
@@ -1934,8 +1934,35 @@ describe("Bun.serve's websocket handlers", () => {
     for (const name of ["pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](file))).toEqual(refused(name));
     for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("nobody", file))).toEqual(refused(name));
 
+    // The type of the data is checked even if nobody hears it.
+    const symbol = "TypeError: Cannot convert a symbol to a string";
+    const mistyped = [
+      ["send", null, "Error: send requires a non-empty message"],
+      ["send", Symbol("s"), symbol],
+      ["sendText", 5, "Error: sendText expects a string"],
+      ["sendText", new Uint8Array(1), "Error: sendText expects a string"],
+      ["sendBinary", "hi", "Error: sendBinary expects a Blob or BufferSource"],
+      ["sendBinary", null, "Error: sendBinary expects a Blob or BufferSource"],
+    ] as const;
+    for (const [name, data, error] of mistyped) expect(await attempt(() => sock![name](data))).toEqual([error]);
+    const mispublished = [
+      ["publish", undefined, "Error: publish requires a non-empty message"],
+      ["publish", Symbol("s"), symbol],
+      ["publishText", 5, "Error: publishText expects a string"],
+      ["publishText", file, "Error: publishText expects a string"],
+      ["publishBinary", "hi", "Error: publishBinary expects a Blob or BufferSource"],
+    ] as const;
+    const publishes = async () => {
+      for (const topic of ["room", "nobody"]) for (const [name, data, error] of mispublished) expect(await attempt(() => sock![name](topic, data))).toEqual([error]);
+    };
+    await publishes();
+    expect((await attempt(() => server!.publish("room", null))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", "null"]));
+
     next = () => sock!.close();
     ok(await h.act({}));
+    // A closed socket's sends don't look at the data, and its publishes do.
+    for (const [name, data] of [...mistyped, ["sendBinary", Symbol("s")] as const]) expect(await attempt(() => sock![name](data))).toEqual([0]);
+    await publishes();
     for (const data of [parts(), file, new Blob(["x".repeat(126)]), ...detached]) {
       for (const name of ["ping", "pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](data))).toEqual([0]);
     }

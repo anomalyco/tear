@@ -315,6 +315,14 @@ function bunData(data: unknown, call: string): unknown {
   throw new Error(`${call} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`);
 }
 
+/** Throws for `data` that `call` on one of `Bun.serve`'s sockets doesn't take. */
+function checkData(data: unknown, call: string): void {
+  if (call.endsWith("Text") && typeof data !== "string" && !types.isStringObject(data)) throw new Error(`${call} expects a string`);
+  if (call.endsWith("Binary") && !(data instanceof Blob) && !isBufferSource(data)) throw new Error(`${call} expects a Blob or BufferSource`);
+  if (data === undefined || data === null) throw new Error(`${call} requires a non-empty message`);
+  if (typeof data === "symbol") throw new TypeError("Cannot convert a symbol to a string");
+}
+
 /** `make` of `data`, or of a Blob's bytes: at once on Bun, and once they're read on Node. */
 function withBytes<T>(
   data: unknown,
@@ -1013,7 +1021,8 @@ export class Topics {
 
   /** Sends `data` to every subscriber of `topic` except `except`, in subscription order. */
   publish(topic: string, data: Frame, except: TearServerWebSocket | null, call = "publish"): number {
-    const frame = bunData(data, call) as Frame;
+    if (except !== null) checkData(data, call);
+    const frame = (bunData(data, call) ?? String(data)) as Frame; // only the server publishes null and undefined
     let sent = 0;
     for (const ws of this.subs.get(topic) ?? []) if (ws !== except) sent += ws.send(frame);
     return sent;
@@ -1076,17 +1085,18 @@ export class TearServerWebSocket<Data = unknown> {
 
   private sendData(call: string, data: Frame): number {
     if (this.readyState !== OPEN) return 0;
+    checkData(data, call);
     const body = frameBody(bunData(emptyIfDetached(data), call));
     this[OUTGOING].frame("ws-message", () => body);
     return Math.max(1, frameSize(body));
   }
 
-  sendText(data: string, compress?: boolean): number {
-    return this.send(data, compress);
+  sendText(data: string, _compress?: boolean): number {
+    return this.sendData("sendText", data);
   }
 
   sendBinary(data: ArrayBufferLike | ArrayBufferView | Blob, _compress?: boolean): number {
-    return this.sendData("sendBinary", isBufferSource(data) || data instanceof Blob ? data : new Uint8Array(data));
+    return this.sendData("sendBinary", data);
   }
 
   close(code?: number, reason?: string): void {
@@ -1149,7 +1159,7 @@ export class TearServerWebSocket<Data = unknown> {
   }
 
   publishText(topic: string, data: string): number {
-    return this.publish(topic, data);
+    return this.topics.publish(topic, data, this, "publishText");
   }
 
   publishBinary(topic: string, data: ArrayBufferLike | ArrayBufferView | Blob): number {
