@@ -8,7 +8,7 @@ import { builtins } from "../../src/builtins/index.ts";
 import { type TimeHandler, hooksInstalled, installHooks, setTimeHandler, uninstallHooks } from "../../src/system/hooks.ts";
 import { raw } from "../../src/system/index.ts";
 import { Driver } from "../effect-system/helpers.ts";
-import { MS, T, drive, failed, json, ok } from "./helpers.ts";
+import { MS, NODE, NODE_IMPORTS, T, drive, failed, json, ok } from "./helpers.ts";
 
 let open: { close(): Promise<unknown> }[] = [];
 afterEach(async () => {
@@ -182,6 +182,33 @@ describe("holders share the table and the last one restores it", () => {
       uninstallHooks(holder);
     }
   });
+
+  // In a process of its own, as what's frozen stays frozen.
+  for (const [engine, argv] of [["Bun", ["bun"]], ["Node", [NODE, ...NODE_IMPORTS, "--input-type=module"]]] as const) {
+    test(`what an app froze doesn't leave the other globals hooked, and a frozen WebSocket.prototype fails no trial (${engine})`, () => {
+      const script = `
+        const { installHooks, uninstallHooks } = await import(${JSON.stringify(new URL("../../src/system/hooks.ts", import.meta.url).href)});
+        const { fetch: rawFetch, Date: rawDate, WebSocket: RawWebSocket } = globalThis;
+        const trial = (frozen) => {
+          installHooks(trial);
+          const { prototype } = WebSocket;
+          const seen = [fetch !== rawFetch, prototype.constructor === WebSocket];
+          Object.freeze(frozen());
+          try {
+            uninstallHooks(trial);
+          } catch (err) {
+            seen.push(err.name);
+          }
+          return [...seen, fetch === rawFetch, Date === rawDate, prototype.constructor === RawWebSocket];
+        };
+        const socket = () => WebSocket.prototype;
+        console.log(JSON.stringify([trial(socket), trial(socket), trial(() => Request.prototype)]));`;
+      const { stdout, stderr } = Bun.spawnSync([...argv, "-e", script]);
+      expect(stderr.toString()).toBe("");
+      const restored = [true, true, true, true, true];
+      expect(JSON.parse(stdout.toString())).toEqual([restored, restored, [true, true, "TypeError", true, true, true]]);
+    });
+  }
 
   test("with a runtime in charge, only a ring1 traffic policy lets a WebSocket out, and never from a run that's watched", () => {
     for (const [mode, trafficPolicy, thrown, kinds] of [
