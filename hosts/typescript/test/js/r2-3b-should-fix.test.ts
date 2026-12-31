@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { js } from "../../src/js/index.ts";
 import { effect, effectHost } from "../../src/effect/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
+import { raw } from "../../src/system/index.ts";
 import { Driver } from "../effect-system/helpers.ts";
 import { MS, T, drive, failed, json, msg, ok } from "./helpers.ts";
 
@@ -68,6 +69,19 @@ describe("SF1: node:http and the unanswered-at-quiet check", () => {
     ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/hang")));
     expect(socket?.readyState).toBe(WebSocket.CLOSING);
     expect(failed(await h.settle()).error.message).toContain("client/0 still unanswered at quiet");
+  });
+
+  test("start-up isn't over at a client WebSocket closed while connecting", async () => {
+    let started = false;
+    const start = async () => {
+      new WebSocket("ws://client.tear.test/").close();
+      await new Promise((resolve) => raw.setTimeout(resolve, 50)); // work tear doesn't see
+      started = true;
+      return null;
+    };
+    const h = track(drive(js<null, unknown>({ engine: "node", runtime: builtins(), start }), "server"));
+    ok(await h.open());
+    expect(started).toBe(true);
   });
 
   function nodeServer(log: unknown[]) {

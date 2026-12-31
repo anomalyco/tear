@@ -222,7 +222,7 @@ describe("holders share the table and the last one restores it", () => {
       setTimeHandler({ mode, owner: holder, escape: ({ kind }) => void escapes.push(kind) } as Partial<TimeHandler> as TimeHandler);
       let name = "";
       try {
-        new WebSocket("ws://127.0.0.1:1");
+        new WebSocket("ws://127.0.0.1:1").close();
       } catch (err) {
         name = (err as Error).name;
       } finally {
