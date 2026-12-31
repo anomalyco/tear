@@ -9,7 +9,11 @@ const FIXTURES = join(import.meta.dir, "fixtures");
 const dir = mkdtempSync(join(tmpdir(), "tear-discovery-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 mkdirSync(join(dir, "node_modules/@tear"), { recursive: true });
-symlinkSync(join(import.meta.dir, ".."), join(dir, "node_modules/@tear/mbt"));
+symlinkSync(
+  join(import.meta.dir, ".."),
+  join(dir, "node_modules/@tear/mbt"),
+  process.platform === "win32" ? "junction" : undefined,
+);
 writeFileSync(join(dir, "package.json"), "{}");
 
 /** `describe` on `file`: the exit code and what it wrote. */

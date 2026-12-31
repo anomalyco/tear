@@ -10,8 +10,10 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 import { type SpawnApi, trackLocalIo } from "../system/hooks.ts";
 import { normalizeSignal, signalStatus } from "../system/signals.ts";
+import { bufferBytes } from "./body.ts";
 
 export { normalizeSignal, signalStatus };
 
@@ -373,8 +375,7 @@ type StdinField = Pick<SpawnBody, "stdin" | "stdinBytes">;
 
 /** Upfront stdin (`Bun.spawn`'s `stdin` given data), as the request's `stdin`/`stdinBytes`. */
 function upfrontStdin(stdin: unknown): StdinField | Promise<StdinField> | null {
-  if (stdin instanceof ArrayBuffer) return stdinField(new Uint8Array(stdin));
-  if (ArrayBuffer.isView(stdin)) return stdinField(new Uint8Array(stdin.buffer, stdin.byteOffset, stdin.byteLength));
+  if (types.isAnyArrayBuffer(stdin) || ArrayBuffer.isView(stdin)) return stdinField(bufferBytes(stdin));
   // A Blob may be a file (`Bun.file`): reading it is the node's local I/O.
   if (stdin instanceof Blob || stdin instanceof Response || stdin instanceof Request) {
     return trackLocalIo(stdin.arrayBuffer()).then((b) => stdinField(new Uint8Array(b)));
@@ -387,7 +388,7 @@ function upfrontStdin(stdin: unknown): StdinField | Promise<StdinField> | null {
 function fileSink() {
   let open = true;
   const size = (chunk: unknown) =>
-    typeof chunk === "string" ? utf8.encode(chunk).length : ArrayBuffer.isView(chunk) || chunk instanceof ArrayBuffer ? chunk.byteLength : 0;
+    typeof chunk === "string" ? utf8.encode(chunk).length : ArrayBuffer.isView(chunk) || types.isAnyArrayBuffer(chunk) ? chunk.byteLength : 0;
   return {
     write: (chunk: unknown) => (open ? size(chunk) : 0),
     flush: () => 0,

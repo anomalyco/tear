@@ -6,6 +6,7 @@
  */
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { type ActOutcome, type PlatformAdapter, type Ran, type RuntimeAdapter, SystemFailure, type VirtualClock } from "../system/contract.ts";
 import { libuvErrno } from "../system/errno.ts";
@@ -17,7 +18,7 @@ import { thrownMessage } from "../system/thrown.ts";
 import { type HeaderMap, type Message, type NodeInfo, type Schedule, type ScheduleLog, type SystemEvent, type SystemOpenRequest, type WireMessage, emptyLog } from "../system/protocol.ts";
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
 import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
-import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
+import { NULL_BODY, bodyOf, bufferBytes, bytesOf, concat } from "./body.ts";
 import { fetchRefusedError, fetchResetError } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
 import { type SpawnApi, currentNetTarget, isBunRuntime, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
@@ -1578,7 +1579,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
             s.ended = true;
             return;
           }
-          s.parts.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBuffer));
+          s.parts.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk instanceof Uint8Array ? chunk : ArrayBuffer.isView(chunk) || types.isAnyArrayBuffer(chunk) ? bufferBytes(chunk) : new Uint8Array(chunk as ArrayBuffer));
           pump();
         },
         (err: unknown) => {

@@ -68,7 +68,7 @@ pub fn bun() -> String {
         .unwrap_or_else(|| "bun".to_owned())
 }
 
-fn symlink_dir(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
+pub fn symlink_dir(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(src, dst)

@@ -1,4 +1,5 @@
 import { afterEach, afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { runInNewContext } from "node:vm";
 import { Clock, Context, Effect, Layer, PubSub, Stream } from "effect";
 import { FetchHttpClient, HttpClient, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { effectHost } from "../../src/effect/index.ts";
@@ -27,6 +28,10 @@ class Bus extends Context.Service<Bus, { readonly pubsub: PubSub.PubSub<string>;
 }
 
 const encoder = new TextEncoder();
+/** Made here because tear refuses `node:vm` inside a trial. */
+const foreign: ArrayBuffer = runInNewContext("Uint8Array.of(103).buffer");
+const shared = new SharedArrayBuffer(1);
+new Uint8Array(shared)[0] = 104;
 const Routes = Layer.mergeAll(
   HttpRouter.add(
     "GET",
@@ -74,6 +79,8 @@ const Routes = Layer.mergeAll(
           c.enqueue(encoder.encode("b").buffer);
           c.enqueue(new Uint16Array(encoder.encode("cd").buffer));
           c.enqueue(new DataView(encoder.encode("-ef-").buffer, 1, 2));
+          c.enqueue(foreign);
+          c.enqueue(shared);
           c.close();
         },
       });
@@ -245,7 +252,7 @@ describe("tear.httpServer: HttpRouter served in-band", () => {
     expectOk(await d.open());
     const strings = outOf(expectOk(await d.deliver(request("client", "client/1", "server", "GET", `${URLS.server}/strings`))));
     expect(strings.map((m) => m.kind)).toEqual(["response"]);
-    expect(textOf(strings[0]!)).toBe("abcdef");
+    expect(textOf(strings[0]!)).toBe("abcdefgh");
   });
 
   test.each(["/used", "/part-used", "/number"])("a body that can't be sent answers 500: %s", async (path) => {

@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 #[cfg(unix)]
-use std::process::Stdio;
-use std::process::{Child, Command, Output};
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use support::{
