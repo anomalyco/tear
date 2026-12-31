@@ -3283,8 +3283,8 @@ function socketPrototype(native: object): SocketPrototype {
   if (known !== undefined) return known;
   const proto = Object.create(native) as object;
   const routes: (() => void)[] = [];
-  // What a node's socket has. The rest, like Bun's `ping`, stays native.
-  for (const key of ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "terminate"]) {
+  // What a node's socket has. The rest, like Bun's `pause`, stays native.
+  for (const key of ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "ping", "pong", "terminate"]) {
     const descriptor = Object.getOwnPropertyDescriptor(native, key);
     if (descriptor === undefined) continue;
     const inBand = (self: object): object | undefined => {

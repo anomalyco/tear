@@ -10,6 +10,7 @@
  */
 import { EventEmitter } from "node:events";
 import { unescape } from "node:querystring";
+import { types } from "node:util";
 import { SystemFailure } from "../system/contract.ts";
 import { handshakeHeaders, protocolsOf } from "../system/headers.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
@@ -207,7 +208,7 @@ interface WsEventWrapper {
   readonly [WS_FOR_ATTR]: boolean;
 }
 
-function bodyBuffer(body: Body | undefined): Buffer {
+function bodyBuffer(body: Body | undefined) {
   if (body === undefined) return Buffer.alloc(0);
   return "text" in body ? Buffer.from(body.text, "utf-8") : Buffer.from(body.bytes, "base64");
 }
@@ -216,19 +217,55 @@ function isBufferSource(data: unknown): data is ArrayBufferLike | ArrayBufferVie
   return data instanceof ArrayBuffer || data instanceof SharedArrayBuffer || ArrayBuffer.isView(data);
 }
 
+const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as {
+  readonly buffer: ArrayBufferLike;
+  readonly byteOffset: number;
+  readonly byteLength: number;
+};
+const typedArrayBuffer = Object.getOwnPropertyDescriptor(TypedArrayProto, "buffer")!.get!;
+const typedArrayByteOffset = Object.getOwnPropertyDescriptor(TypedArrayProto, "byteOffset")!.get!;
+const typedArrayByteLength = Object.getOwnPropertyDescriptor(TypedArrayProto, "byteLength")!.get!;
+const dataViewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")!.get!;
+const dataViewByteOffset = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset")!.get!;
+const dataViewByteLength = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength")!.get!;
+const arrayBufferResizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable")?.get;
+
+/** Reads a view's backing buffer without touching byteOffset/byteLength (which throw on out-of-bounds views). */
+function viewBuffer(view: ArrayBufferView): ArrayBufferLike {
+  return (types.isDataView(view) ? dataViewBuffer.call(view) : typedArrayBuffer.call(view)) as ArrayBufferLike;
+}
+
+/** Reads a view's internal buffer slots, ignoring overridden properties on the instance. */
+function viewParts(view: ArrayBufferView): [ArrayBufferLike, number, number] {
+  if (types.isDataView(view)) {
+    return [dataViewBuffer.call(view) as ArrayBufferLike, dataViewByteOffset.call(view) as number, dataViewByteLength.call(view) as number];
+  }
+  return [typedArrayBuffer.call(view) as ArrayBufferLike, typedArrayByteOffset.call(view) as number, typedArrayByteLength.call(view) as number];
+}
+
 /** The bytes `ws` sends for `data`: `Buffer.from` throws a TypeError for an object, where the WebSocket API stringifies it. */
 function wsBytes(data: unknown): Buffer {
   if (typeof data === "number") data = String(data);
   if (!data) return Buffer.alloc(0);
   if (typeof data === "string") return Buffer.from(data, "utf8");
-  if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) return Buffer.from(data);
-  if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (types.isArrayBuffer(data) || types.isSharedArrayBuffer(data)) return Buffer.from(data);
+  if (ArrayBuffer.isView(data)) {
+    const [buffer, byteOffset, byteLength] = viewParts(data);
+    return Buffer.from(buffer, byteOffset, byteLength);
+  }
   return Buffer.from(data as number[]);
 }
 
 /** The body of a ping or pong with `data`: at most 125 bytes, which its caller checks. */
 function controlBody(data: unknown): Body | undefined {
   return data === undefined || data === null ? undefined : { bytes: wsBytes(data).toString("base64") };
+}
+
+/** `body`, unless it's more than Bun lets a ping or pong carry. */
+function bunControl(body: Body | undefined): Body | undefined {
+  const size = body === undefined ? 0 : frameSize(body);
+  if (size > 125) throw new RangeError(`The data size must not be greater than 125 bytes. Received ${size} bytes.`);
+  return body;
 }
 
 /** A frame as a message body: text stays text, everything else is bytes. */
@@ -377,8 +414,8 @@ function frameSize(body: Body): number {
   return "text" in body ? Buffer.byteLength(body.text) : Buffer.from(body.bytes, "base64").length;
 }
 
-function binaryOf(body: Extract<Body, { bytes: string }>, type: string): unknown {
-  const buf = Buffer.from(body.bytes, "base64");
+function binaryOf(body: Body | undefined, type: string): unknown {
+  const buf = bodyBuffer(body);
   if (type === "arraybuffer") return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
   if (type === "blob") return new Blob([buf]);
   return buf;
@@ -589,6 +626,12 @@ function clampU16(value: unknown): number {
   return up ? low + 1 : low;
 }
 
+/** Whether a frame sent on `socket` goes out: a connecting socket throws, and a closing or closed one drops it. */
+function canSend(socket: TearClientWebSocket): boolean {
+  if (socket.readyState === CONNECTING) throw new DOMException("WebSocket is not open: readyState 0 (CONNECTING)", "InvalidStateError");
+  return socket.readyState === OPEN;
+}
+
 /** The WebSocket API's client side, in-band: a `ws-open` on construction. */
 export class TearClientWebSocket extends EventTarget {
   static readonly CONNECTING = CONNECTING;
@@ -658,8 +701,7 @@ export class TearClientWebSocket extends EventTarget {
     // Node converts non-binary arguments before checking readyState, per WebIDL.
     if (onBun) data = bunData(data, "send") as Frame;
     else if (typeof data !== "string" && !(data instanceof Blob) && !isBufferSource(data)) data = domString(data);
-    if (this.readyState === CONNECTING) throw new DOMException("WebSocket is not open: readyState 0 (CONNECTING)", "InvalidStateError");
-    if (this.readyState !== OPEN) return;
+    if (!canSend(this)) return;
     // Node reads a Blob right away and reports a failed read once, even if the socket has closed since. What's
     // sent after it is dropped without an error.
     const outgoing = this[OUTGOING];
@@ -749,11 +791,11 @@ export class TearClientWebSocket extends EventTarget {
           kind: "ws-pong",
           ...(m.body === undefined ? {} : { body: m.body }),
         });
-        this[INSTANCE].dispatchEvent(this.frameEvent("ping", bodyBuffer(m.body)));
+        this[INSTANCE].dispatchEvent(this.frameEvent("ping", this.controlData(m.body)));
         return;
       case "ws-pong":
         if (this.readyState !== OPEN) return;
-        this[INSTANCE].dispatchEvent(this.frameEvent("pong", bodyBuffer(m.body)));
+        this[INSTANCE].dispatchEvent(this.frameEvent("pong", this.controlData(m.body)));
         return;
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
@@ -805,6 +847,11 @@ export class TearClientWebSocket extends EventTarget {
     return new NodeErrorEvent("error", { message: "", filename: "", lineno: 0, colno: 0, error: new TypeError("") });
   }
 
+  /** Payload shape for a `ping` or `pong` event: Bun follows `binaryType`; Node and `ws` keep a `Buffer`. */
+  protected controlData(body: Body | undefined): unknown {
+    return bodyBuffer(body);
+  }
+
   /** Whether returning `false` from an `on...` handler cancels a cancelable event (Bun does, Node doesn't). */
   protected readonly cancelOnFalse: boolean = false;
 
@@ -854,9 +901,13 @@ export class TearClientWebSocket extends EventTarget {
   };
 }
 
-/** Adds Bun's `terminate()` and the close codes Bun takes besides the WebSocket API's. */
+/** Adds Bun's `ping()`, `pong()` and `terminate()`, and the close codes Bun takes besides the WebSocket API's. */
 export class TearBunClientWebSocket extends TearClientWebSocket {
   protected override readonly cancelOnFalse = true;
+
+  protected override controlData(body: Body | undefined): unknown {
+    return binaryOf(body, this.binaryType);
+  }
 
   protected override checkCloseCode(code: number): void {
     if (!wireCloseCode(code)) {
@@ -884,8 +935,32 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
     return new ErrorEvent("error", { message, error });
   }
 
+  ping(data?: unknown): void {
+    this.#sendControl("ping", data);
+  }
+
+  pong(data?: unknown): void {
+    this.#sendControl("pong", data);
+  }
+
   terminate(): void {
     this[TERMINATE]();
+  }
+
+  /** Bun converts the data before it looks at the socket's state, and checks its size after that. */
+  #sendControl(name: "ping" | "pong", data: unknown): void {
+    const view = ArrayBuffer.isView(data);
+    const backing = view ? viewBuffer(data) : data;
+    const resizable = types.isArrayBuffer(backing) && Boolean(arrayBufferResizable?.call(backing));
+    if (types.isSharedArrayBuffer(backing) || resizable) {
+      const message = `Argument 1 ('data') to WebSocket.${name} must be an instance of ArrayBuffer${view ? "View" : ""}`;
+      throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    const payload = bunData(data, name) ?? undefined;
+    const body = controlBody(payload === undefined || isBufferSource(payload) ? payload : domString(payload));
+    if (!canSend(this)) return;
+    bunControl(body);
+    this[OUTGOING].frame(`ws-${name}`, () => body);
   }
 }
 
@@ -1082,11 +1157,9 @@ export class TearServerWebSocket<Data = unknown> {
     if (data !== undefined && data !== null && typeof data !== "string" && !(data instanceof Blob) && !isBufferSource(data)) {
       throw new Error(`${name} expects a string, Blob, or BufferSource`);
     }
-    const body = controlBody(bunData(data, name));
-    const size = body === undefined ? 0 : frameSize(body);
-    if (size > 125) throw new RangeError(`The data size must not be greater than 125 bytes. Received ${size} bytes.`);
+    const body = bunControl(controlBody(bunData(data, name)));
     this[OUTGOING].frame(`ws-${name}`, () => body);
-    return size;
+    return body === undefined ? 0 : frameSize(body);
   }
 
   getBufferedAmount(): number {
