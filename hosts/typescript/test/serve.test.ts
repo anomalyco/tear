@@ -507,11 +507,13 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     const own = [
       { "Content-Length": "999", Connection: "keep-alive", "X-Tag": ["a", "b"] },
       { "content-length": "999", connection: "keep-alive", "X-Tag": ["a", "b"] },
+      { "Transfer-Encoding": "chunked", "X-Tag": ["a", "b"] },
+      { "TRANSFER-ENCODING": ["gzip", "chunked"], "X-Tag": ["a", "b"] },
       { "X-Tag": ["a", "b"] },
     ];
     const parts = own.map((headers) => ({ status: 200, headers, json: { ok: true } }));
     const got = await run([t], [open(1), ...parts.map((part, i) => act(2 + i, { llm: { call: "llm#1", part } })), close(9)]);
-    for (const { commands } of got.slice(1, 4)) {
+    for (const { commands } of got.slice(1, -1)) {
       const { text } = (commands as unknown as { serviceReply: { part: { text: string } } }[])[0]!.serviceReply.part;
       const [head, body] = text.split("\r\n\r\n");
       expect(head!.toLowerCase().split("\r\n").slice(1).sort()).toEqual([
@@ -522,6 +524,23 @@ describe("serveTestsOn: a test host over its local hosts", () => {
         "x-tag: b",
       ]);
       expect(body).toBe('{"ok":true}');
+    }
+  });
+
+  test("a plain service response ignores headers that aren't an object", async () => {
+    const app = counter();
+    const t: Test<Record<string, unknown>, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "header-shapes",
+      services: ["llm"],
+      hosts: { app },
+      choices: () => [],
+    };
+    const parts = ["x", [["x-tag", "a"]], 7, null].map((headers) => ({ status: 200, headers, text: "ok" }));
+    const got = await run([t], [open(1), ...parts.map((part, i) => act(2 + i, { llm: { call: "llm#1", part } })), close(9)]);
+    const text = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+    for (const { commands } of got.slice(1, -1)) {
+      expect(commands).toEqual([{ serviceReply: { service: "llm", call: "llm#1", part: { kind: "respond", text } } }]);
     }
   });
 

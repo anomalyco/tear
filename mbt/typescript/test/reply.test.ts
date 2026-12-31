@@ -67,6 +67,24 @@ describe("reply: a plain response", () => {
     });
   });
 
+  test("a Transfer-Encoding is left out, in any case: the body goes whole, with its Content-Length", () => {
+    for (const [name, value] of [["Transfer-Encoding", "chunked"], ["TRANSFER-ENCODING", ["gzip", "chunked"]]] as const) {
+      expect(responsePart({ status: 200, text: "ok", headers: { [name]: value } })).toEqual({
+        kind: "respond",
+        text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      });
+    }
+  });
+
+  test("headers that aren't an object are ignored", () => {
+    for (const headers of ["x", [["x-tag", "a"]], 7, null]) {
+      expect(responsePart({ status: 200, text: "ok", headers: headers as never })).toEqual({
+        kind: "respond",
+        text: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      });
+    }
+  });
+
   test("normalizeReplyPart passes a part through and makes a response spec a part", () => {
     const end = reply.end();
     expect(normalizeReplyPart(end)).toBe(end);
