@@ -169,13 +169,14 @@ export class EffectHostScheduler implements HostScheduler {
   }
 
   /**
-   * Sets how many calls `run` waits for in a concurrent round. The library passes the number of
-   * this host's acts that haven't ended. A host whose own `round` makes fewer calls at once sets it
-   * itself, for example `expectCalls(1)` before running one effect at a time.
+   * Sets how many calls `run` waits for in a concurrent round, at most one per action of the round.
+   * The library passes how many acts of the hosts that use this scheduler haven't ended. A host
+   * whose own `round` makes fewer calls at once sets it itself, for example `expectCalls(1)` before
+   * running one effect at a time.
    */
   expectCalls(calls: number): void {
-    this.expected = calls;
-    if (this.running.length >= calls) void this.startCalls();
+    this.expected = Math.min(calls, this.steps.expectedCalls());
+    if (this.running.length >= this.expected) void this.startCalls();
   }
 
   /**

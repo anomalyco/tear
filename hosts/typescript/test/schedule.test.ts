@@ -436,6 +436,8 @@ describe("EffectHostScheduler in a concurrent round", () => {
     /** Real milliseconds `act` waits before each effect; `steps` then gets `<id>:ready`. */
     readonly after?: number;
     readonly fails?: boolean;
+    /** A second action the test sends together with this one. */
+    readonly also?: Job;
   }
   type App = { readonly sched: EffectHostScheduler; readonly steps: string[] };
 
@@ -483,6 +485,7 @@ describe("EffectHostScheduler in a concurrent round", () => {
       choices: () => [],
       act(w, job) {
         if (job.to !== null) w.hosts[job.to ?? "a"].send(job);
+        if (job.also !== undefined) w.hosts.a.send(job.also);
       },
       reply: (_w, _sent, value) => void replied.push(value),
     };
@@ -542,6 +545,29 @@ describe("EffectHostScheduler in a concurrent round", () => {
   test("the calls that can still arrive start together", async () => {
     const got = await round([{ id: "y", after: 5 }, { id: "x" }, { id: "read", runs: 0 }]);
     expect(got).toMatchObject({ steps: { a: ["y:ready", "x:start", "x:end", "y:start", "y:end"] }, errors: [] });
+  }, 2_000);
+
+  test("hosts that share a scheduler wait for each other's calls", async () => {
+    const app: App = { sched: new EffectHostScheduler(), steps: [] };
+    const got = await round([{ id: "x" }, { id: "y", to: "b", after: 5 }], { open: () => app });
+    expect(app.steps).toEqual(["y:ready", "x:start", "x:end", "y:start", "y:end"]);
+    expect(got).toMatchObject({ replied: ["x", "y"], errors: [] });
+  }, 2_000);
+
+  test("a host's own round that ends isn't waited for by the hosts that share its scheduler", async () => {
+    const app: App = { sched: new EffectHostScheduler(), steps: [] };
+    const got = await round([{ id: "x" }, { id: "y" }, { id: "z", to: "b" }], {
+      open: () => app,
+      round: async (_app, jobs) => jobs.map((job) => job.id),
+    });
+    expect(app.steps).toEqual(["z:start", "z:end"]);
+    expect(got).toMatchObject({ replied: ["x", "y", "z"], errors: [] });
+  }, 2_000);
+
+  test("a round that sends more actions than it drew starts as many calls at once as it drew", async () => {
+    const got = await round([{ id: "x", also: { id: "x2", after: 5 } }, { id: "y", also: { id: "y2", after: 5 } }]);
+    expect(got.steps.a!.slice(0, 4)).toEqual(["x:start", "x:end", "y:start", "y:end"]);
+    expect(got).toMatchObject({ replied: ["x", "x2", "y", "y2"], errors: [] });
   }, 2_000);
 
   test("a failed act fails the round without starting the calls that waited for it", async () => {
