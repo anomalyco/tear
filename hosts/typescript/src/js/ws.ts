@@ -68,6 +68,40 @@ function withoutLogin(url: string): string {
   return Object.assign(new URL(url), { username: "", password: "" }).href;
 }
 
+/** `address` parsed, with `http:` as the `ws:` it stands for, or null if it isn't a URL. */
+function parsed(address: string): URL | null {
+  if (!URL.canParse(address)) return null;
+  const url = new URL(address);
+  if (/^https?:$/.test(url.protocol)) url.protocol = url.protocol.replace("http", "ws");
+  return url;
+}
+
+/** The URL the `WebSocket` global connects to for `address`. Throws the engine's error for one it refuses. */
+function globalUrl(engine: "bun" | "node", address: string): string {
+  const refuse = (node: string, bun: string) => (engine === "node" ? new DOMException(node, "SyntaxError") : new SyntaxError(bun));
+  const url = parsed(address);
+  if (url === null) throw refuse("TypeError: Invalid URL", `Invalid url for WebSocket ${address}`);
+  const { protocol, pathname, href } = url;
+  const shown = withoutLogin(href);
+  const unix = engine === "bun" && /^wss?\+unix:$/.test(protocol);
+  if (!unix && !/^wss?:$/.test(protocol)) throw refuse("expected a ws: or wss: url", `Wrong url scheme for WebSocket ${shown}`);
+  if (href.includes("#")) throw refuse("hash", `URL has fragment component ${shown}`); // an empty one too
+  if (unix && /^(:|$)/.test(pathname)) throw new SyntaxError(`Invalid url for WebSocket ${shown} (missing unix socket path)`);
+  return href;
+}
+
+/** The URL `ws` connects to for `address`. Throws its error for one it refuses; an empty fragment is fine. */
+function wsUrl(engine: "bun" | "node" | undefined, address: string | URL): string {
+  const given = address instanceof URL ? address.href : `${address}`;
+  const url = parsed(given);
+  if (url === null) throw new SyntaxError(`Invalid URL: ${given}`);
+  const unix = url.protocol === "ws+unix:" || (engine === "bun" && url.protocol === "wss+unix:");
+  if (!unix && !/^wss?:$/.test(url.protocol)) throw new SyntaxError('The URL\'s protocol must be one of "ws:", "wss:", "http:", "https:", or "ws+unix:"');
+  if (unix && !url.pathname) throw new SyntaxError("The URL's pathname is empty");
+  if (url.hash) throw new SyntaxError("The URL contains a fragment identifier");
+  return url.href;
+}
+
 const basic = (login: Buffer): string => `Basic ${login.toString("base64")}`;
 
 const isObject = (value: unknown): value is object => Object(value) === value;
@@ -111,6 +145,7 @@ export function socketArguments(engine: "bun" | "node", address: unknown, second
   if (isOptions && bun) asked = asked ?? options.protocol ?? undefined;
   const own = asked === undefined ? [] : domStrings(engine, asked);
   if (!bun) url = `${address as string}`;
+  url = globalUrl(engine, url);
   checkProtocols(engine, own);
   const headers = new Headers(pairs);
   if (bun) {
@@ -711,7 +746,7 @@ export class TearClientWebSocket extends EventTarget {
     this.#asked = asked;
     this[OUTGOING] = new Outgoing(port, conn, to);
     this.binaryType = binaryType;
-    port.send({ conn, from: port.node(), to, kind: "ws-open", url: withoutLogin(asked.url), protocols: [...asked.protocols], ...handshakeHeaders(asked.headers) });
+    port.send({ conn, from: port.node(), to, kind: "ws-open", url: withoutLogin(asked.url).replace(/#$/, ""), protocols: [...asked.protocols], ...handshakeHeaders(asked.headers) });
   }
 
   send(data: Frame): void {
@@ -1299,7 +1334,7 @@ export class WsSocket extends EventEmitter {
     const given = opts.headers ?? {};
     const auth = opts.auth;
     const origin = opts.origin;
-    const url = String(address);
+    const url = wsUrl(engine, address);
     const own = Object.entries(given);
     const asked = wsProtocols(wanted);
     const headers = new Headers();

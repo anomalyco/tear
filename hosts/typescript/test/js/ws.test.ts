@@ -547,12 +547,13 @@ describe("the client WebSocket", () => {
   test("an undeclared URL fails at once as unhooked-traffic", async () => {
     const h = track(
       drive(
-        js<null, unknown>({
+        js<null, string>({
           runtime: builtins(),
           start: () => null,
-          act: () => {
+          act: (_app, url) => {
             try {
-              new WebSocket("wss://push.example.com/socket");
+              if (url.includes("unix")) new WsSocket(url);
+              else new WebSocket(url);
             } catch {
               return "caught";
             }
@@ -562,9 +563,50 @@ describe("the client WebSocket", () => {
       ),
     );
     ok(await h.open());
-    const r = failed(await h.act({}));
-    expect(r.error.kind).toBe("unhooked-traffic");
-    expect(r.error.message).toContain("WebSocket to wss://push.example.com/socket");
+    for (const [url, shown] of [
+      ["wss://push.example.com/socket", "wss://push.example.com/socket"],
+      ["HTTPS://push.example.com/socket", "wss://push.example.com/socket"],
+      ["ws+unix:///run/push.sock:/socket", "ws+unix:///run/push.sock:/socket"],
+    ] as const) {
+      const r = failed(await h.act(url));
+      expect(r.error.kind).toBe("unhooked-traffic");
+      expect(r.error.message).toContain(`WebSocket to ${shown}`);
+    }
+  });
+
+  test("a URL the engine's client or ws refuses throws its own error, before the protocols', and is no escape", async () => {
+    const wsScheme = 'The URL\'s protocol must be one of "ws:", "wss:", "http:", "https:", or "ws+unix:"';
+    const fragment = "The URL contains a fragment identifier";
+    // What Node 24 and 26, Bun 1.4.5 and 1.5.0 and ws 8.23.4 say. Null: that one takes it.
+    const refused: [address: unknown, node: string, bun: string, ws: string | null][] = [
+      ["nope", "TypeError: Invalid URL", "Invalid url for WebSocket nope", "Invalid URL: nope"],
+      ["#hash", "TypeError: Invalid URL", "Invalid url for WebSocket #hash", "Invalid URL: #hash"],
+      ["", "TypeError: Invalid URL", "Invalid url for WebSocket ", "Invalid URL: "],
+      [undefined, "TypeError: Invalid URL", "Invalid url for WebSocket undefined", "Invalid URL: undefined"],
+      ["FTP://bob:pw@server.tear.test/x#h", "expected a ws: or wss: url", "Wrong url scheme for WebSocket ftp://server.tear.test/x#h", wsScheme],
+      ["http://bob:pw@server.tear.test/x#h", "hash", "URL has fragment component ws://server.tear.test/x#h", fragment],
+      [new URL("ws://server.tear.test/x#h"), "hash", "URL has fragment component ws://server.tear.test/x#h", fragment],
+      ["ws://server.tear.test/x#", "hash", "URL has fragment component ws://server.tear.test/x#", null],
+      ["ws+unix:", "expected a ws: or wss: url", "Invalid url for WebSocket ws+unix: (missing unix socket path)", "The URL's pathname is empty"],
+    ];
+    for (const engine of ["node", "bun"] as const) {
+      const act = (_app: null, [i, kind]: [number, string]) => {
+        const address = refused[i]![0] as string;
+        try {
+          return void (kind === "ws" ? new WsSocket(address, "a b", undefined, engine) : new WebSocket(address, "a b"));
+        } catch (err) {
+          return [err instanceof DOMException, String(err)];
+        }
+      };
+      const h = track(drive(js<null, [number, string]>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      for (const [i, [, node, bun, ws]] of refused.entries()) {
+        const { out, result } = ok(await h.act([i, "global"]));
+        expect({ out, result }).toEqual({ out: [], result: engine === "node" ? [true, `SyntaxError: ${node}`] : [false, `SyntaxError: ${bun}`] });
+        expect(ok(await h.act([i, "ws"])).result).toEqual([false, `SyntaxError: ${ws ?? "An invalid or duplicated subprotocol was specified"}`]);
+      }
+      await h.close();
+    }
   });
 
   test("binaryType follows the configured engine, and the runtime when js() gets none", async () => {
@@ -3038,6 +3080,10 @@ describe("the ws package, shimmed", () => {
       ["ws://us%40er:p%20s@server.tear.test", "ws://us%40er:p%20s@server.tear.test/"],
       [new URL("ws://server.tear.test/page"), "ws://server.tear.test/page"],
       [changed, "ws://server.tear.test/page"],
+      ["http://server.tear.test/page", "ws://server.tear.test/page"],
+      [" WS://server.tear.test/page", "ws://server.tear.test/page"],
+      [new URL("HTTP://us:p@server.tear.test"), "ws://us:p@server.tear.test/"],
+      ["ws://server.tear.test/page#", "ws://server.tear.test/page#"], // only ws takes it
     ];
     for (const engine of ["node", "bun"] as const) {
       for (const kind of ["ws", "global"] as const) {
@@ -3061,9 +3107,11 @@ describe("the ws package, shimmed", () => {
         const h = track(drive(js<null, number>({ engine, runtime: builtins(), start: () => null, act }), "client"));
         ok(await h.open());
         for (const [i, [, url]] of addresses.entries()) {
+          if (kind === "global" && url.endsWith("#")) continue;
           for (const refused of [false, true]) {
             seen.length = 0;
-            const { conn } = ok(await h.act(i)).out[0]!;
+            const { conn, url: asked } = ok(await h.act(i)).out[0] as Extract<Message, { kind: "ws-open" }>;
+            expect(asked).toBe(url.replace(/us.*@|#$/g, "")); // neither a login nor a fragment goes out
             if (refused) ok(await h.deliver({ conn, from: "server", to: "client", kind: "response", status: 401, headers: {}, body: { text: "no" } }));
             else {
               ok(await h.deliver(ws.accept(conn, "server", "client")));

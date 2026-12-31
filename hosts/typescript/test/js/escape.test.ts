@@ -21,7 +21,6 @@ export const ESCAPES: Record<string, () => Promise<unknown> | unknown> = {
   "Bun.spawn": () => Bun.spawn(["git", "status"]),
   "Bun.spawnSync": () => Bun.spawnSync(["ls"]),
   WebSocket: () => new WebSocket("ws://elsewhere.test/ws"),
-  "WebSocket to an http peer": () => new WebSocket("http://server.tear.test/ws"),
   XMLHttpRequest: () =>
     new Promise((resolve, reject) => {
       const x = new (globalThis as unknown as { XMLHttpRequest: new () => { onerror: () => void; onload: () => void; status: number; open(m: string, u: string): void; send(): void } }).XMLHttpRequest();
@@ -49,7 +48,7 @@ const DESTINATIONS: Record<string, string> = {
 };
 
 /** The API an escape names, where it isn't the case's own name. */
-const NAMED: Record<string, string> = { "WebSocket to an http peer": "WebSocket", XMLHttpRequest: "fetch" };
+const NAMED: Record<string, string> = { XMLHttpRequest: "fetch" };
 
 function host() {
   return drive(

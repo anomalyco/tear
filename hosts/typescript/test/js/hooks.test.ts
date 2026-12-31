@@ -185,7 +185,7 @@ describe("holders share the table and the last one restores it", () => {
 
   test("with a runtime in charge, only a ring1 traffic policy lets a WebSocket out, and never from a run that's watched", () => {
     for (const [mode, trafficPolicy, thrown, kinds] of [
-      ["patch", "ring1", "SyntaxError", []], // the real one's, for the URL
+      ["patch", "ring1", "", []],
       ["patch", "escape", "SystemFailure", ["unhooked-traffic"]],
       ["watch", "ring1", "SystemFailure", ["unhooked-traffic"]],
     ] as const) {
@@ -195,7 +195,7 @@ describe("holders share the table and the last one restores it", () => {
       setTimeHandler({ mode, owner: holder, escape: ({ kind }) => void escapes.push(kind) } as Partial<TimeHandler> as TimeHandler);
       let name = "";
       try {
-        new WebSocket("nope");
+        new WebSocket("ws://127.0.0.1:1");
       } catch (err) {
         name = (err as Error).name;
       } finally {
