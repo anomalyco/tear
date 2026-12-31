@@ -148,7 +148,13 @@ function headerPairs(engine: "bun" | "node", value: unknown): [string, string][]
   if (!isObject(value)) throw new TypeError("Type error");
   const iterator = iteratorOf(value);
   if (iterator !== undefined && iterator !== null) return sequence(engine, value, (pair) => sequence(engine, pair, byteString) as [string, string], iterator);
-  return Object.keys(value).map((name) => [name, byteString((value as Record<string, unknown>)[name])]);
+  const out: [string, string][] = [];
+  for (const key of Reflect.ownKeys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc === undefined || (engine === "bun" && !desc.enumerable)) continue;
+    out.push([byteString(key), byteString((value as Record<PropertyKey, unknown>)[key])]);
+  }
+  return out;
 }
 
 function byteString(value: unknown): string {

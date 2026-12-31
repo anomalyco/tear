@@ -118,6 +118,15 @@ export const HANDSHAKES: [protocols: (log: unknown[]) => unknown, answer?: strin
   [() => ({ protocols: ["a", "a"], headers: [["a b", "bad name"]] })],
   // Headers that aren't names and values at all come first
   ...[{ x: "\u0100" }, { x: Symbol("s") }, ["xy"], [5], 5].map((headers): [() => unknown] => [() => ({ protocols: "a b", headers })]),
+  ...[
+    () => ({ [Symbol("s")]: "x" }),
+    (log: unknown[]) => ({ get "\u0100"() { return log.push("get"), "x"; } }),
+    () => Object.defineProperty({}, Symbol("s"), { enumerable: false, value: "x" }),
+    (log: unknown[]) => Object.defineProperty({}, "\u0100", { enumerable: false, get: () => (log.push("get"), "x") }),
+  ].flatMap((make): [(log: unknown[]) => unknown][] => [
+    [(log) => ({ headers: make(log) })],
+    [(log) => ({ protocols: "a b", headers: make(log) })],
+  ]),
   [() => ({ headers: readable(1, [set("Sec-WebSocket-Protocol", "h")]) }), "h"],
   [(log) => ({ protocols: { [Symbol.iterator]: () => (log.push("protocols"), ["a"].values()) } })],
 ];
