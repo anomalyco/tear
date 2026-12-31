@@ -31,14 +31,14 @@
   const rawStrEndsWith = Function.prototype.call.bind(String.prototype.endsWith);
   const rawStrSlice = Function.prototype.call.bind(String.prototype.slice);
   const rawStrCharCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
-  const RealTextDecoder = W.TextDecoder, RealUint8Array = W.Uint8Array;
+  const RealArray = W.Array, RealTextDecoder = W.TextDecoder, RealUint8Array = W.Uint8Array;
   const rawDecode = Function.prototype.call.bind(RealTextDecoder.prototype.decode);
   const rawEncoding = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(RealTextDecoder.prototype, "encoding").get);
   const rawSetBytes = Function.prototype.call.bind(RealUint8Array.prototype.set);
-  const [rawBuffer, rawByteOffset] = ["buffer", "byteOffset"].map((k) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(RealUint8Array.prototype), k).get));
+  const [rawBuffer, rawByteOffset, rawByteLength] = ["buffer", "byteOffset", "byteLength"].map((k) => Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(RealUint8Array.prototype), k).get));
   const RealDOMParser = W.DOMParser, rawParse = Function.prototype.call.bind(RealDOMParser.prototype.parseFromString);
   const rawQuery = Function.prototype.call.bind(Document.prototype.querySelector), rawGetAttribute = Function.prototype.call.bind(Element.prototype.getAttribute);
-  const rawEtAdd = EventTarget.prototype.addEventListener, rawEtRem = EventTarget.prototype.removeEventListener;
+  const [rawEtAdd, rawEtRem] = ["addEventListener", "removeEventListener"].map((k) => Function.prototype.call.bind(EventTarget.prototype[k]));
   const reTest = (re, s) => rawReExec(re, s) !== null;
   const reMatchAll = (re, s) => {
     const out = []; re.lastIndex = 0;
@@ -68,7 +68,7 @@
   const uspText = (body) => { try { return wellFormed(rawUspToString(body)); } catch { return wellFormed(String(body.toString())); } };
   const RealHeaders = W.Headers, RealRequest = W.Request, RealResponse = W.Response, RealXHR = W.XMLHttpRequest;
   const RealReadableStream = W.ReadableStream, rawFetch = W.fetch.bind(W), rawSetTimeout = W.setTimeout.bind(W), enc = new TextEncoder(), dec = new TextDecoder();
-  const objTag = (v) => Object.prototype.toString.call(v);
+  const objTag = Function.prototype.call.bind(Object.prototype.toString), rawIsView = ArrayBuffer.isView, rawApply = Reflect.apply;
   const isCrossRequest = (v) => v instanceof RealRequest || (v != null && typeof v === "object" && objTag(v) === "[object Request]");
   const isCrossFormData = (v) => (typeof FormData === "function" && v instanceof FormData) || (v != null && typeof v === "object" && objTag(v) === "[object FormData]");
   const isCrossURL = (v) => v instanceof RealURL || (v != null && typeof v === "object" && objTag(v) === "[object URL]");
@@ -269,13 +269,15 @@
     if (globalThis.Response && globalThis.Response.prototype) {
       const origResUrl = Object.getOwnPropertyDescriptor(globalThis.Response.prototype, "url");
       if (origResUrl && origResUrl.get) {
-        Object.defineProperty(globalThis.Response.prototype, "url", { configurable: true, enumerable: true, get() { const u = origResUrl.get.call(this); return blobRevMap.get(u) || u; } });
+        const rawResUrl = Function.prototype.call.bind(origResUrl.get);
+        Object.defineProperty(globalThis.Response.prototype, "url", { configurable: true, enumerable: true, get() { const u = rawResUrl(this); return blobRevMap.get(u) || u; } });
       }
     }
     if (globalThis.Request && globalThis.Request.prototype) {
       const origReqUrl = Object.getOwnPropertyDescriptor(globalThis.Request.prototype, "url");
       if (origReqUrl && origReqUrl.get) {
-        Object.defineProperty(globalThis.Request.prototype, "url", { configurable: true, enumerable: true, get() { const u = origReqUrl.get.call(this); return blobRevMap.get(u) || u; } });
+        const rawReqUrl = Function.prototype.call.bind(origReqUrl.get);
+        Object.defineProperty(globalThis.Request.prototype, "url", { configurable: true, enumerable: true, get() { const u = rawReqUrl(this); return blobRevMap.get(u) || u; } });
       }
     }
     const BCHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", RB = globalThis.Blob, RH = globalThis.Headers, te = new TextEncoder();
@@ -1957,8 +1959,27 @@
     } catch { return null; }
   };
   const isLocal = (u) => { try { const p = new RealURL(String(u), W.location.href); return p.origin === cfg.appOrigin || p.protocol === "data:" || p.protocol === "blob:"; } catch { return false; } };
-  const b64Of = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(s); };
-  const bytesOf = (b) => b && "bytes" in b ? Uint8Array.from(atob(b.bytes), (c) => c.charCodeAt(0)) : enc.encode(b && "text" in b ? b.text : "");
+  // Bytes cross the switch as base64. A Chromium without the native functions goes through a string of one character for each byte.
+  const rawAtob = W.atob.bind(W), rawBtoa = W.btoa.bind(W), rawFromCharCodes = Function.prototype.apply.bind(String.fromCharCode, null);
+  const fromBase64 = typeof RealUint8Array.fromBase64 === "function" ? RealUint8Array.fromBase64.bind(RealUint8Array) : (b64) => {
+    const s = rawAtob(b64), bytes = new RealUint8Array(s.length);
+    for (let i = 0; i < s.length; i++) bytes[i] = rawStrCharCodeAt(s, i);
+    return bytes;
+  };
+  const toBase64 = typeof RealUint8Array.prototype.toBase64 === "function" ? Function.prototype.call.bind(RealUint8Array.prototype.toBase64) : (bytes) => {
+    let s = "";
+    const total = rawByteLength(bytes);
+    for (let from = 0, left; (left = total - from) > 0; from += 0x8000) {
+      const n = left < 0x8000 ? left : 0x8000;
+      const chunk = new RealArray(n);
+      for (let i = 0; i < n; i++) chunk[i] = bytes[from + i];
+      s += rawFromCharCodes(chunk);
+    }
+    return rawBtoa(s);
+  };
+  /** The base64 of an ArrayBuffer, or of the part of one that a view covers. */
+  const b64Of = (data) => toBase64(rawIsView(data) ? new RealUint8Array(data.buffer, data.byteOffset, data.byteLength) : new RealUint8Array(data));
+  const bytesOf = (b) => b && "bytes" in b ? fromBase64(b.bytes) : enc.encode(b && "text" in b ? b.text : "");
   const NULL_BODY_STATUS = new Set([101, 103, 204, 205, 304]);
   const conns = new Map();
   let nextConnId = 1, pendingWork = 0;
@@ -1973,7 +1994,7 @@
   const openConn = (to, m, handler) => { const id = nextConnId++; conns.set(id, handler); out(id, to, m); if (typeof topRoot.__tearActiveYieldBoot === "function") topRoot.__tearActiveYieldBoot(); return id; };
   const fire = (target, ev) => {
     const h = target["on" + ev.type];
-    if (typeof h === "function") { try { h.call(target, ev); } catch (e) { failure(e); } }
+    if (typeof h === "function") { try { rawApply(h, target, [ev]); } catch (e) { failure(e); } }
     target.dispatchEvent(ev);
   };
 
@@ -1998,17 +2019,16 @@
     if (isCrossFormData(body)) {
       const f = cryptoApi.encodeFD(body), h = new RealHeaders(headers);
       if (!h.has("content-type")) h.set("content-type", f.ct);
-      return { body: { bytes: b64Of(new Uint8Array(await f.blob.arrayBuffer())) }, headers: h };
+      return { body: { bytes: b64Of(await f.blob.arrayBuffer()) }, headers: h };
     }
     if (typeof body === "string") return { body: { text: wellFormed(body) }, headers };
     if (isCrossURLSearchParams(body)) return { body: { text: uspText(body) }, headers };
-    if (isCrossBlob(body)) return { body: { bytes: b64Of(new Uint8Array(await body.arrayBuffer())) }, headers };
-    if (isCrossArrayBuffer(body)) return { body: { bytes: b64Of(new Uint8Array(body)) }, headers };
-    if (ArrayBuffer.isView(body)) return { body: { bytes: b64Of(new Uint8Array(body.buffer, body.byteOffset, body.byteLength)) }, headers };
+    if (isCrossBlob(body)) return { body: { bytes: b64Of(await body.arrayBuffer()) }, headers };
+    if (isCrossArrayBuffer(body) || rawIsView(body)) return { body: { bytes: b64Of(body) }, headers };
     if (isCrossReadableStream(body)) {
       const r = body.getReader(), chunks = [];
-      for (;;) { const { done, value } = await r.read(); if (done) break; chunks.push(ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : new Uint8Array(value)); }
-      return { body: { bytes: b64Of(new Uint8Array(await new RealBlob(chunks).arrayBuffer())) }, headers };
+      for (;;) { const { done, value } = await r.read(); if (done) break; chunks.push(rawIsView(value) ? new RealUint8Array(value.buffer, value.byteOffset, value.byteLength) : new RealUint8Array(value)); }
+      return { body: { bytes: b64Of(await new RealBlob(chunks).arrayBuffer()) }, headers };
     }
     return { body: { text: wellFormed(String(body)) }, headers };
   }
@@ -2195,11 +2215,14 @@
       }
     };
     // Most pages are settled near their start, so they're read in parts, each four times as long as the one before.
+    // Only a part that ends inside its chunk counts for that, or a long chunk after many short ones would be read whole.
     let size = 1024;
     return (chunk) => {
       let found;
-      for (let from = 0, to; found === undefined && from < chunk.length; from = to, size *= 4) {
-        to = from + size < chunk.length ? from + size : chunk.length;
+      for (let from = 0, to; found === undefined && from < chunk.length; from = to) {
+        to = from + size;
+        if (to < chunk.length) size *= 4;
+        else to = chunk.length;
         found = scan(latin1(chunk, from, to));
       }
       return found;
@@ -2209,7 +2232,7 @@
   const bodyInfo = (body) => {
     if (isCrossURLSearchParams(body)) return ["application/x-www-form-urlencoded;charset=UTF-8", enc.encode(uspText(body)).length];
     if (isCrossBlob(body)) return [body.type, body.size];
-    if (isCrossArrayBuffer(body) || ArrayBuffer.isView(body)) return ["", body.byteLength];
+    if (isCrossArrayBuffer(body) || rawIsView(body)) return ["", body.byteLength];
     if (isCrossReadableStream(body)) return ["", 0];
     return ["text/plain;charset=UTF-8", enc.encode(String(body)).length];
   };
@@ -2242,10 +2265,10 @@
         if (clean) { map.delete(fn); if (map.size === 0) upMap.delete(k); clean(); }
       };
       this.upload.addEventListener = (t, fn, opts) => {
-        if (fn == null || (typeof fn !== "function" && typeof fn !== "object")) return rawEtAdd.call(this.upload, t, fn, opts);
+        if (fn == null || (typeof fn !== "function" && typeof fn !== "object")) return rawEtAdd(this.upload, t, fn, opts);
         const obj = opts != null && typeof opts === "object";
         const sig = obj ? opts.signal : null;
-        if (sig && sig.aborted) return rawEtAdd.call(this.upload, t, fn, opts);
+        if (sig && sig.aborted) return rawEtAdd(this.upload, t, fn, opts);
         const cap = typeof opts === "boolean" ? opts : Boolean(obj && opts.capture);
         const k = String(t) + "\0" + (cap ? "1" : "0");
         let map = upMap.get(k);
@@ -2253,27 +2276,27 @@
         const once = Boolean(obj && opts.once);
         const onFire = fresh && once ? () => dropUp(k, fn) : null;
         const onAbort = fresh && sig ? () => dropUp(k, fn) : null;
-        if (onFire) rawEtAdd.call(this.upload, t, onFire, { capture: cap, once: true });
+        if (onFire) rawEtAdd(this.upload, t, onFire, { capture: cap, once: true });
         try {
-          const res = rawEtAdd.call(this.upload, t, fn, opts);
+          const res = rawEtAdd(this.upload, t, fn, opts);
           if (fresh) {
             if (!map) upMap.set(k, map = new Map());
             map.set(fn, () => {
-              if (onFire) rawEtRem.call(this.upload, t, onFire, cap);
-              if (onAbort) rawEtRem.call(sig, "abort", onAbort);
+              if (onFire) rawEtRem(this.upload, t, onFire, cap);
+              if (onAbort) rawEtRem(sig, "abort", onAbort);
             });
-            if (onAbort) rawEtAdd.call(sig, "abort", onAbort, { once: true });
+            if (onAbort) rawEtAdd(sig, "abort", onAbort, { once: true });
           }
           return res;
         } catch (e) {
-          if (onFire) rawEtRem.call(this.upload, t, onFire, cap);
+          if (onFire) rawEtRem(this.upload, t, onFire, cap);
           throw e;
         }
       };
       this.upload.removeEventListener = (t, fn, opts) => {
         const cap = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
         dropUp(String(t) + "\0" + (cap ? "1" : "0"), fn);
-        return rawEtRem.call(this.upload, t, fn, opts);
+        return rawEtRem(this.upload, t, fn, opts);
       };
       this._upWatched = () => {
         if (upMap.size > 0) return true;
@@ -2443,7 +2466,7 @@
         if (this._req !== req) return;
         const rh = new RealHeaders();
         for (const line of x.getAllResponseHeaders().split("\r\n")) { const c = line.indexOf(":"); if (c > 0) rh.append(line.slice(0, c), line.slice(c + 1).trim()); }
-        this._receive(req, x.status, x.statusText, rh, new Uint8Array(x.response), true);
+        this._receive(req, x.status, x.statusText, rh, new RealUint8Array(x.response), true);
       };
       x.onerror = () => { if (this._req === req) this._fail("error", null); };
       x.send(body);
@@ -2654,15 +2677,15 @@
       if (this.readyState === 0) throw new DOMException("WebSocket is still CONNECTING", "InvalidStateError");
       if (this.readyState !== 1) {
         // Never sent, and never leaves the buffer.
-        this.bufferedAmount += isCrossBlob(data) ? data.size : isCrossArrayBuffer(data) || ArrayBuffer.isView(data) ? data.byteLength : enc.encode(String(data)).length;
+        this.bufferedAmount += isCrossBlob(data) ? data.size : isCrossArrayBuffer(data) || rawIsView(data) ? data.byteLength : enc.encode(String(data)).length;
         return;
       }
       if (isCrossBlob(data)) {
         const it = { p: null }; this._q.push(it);
-        track(data.arrayBuffer()).then((b) => { it.p = { kind: "ws-message", body: { bytes: b64Of(new Uint8Array(b)) } }; this._pump(); });
+        track(data.arrayBuffer()).then((b) => { it.p = { kind: "ws-message", body: { bytes: b64Of(b) } }; this._pump(); });
         return;
       }
-      const body = isCrossArrayBuffer(data) ? { bytes: b64Of(new Uint8Array(data)) } : ArrayBuffer.isView(data) ? { bytes: b64Of(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)) } : { text: wellFormed(String(data)) };
+      const body = isCrossArrayBuffer(data) || rawIsView(data) ? { bytes: b64Of(data) } : { text: wellFormed(String(data)) };
       this._q.push({ p: { kind: "ws-message", body } }); this._pump();
     }
     close(code, reason) {

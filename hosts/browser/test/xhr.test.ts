@@ -5,7 +5,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { browser, closeSharedBrowser } from "../src/index.ts";
-import { type Harness, harness } from "./helpers.ts";
+import { type Harness, beforeShim, harness } from "./helpers.ts";
 
 afterAll(() => closeSharedBrowser());
 
@@ -325,6 +325,27 @@ describe("encodings", () => {
       [doc("<!do", `ctype html><title>${E}</title>${META}`), "Ã©"],
       [doc('<?xml encoding="iso', `-8859-1"?><p>${E}`), "Ã©"],
     ]);
+  });
+
+  test("a long chunk after many short ones is still read in parts", async () => {
+    const short = [...`<title>${"x".repeat(5)}</title>`], late = (at: number) => "<title>" + "x".repeat(at - 15) + "</title>";
+    const doc = (...chunks: string[]) => ({ ct: "text/html", as: "document", body: chunks.map(latin1) }) as const;
+    await reads([
+      // The `<meta>` comes before, across and after the places where the first parts of the long chunk end: 1024, 5120 and 21504.
+      ...[0, 1000, 1010, 1023, 1024, 5100, 5119, 5120, 21490, 21504, 60000].map((at) => [doc(...short, `${at === 0 ? "" : late(at)}${META}<p>${E}`), `${"x".repeat(5 + (at === 0 ? 0 : at - 15))}Ã©`] as const),
+      [doc(...short, "<meta cha", ..."rset=lat", `in1><p>${E}${"x".repeat(9000)}`), `${"x".repeat(5)}Ã©${"x".repeat(9000)}`],
+      [doc(...short, `<!--${"x".repeat(5000)}`, ...`${META}-->`, `<p>${E}${"x".repeat(9000)}`), `${"x".repeat(5)}é${"x".repeat(9000)}`],
+    ]);
+    // How many bytes the shim looks through, seen from under it: `<meta>` is looked for in latin1, and this page isn't in that.
+    const count = `{ const { decode } = TextDecoder.prototype; window.looked = 0;
+      TextDecoder.prototype.decode = function (bytes, options) { if (this.encoding === 'windows-1252') looked += bytes.length; return Reflect.apply(decode, this, [bytes, options]); }; }`;
+    const chunks = [...short, `<meta charset=koi8-r>${"x".repeat(1_000_000)}`];
+    const [looked] = await beforeShim(count, () => run("const x = new XMLHttpRequest(); x.open('GET', S + '/p'); x.responseType = 'document'; x.onload = () => log.push(looked); x.send();", async (h) => {
+      await h.deliver({ conn: "web/0", kind: "response", status: 200, headers: { "content-type": "text/html" }, stream: true });
+      for (const c of chunks) await h.deliver({ conn: "web/0", kind: "chunk", body: { text: c } });
+      await h.deliver({ conn: "web/0", kind: "end" });
+    }));
+    expect(looked).toBeLessThan(2000);
   });
 
   test("an encoding browsers don't decode gives one U+FFFD", async () => {
