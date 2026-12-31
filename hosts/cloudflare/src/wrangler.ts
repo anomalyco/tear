@@ -410,17 +410,42 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
 
 /**
  * Parses JSON with comments and trailing commas, on Bun and Node. Comments and trailing commas
- * become spaces, so where Node says an error is stays right (Bun doesn't say). The patterns match strings first, so
- * `"https://…"` and `",]"` inside one are left alone.
+ * become spaces, so where Node says an error is stays right (Bun doesn't say). It's one pass over
+ * the text, not a regular expression, which can take seconds to give up on a string or comment that
+ * never ends. Strings are skipped whole, so `"https://…"` and `",]"` inside one are left alone.
  */
 function parseJsonc(text: string): JsonValue {
-  const spaces = (match: string) => match.replace(/[^\r\n]/g, " ");
-  const withoutComments = text
-    .replace(/^\uFEFF/, "")
-    .replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, (match) => (match.startsWith('"') ? match : spaces(match)));
-  // Only a comma after a value: `[,]` and `[1,,]` are still errors.
-  const withoutTrailingCommas = withoutComments.replace(/"(?:\\.|[^"\\])*"|(?<![[{,:]\s*),(?=\s*[}\]])/g, (match) => (match === "," ? " " : match));
-  return JSON.parse(withoutTrailingCommas) as JsonValue;
+  const source = text.replace(/^\uFEFF/, "");
+  const chars = source.split("");
+  const newline = (c: string) => c === "\r" || c === "\n";
+  let last = ""; // the last character that isn't whitespace or in a comment
+  let comma = -1; // where `last` is, when it's a comma that may be trailing
+  let i = 0;
+  while (i < chars.length) {
+    const c = chars[i]!;
+    if (c === "/" && chars[i + 1] === "/") {
+      while (i < chars.length && !newline(chars[i]!)) chars[i++] = " ";
+      continue;
+    }
+    if (c === "/" && chars[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      if (end === -1) break; // It never ends, so `JSON.parse` refuses the `/`.
+      for (; i < end + 2; i++) if (!newline(chars[i]!)) chars[i] = " ";
+      continue;
+    }
+    i++;
+    if (c === " " || c === "\t" || newline(c)) continue;
+    if (c === '"') {
+      while (i < chars.length && chars[i] !== '"') i += chars[i] === "\\" ? 2 : 1;
+      i++;
+    }
+    if (comma !== -1 && (c === "]" || c === "}")) chars[comma] = " ";
+    // Only a comma after a value: `[,]` and `[1,,]` are still errors. (Every string includes "", so
+    // a comma at the start doesn't count either.)
+    comma = c === "," && !"[{,:".includes(last) ? i - 1 : -1;
+    last = c;
+  }
+  return JSON.parse(chars.join("")) as JsonValue;
 }
 
 /** Parses a JSON config, comments allowed. */

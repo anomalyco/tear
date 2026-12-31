@@ -8,7 +8,7 @@ import { globalsInstalled } from "@tear/host/builtins";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { cloudflare, type CloudflareOptions, loadWrangler, parseToml, wranglerConfig } from "../src/index.ts";
+import { cloudflare, type CloudflareOptions, type JsonValue, loadWrangler, parseToml, wranglerConfig } from "../src/index.ts";
 import { Rig, URLS, fixtureHost } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -243,6 +243,55 @@ class_name = "Signup"
     for (const flags of ["[,]", '["a",,]']) {
       writeFileSync(json, `{ "main": "./worker.ts", "compatibility_flags": ${flags} }`);
       expect(() => loadWrangler(json)).toThrow(/^wrangler\.jsonc: /);
+    }
+  });
+
+  function loadJsonc(text: string) {
+    const jsonc = join(tempDir(), "wrangler.jsonc");
+    writeFileSync(jsonc, text);
+    return loadWrangler(jsonc);
+  }
+
+  /** Loads `value`, as it's written, as the variable `V`. */
+  const loadVar = (value: string) => loadJsonc(`{ "main": "./worker.ts", "vars": { "V": ${value} } }`).vars["V"];
+
+  test.each<[string, JsonValue]>([
+    ["[1, ]", [1]],
+    ["[1 /* a */ , // b, ]\r\n /* c,\n ] */ ]", [1]],
+    ["[1, // a\r\t]", [1]],
+    ['[[1,], { "a": {}, }, ]', [[1], { a: {} }]],
+    ["[/*/ [ */ 1 /***/,//,\n2]", [1, 2]],
+    ['["\\\\",] // "\n', ["\\"]],
+    ['["\\", // ,]", /* " */]', ['", // ,]']],
+    ['"/* \\" */ //"', '/* " */ //'],
+    ['["\u{1f600}", /* \u{1f600} */]', ["\u{1f600}"]],
+  ])("comments and a trailing comma are left out: %j", (value, expected) => {
+    expect(loadVar(value)).toEqual(expected);
+  });
+
+  test.each([
+    ...["[,]", "[/* a */,]", "[1,,]", "[1, /* a */ ,]", "[,1]", "{,}", '{"a":,}', '{"a": /* a */ ,}', '{"a":1,,}', '{"a",}'],
+    ...["[1/**/2]", "1 / 2\n", "1 /* a", "1 /*/", '"a', '"a\\"', '"/*\\\u2028*/"'],
+  ])("a comma with no value before it, or anything else JSON doesn't have, is an error: %j", (value) => {
+    expect(() => loadVar(value)).toThrow(/^wrangler\.jsonc: /);
+  });
+
+  test("a JSON config can start with one byte order mark, and comments can surround it", () => {
+    const config = '{ "main": "./worker.ts" }';
+    expect(loadJsonc(`\uFEFF/* a */${config} // b`).main).toEndWith("worker.ts");
+    for (const text of ["", "// a", `\uFEFF\uFEFF${config}`, `,${config}`, `${config},`, `${config} /* a`, `${config} /*/`]) expect(() => loadJsonc(text)).toThrow(/^wrangler\.jsonc: /);
+  });
+
+  test("a very long string is kept", () => {
+    expect(loadVar(`"${"a".repeat(2_000_000)}", // a\n`)).toHaveLength(2_000_000);
+  });
+
+  // Regular expressions took seconds on the comment here, and on the string on Node: node-import.test.ts checks it there.
+  test("a comment or string that never ends is refused at once, however long it is", () => {
+    for (const value of ["/* ".repeat(200_000), '"' + '\\"'.repeat(50_000), `[1${" ".repeat(50_000)},,${" ".repeat(50_000)}]`]) {
+      const start = performance.now();
+      expect(() => loadVar(value)).toThrow(/^wrangler\.jsonc: /);
+      expect(performance.now() - start).toBeLessThan(1000);
     }
   });
 
