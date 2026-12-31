@@ -924,6 +924,20 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     fails(new Error("a"), new Error("b"));
     fails(/a/, /a/g);
     fails(new URL("http://a.test/"), new URL("http://b.test/"));
+    fails(new Headers({ "x-id": "1" }), new Headers({ "x-id": "2" }));
+    fails(new Headers({ "x-id": "1" }), new Headers());
+    fails(new URLSearchParams("q=1"), new URLSearchParams("q=2"));
+    fails(new URLSearchParams("q=1&q=2"), new URLSearchParams("q=2&q=1"));
+    const form = (value: string) => {
+      const data = new FormData();
+      data.set("name", value);
+      return data;
+    };
+    fails(form("a"), form("b"));
+    fails(new Headers(), new URLSearchParams());
+    passes(new Headers({ "X-Id": "1", accept: "*/*" }), new Headers({ accept: "*/*", "x-id": "1" }));
+    passes(new URLSearchParams("q=1&p=%20"), new URLSearchParams("q=1&p=+"));
+    passes(form("a"), form("a"));
     fails(Uint8Array.of(1).buffer, Uint8Array.of(2).buffer);
     fails(new Map([["a", undefined]]), new Map([["b", undefined]]));
     // Their own properties count too.

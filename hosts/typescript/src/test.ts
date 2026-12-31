@@ -363,8 +363,10 @@ function hiddenContent(value: object): unknown[] | undefined {
     const { detached } = value as { detached?: boolean }; // ES2024. Reading a detached buffer throws.
     return ["ab", detached || Buffer.from(value).toString("latin1")];
   }
-  // Not instanceof, which misses a URL from another realm.
-  if (Object.prototype.toString.call(value) === "[object URL]") return ["url", (value as URL).href];
+  // Not instanceof, which misses these from another realm.
+  const tag = Object.prototype.toString.call(value);
+  if (tag === "[object URL]") return ["url", (value as URL).href];
+  if (tag === "[object Headers]" || tag === "[object URLSearchParams]" || tag === "[object FormData]") return [tag, [...(value as Iterable<unknown>)]];
   return undefined;
 }
 
