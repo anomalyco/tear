@@ -3269,7 +3269,7 @@ const SOCKET_KEYS = ["url", "readyState", "bufferedAmount", "protocol", "extensi
 
 interface SocketPrototype {
   readonly proto: object;
-  /** Called for each in-band instance of a subclass. Until the first, the accessors are native, which is much faster for real sockets. */
+  /** For the global, called for each in-band instance of a subclass. Until the first, the accessors are native, which is much faster for real sockets. */
   readonly routeAccessors: () => void;
 }
 
@@ -4321,7 +4321,13 @@ export function wrapWs(m: Mod): void {
   const native = (m["WebSocket"] as Mod | undefined)?.["prototype"] as Mod | undefined;
   if (native !== undefined) {
     const keys = Object.getOwnPropertyNames(native).filter((key) => key !== "constructor");
-    const { routeAccessors } = socketPrototype(native, keys, (self) => (self as { [WS_SOCKET]?: WsSocket })[WS_SOCKET], native);
+    const inBand = (self: object) => {
+      const socket = (self as { [WS_SOCKET]?: unknown })[WS_SOCKET];
+      // An app's `Proxy` may answer for any key. `undefined` first: on Node, `instanceof` alone makes a real socket's reads five times slower.
+      return socket !== undefined && socket instanceof WsSocket ? socket : undefined;
+    };
+    // The accessors too, before an app can wrap one or freeze `native`: it costs a real socket's reads almost nothing.
+    socketPrototype(native, keys, inBand, native).routeAccessors();
     const client = (t: NetTarget) =>
       t.wsClient &&
       ((args: unknown[], target: Function | undefined) => {
@@ -4335,7 +4341,6 @@ export function wrapWs(m: Mod): void {
           if (instance[key] === native[key]) Object.defineProperty(instance, key, { value: undefined, writable: true, configurable: true });
         }
         socket[INSTANCE] = instance;
-        routeAccessors();
         return instance;
       });
     wrap("WebSocket", client, "ws WebSocket");

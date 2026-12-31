@@ -253,7 +253,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       }
     },
     "ws subclass": () => void logSubclass(`${ctx.urls["server"]!.replace(/^http/, "ws")}/`, log),
-    "ws package subclass": () => void logWsSubclass(WebSocketDefault, `${ctx.urls["server"]!.replace(/^http/, "ws")}/`, log),
+    "ws package subclass": () => void logWsSubclass(WebSocketDefault, `${ctx.urls["server"]!.replace(/^http/, "ws")}/`, log, true),
     "ws blobs": () => {
       const url = ctx.urls["server"]!.replace(/^http/, "ws");
       const sent = (what: string) => (err?: Error) => log.push([what, err?.message ?? "sent"]);

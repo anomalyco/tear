@@ -2061,6 +2061,9 @@ describe("the ws package, shimmed", () => {
       await once(s, "open");
       s.send("x");
       expect(send.mock.contexts.includes(s)).toBe(true);
+      const proxied: any = new Proxy(s, { get: (t, key, self) => (key in t ? Reflect.get(t, key, self) : () => "unknown") });
+      proxied.binaryType = "arraybuffer";
+      expect([proxied.readyState, proxied.binaryType, proxied.protocol]).toEqual([OPEN, "arraybuffer", ""]);
       s.terminate();
     }
     expect(Default.prototype === mod.WebSocket.prototype).toBe(true);
