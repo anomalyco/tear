@@ -1,0 +1,218 @@
+/**
+ * After a real click or key press, Chromium holds most of a page's tasks until its next frame, or for 50 ms.
+ * tear's clock is paused, so an act or start hook ends with a frame, and observe sees what the input queued.
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import type { Page } from "playwright-core";
+import { browser, closeSharedBrowser } from "../src/index.ts";
+import { MS, harness, ok } from "./helpers.ts";
+
+afterAll(() => closeSharedBrowser());
+
+const files = {
+  "index.html": `<!doctype html><script>window.log = opener?.log ?? parent.log ?? [];</script>
+<a id="link" href="#/done">link</a><button id="post">post</button><button id="file">file</button><button id="peer">peer</button>
+<button id="timer">timer</button><button id="all">all</button><button id="all-file">all and file</button><button id="throw">throw</button><button id="plain">plain</button><button id="popup">popup</button>
+<script>
+addEventListener("hashchange", () => log.push("hashchange"));
+addEventListener("message", () => log.push("message"));
+const on = (id, run) => { document.getElementById(id).onclick = run; };
+on("post", () => postMessage("x", "*"));
+on("file", () => fetch("/file.txt").then((r) => r.text()).then((text) => log.push(text)));
+on("peer", () => { fetch("http://server.tear.test/x").then(() => log.push("reply")); postMessage("x", "*"); });
+on("timer", () => setTimeout(() => log.push("timer"), 0));
+const all = () => { setTimeout(() => log.push("timer"), 0); postMessage("x", "*"); scheduler.postTask(() => log.push("task")); };
+on("all", all);
+on("all-file", () => { all(); fetch("/file.txt").then(() => log.push("file")); });
+on("throw", () => scheduler.postTask(() => { throw new Error("page task failed"); }));
+on("plain", () => log.push("click"));
+on("popup", () => void open("/"));
+</script>`,
+  "file.txt": "file",
+};
+/** A popup shares its opener's log, and one opened with `noopener` has its own. */
+const observe = (page: Page) => page.context().pages().at(-1)!.evaluate(() => (globalThis as unknown as { log: string[] }).log);
+const host = browser<void, (page: Page) => Promise<unknown>, string[]>({
+  files,
+  act: async (page, run) => void (await run(page)),
+  observe,
+});
+
+const openPopup = async (page: Page, features = "") => {
+  const popup = page.context().waitForEvent("page");
+  await page.evaluate(`void open("/", "_blank", "${features}")`);
+  await (await popup).waitForLoadState();
+};
+const popupOf = (page: Page) => page.context().pages()[1]!;
+
+describe("tasks queued by real input run before observe", () => {
+  for (const [name, run, log] of [
+    ["hashchange after a click on a hash link", (page) => page.click("#link"), ["hashchange"]],
+    ["a message the page posts to itself on a click", (page) => page.click("#post"), ["message"]],
+    ["the same message on a key press", (page) => page.press("#post", "Enter"), ["message"]],
+    ["a fetch of the app's own file", (page) => page.click("#file"), ["file"]],
+    ["a 0 ms timer, which is then no longer due", (page) => page.click("#timer"), ["timer"]],
+  ] as [name: string, run: (page: Page) => Promise<void>, log: string[]][]) {
+    test(name, async () => {
+      const h = harness(host);
+      await h.open();
+      try {
+        expect(ok(await h.act(run)).nextTimerNs).toBeNull();
+        expect(await h.observe<string[]>()).toEqual(log);
+      } finally {
+        await h.close();
+      }
+    }, 60_000);
+  }
+
+  for (const ms of [0n, 10n]) test(`a message posted on a click comes before a peer's reply ${ms} ms later`, async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act((page: Page) => page.click("#peer")));
+      await h.deliver({ conn: "web/0", kind: "response", status: 200, headers: {}, body: { text: "" } }, h.now + ms * MS);
+      expect(await h.observe<string[]>()).toEqual(["message", "reply"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("a click in a same-origin frame", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act((page: Page) => page.evaluate(`new Promise((resolve) => {
+        const frame = document.createElement("iframe");
+        frame.src = "/";
+        frame.onload = () => resolve();
+        document.body.append(frame);
+      })`)));
+      ok(await h.act((page: Page) => page.frames()[1]!.click("#post")));
+      expect(await h.observe<string[]>()).toEqual(["message"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("a key press in a noopener popup, which has its own renderer", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act((page: Page) => openPopup(page, "noopener")));
+      ok(await h.act((page: Page) => popupOf(page).press("#post", "Enter")));
+      expect(await h.observe<string[]>()).toEqual(["message"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("a key press in a popup that an earlier act's click opened, without waiting for it", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act((page: Page) => page.click("#popup")));
+      ok(await h.act((page: Page) => popupOf(page).press("#post", "Enter")));
+      expect(await h.observe<string[]>()).toEqual(["message"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  test("a click in the start hook", async () => {
+    const h = harness(browser<void, null, string[]>({ files, start: (page) => page.click("#link"), observe }));
+    await h.open();
+    try {
+      expect(await h.observe<string[]>()).toEqual(["hashchange"]);
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+
+  // On macOS, Chromium's own frame can come before or after the file.
+  for (const [name, id, log] of [
+    ["a message, a task and a timer", "#all", ["message", "task", "timer"]],
+    ["the same with an own file", "#all-file", ["message", "task", "file", "timer"]],
+  ] as const) test.skipIf(id === "#all-file" && process.platform === "darwin")(`a fast and a slow act run them in the same order: ${name}`, async () => {
+    const seen: string[][] = [];
+    for (const ms of [0, 100, 400]) {
+      const h = harness(host);
+      await h.open();
+      try {
+        ok(await h.act(async (page: Page) => { await page.click(id); await Bun.sleep(ms); }));
+        seen.push(await h.observe<string[]>());
+      } finally {
+        await h.close();
+      }
+    }
+    expect(seen).toEqual(Array(3).fill(log));
+  }, 60_000);
+
+  test("15 clicks and 15 key presses, one act each", async () => {
+    const h = harness(host);
+    await h.open();
+    try {
+      for (let i = 1; i <= 30; i++) {
+        ok(await h.act((page: Page) => (i % 2 === 0 ? page.click("#post") : page.press("#post", "Enter"))));
+        expect((await h.observe<string[]>()).length).toBe(i);
+      }
+    } finally {
+      await h.close();
+    }
+  }, 60_000);
+});
+
+// On macOS the popup draws by itself, so there a slow act's key press can arrive and a fast one's be lost.
+test.skipIf(process.platform === "darwin")("a key press in a popup in the act that opens it does the same in a fast and a slow act", async () => {
+  const seen: string[][] = [];
+  for (const ms of [0, 400]) {
+    const h = harness(host);
+    await h.open();
+    try {
+      ok(await h.act(async (page: Page) => {
+        await openPopup(page);
+        await Bun.sleep(ms);
+        await popupOf(page).press("#post", "Enter");
+      }));
+      seen.push(await h.observe<string[]>());
+    } finally {
+      await h.close();
+    }
+  }
+  expect(seen[1]).toEqual(seen[0]!);
+}, 60_000);
+
+test("an act that fails after a click keeps its own error", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    const r = await h.act(async (page: Page) => { await page.click("#throw"); throw new Error("act failed"); });
+    expect(r.ok ? "ok" : r.error.message).toContain("act failed");
+  } finally {
+    await h.close();
+  }
+}, 60_000);
+
+test("an act ends while a popup's view transition keeps it from drawing", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    ok(await h.act(openPopup));
+    ok(await h.act((page: Page) => popupOf(page).evaluate("void document.startViewTransition(() => new Promise(() => {}))")));
+    ok(await h.act((page: Page) => page.click("#post")));
+    expect(await h.observe<string[]>()).toEqual(["message"]);
+  } finally {
+    await h.close();
+  }
+}, 60_000);
+
+// Last, because on failure the act never ends and the shared browser is lost with it.
+test("two clicks in one act don't hang it when the first starts a 0 ms timer", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    ok(await h.act(async (page: Page) => { await page.click("#timer"); await page.click("#plain"); }));
+    expect(await h.observe<string[]>()).toEqual(["click", "timer"]);
+  } finally {
+    await h.close();
+  }
+}, 60_000);

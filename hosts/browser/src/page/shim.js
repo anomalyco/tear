@@ -1893,6 +1893,7 @@
     }
   };
   W.__tearWaitCompositorCommit = () => new Promise((r) => origRAF(() => origRAF(() => r())));
+  W.__tearWaitFrame = () => new Promise((r) => origRAF(() => r()));
   if (W.AbortSignal && typeof W.AbortSignal.timeout === "function") {
     define(W.AbortSignal, "timeout", function timeout(ms) {
       if (arguments.length < 1) throw new TypeError("Failed to execute 'timeout' on 'AbortSignal': 1 argument required, but only 0 present.");

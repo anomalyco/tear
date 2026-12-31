@@ -194,6 +194,7 @@ type ShimGlobal = {
   __tearFlushObservers?: (nowMs?: number) => void;
   __tearFlushFrame?: (upToMs?: number) => void;
   __tearWaitCompositorCommit?: () => Promise<void>;
+  __tearWaitFrame?: () => Promise<void>;
 };
 
 let shimSource: string | null = null;
@@ -254,6 +255,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private virtualMs = 0;
   private virtualElapsedMs = 0;
   private frameTickSeq = 0;
+  /** Whether a `start` or `act` hook is running. */
+  private hookRunning = false;
   private app: App | undefined;
   private started = false;
   private nextTimer: bigint | null = null;
@@ -559,6 +562,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     let fromTimer = before.nextTimerSeq ?? 0;
     let fromRaf = before.nextRafSeq ?? 0;
     let baselineDoc = before.doc;
+    this.hookRunning = true;
     await this.setCeilingAll(this.virtualMs, true);
     const box: { done: boolean; value?: T; error?: unknown; failed?: boolean } = { done: false };
     const p = Promise.resolve(work).then(
@@ -579,15 +583,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       while (!box.done) {
         await this.pulsePinned(this.now()).catch(() => {});
         if (box.done) break;
-        if (beginFrameControlEnabled() && this.cdp !== null) {
-          this.frameTickSeq += 1;
-          await this.cdp
-            .send("HeadlessExperimental.beginFrame", {
-              frameTimeTicks: this.baseFrameTicksMs + this.virtualElapsedMs + this.frameTickSeq * 0.01,
-              noDisplayUpdates: true,
-            })
-            .catch(() => {});
-        }
+        if (beginFrameControlEnabled() && this.cdp !== null) await this.plainFrame(this.cdp);
         await Promise.race([p, realDelay(ACT_POLL_MS)]);
         if (box.done) break;
         if (Date.now() - started > ACT_TIMEOUT_MS) {
@@ -641,11 +637,47 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
           );
         }
       }
+      // Timers stay held for this frame, as they are for the frames of a slower act.
+      if (!box.failed) await this.releaseHeldTasks();
     } finally {
       await this.setCeilingAll(this.virtualMs, false).catch(() => {});
     }
     if (box.failed) throw box.error;
     return box.value as T;
+  }
+
+  /**
+   * After a click or key press, Chromium holds most of a window's tasks until its next frame, or for 50 ms
+   * (`DeferRendererTasksAfterInput`). The clock is paused, so draw that frame once the hook ends. It syncs no
+   * animations and runs no rAF callbacks: `advance()` does that at the stops where they are due.
+   */
+  private async releaseHeldTasks(): Promise<void> {
+    this.hookRunning = false;
+    if (beginFrameControlEnabled()) {
+      await this.pulsePinned(this.now()).catch(() => {});
+      for (const cdp of [this.cdp, ...this.popupCdps.values()]) if (cdp !== null) await this.plainFrame(cdp);
+    } else {
+      await this.popupsReady();
+      const waiting = new Set([this.livePage(), ...this.popupCdps.keys()]);
+      const frames = Promise.all(Array.from(waiting, (w) =>
+        w.evaluate(() => (globalThis as unknown as ShimGlobal).__tearWaitFrame?.()).catch(() => {}).finally(() => waiting.delete(w)),
+      ));
+      while (waiting.size > 0) {
+        await this.pulsePinned(this.now()).catch(() => {});
+        if (waiting.size > 0) await Promise.race([frames, realDelay(8)]);
+        // Chromium draws no frame while a view transition's callback runs. `advance()` waits for the page's, not a popup's.
+        for (const w of waiting) {
+          if (w !== this.pageRef && await this.inFrame(w.mainFrame(), () => ((globalThis as unknown as ShimGlobal).__tear?.pendingViewTransitions?.() ?? 0) > 0, null)) waiting.delete(w);
+        }
+      }
+    }
+    await this.pulsePinned(this.now()).catch(() => {});
+  }
+
+  private async plainFrame(cdp: CDPSession): Promise<void> {
+    this.frameTickSeq += 1;
+    const frameTimeTicks = this.baseFrameTicksMs + this.virtualElapsedMs + this.frameTickSeq * 0.01;
+    await cdp.send("HeadlessExperimental.beginFrame", { frameTimeTicks, noDisplayUpdates: true }).catch(() => {});
   }
 
   async deliver(node: string, item: WireMessage | "timers", _schedule: Schedule | undefined): Promise<void> {
@@ -806,6 +838,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.clock = null;
     this.app = undefined;
     this.started = false;
+    this.hookRunning = false;
     this.nextTimer = null;
     this.topTimer = null;
     this.frameTimers = new Map();
@@ -1055,6 +1088,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         return;
       }
       this.popupCdps.set(popup, pCdp);
+      // Playwright can report a popup after the hook that opened it has ended, too late for that hook's frame.
+      if (!this.hookRunning && beginFrameControlEnabled()) await this.plainFrame(pCdp);
       popup.once("close", () => {
         const s = this.popupCdps.get(popup);
         if (s !== undefined) {
