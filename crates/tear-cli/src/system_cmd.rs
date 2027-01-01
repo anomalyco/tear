@@ -2378,8 +2378,8 @@ fn failure_head(f: &Value) -> Vec<String> {
         Some("pendingAct") => {
             lines.push(format!(
                 "    {} on {} at step {}",
-                k["action"].as_str().unwrap_or("?"),
-                k["node"].as_str().unwrap_or("?"),
+                k["tag"].as_str().unwrap_or("?"),
+                k["host"].as_str().unwrap_or("?"),
                 k["step"].as_u64().unwrap_or(0) + 1
             ));
         }
@@ -3078,6 +3078,25 @@ mod tests {
         assert!(said.contains("service(...)"), "{said}");
         assert!(said.contains("env.*"), "{said}");
         assert!(said.contains("custom act doesn't change routing"), "{said}");
+    }
+
+    #[test]
+    fn a_pending_act_failure_prints_the_action_and_its_host() {
+        let f = json!({
+            "origin": { "operator": "pending-act:client:pay", "verdict": "pendingAct" },
+            "kind": tear_mbt_core::system::SystemFailureKind::PendingAct {
+                step: 0,
+                host: "client".into(),
+                tag: "pay".into(),
+            },
+        });
+        assert_eq!(
+            failure_head(&f),
+            s(&[
+                "  failed: pending-act:client:pay (pendingAct)",
+                "    pay on client at step 1",
+            ])
+        );
     }
 
     #[test]
