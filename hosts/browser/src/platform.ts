@@ -773,17 +773,17 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     context.newCDPSession = async (target) => {
       const session = await newSession(target);
       const page = "mainFrame" in target ? target : target.page();
-      const proto = Object.getPrototypeOf(session) as { send(method: string, params?: object): Promise<never> };
-      const send = (method: string, params?: object) => {
-        const sent = proto.send.call(session, method, params);
+      const proto = Object.getPrototypeOf(session) as { send(...args: [method: string, params?: object, options?: object]): Promise<never> };
+      const send = (method: string, params?: object, options?: object) => {
+        const sent = proto.send.call(session, method, params, options);
         if (method !== "Input.dispatchTouchEvent") return sent;
         const inputs = this.waitingInputs;
         const moved = (params as { type?: string } | undefined)?.type === "touchMove";
         return this.whileDisplayed(moved ? sent.then((r) => this.commitScroll(page, inputs).then(() => r)) : sent);
       };
-      session.send = (method: string, params?: object) => {
+      session.send = (method: string, params?: object, options?: object) => {
         const draw = method.startsWith("Input.") ? this.firstFrames.get(page) : undefined;
-        return draw === undefined ? send(method, params) : draw().then(() => send(method, params));
+        return draw === undefined ? send(method, params, options) : draw().then(() => send(method, params, options));
       };
       return session;
     };

@@ -270,6 +270,21 @@ test("a touch event without parameters is rejected, as Chromium answers it", asy
   }
 }, 30_000);
 
+test("a CDP command keeps its timeout and signal", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    ok(await h.act(async (page: Page) => {
+      const cdp = await page.context().newCDPSession(page);
+      const never = { expression: "new Promise(() => {})", awaitPromise: true };
+      await expect(cdp.send("Runtime.evaluate", never, { timeout: 50 })).rejects.toThrow("Timeout 50ms exceeded");
+      await expect(cdp.send("Runtime.evaluate", never, { signal: AbortSignal.abort() })).rejects.toThrow();
+    }));
+  } finally {
+    await h.close();
+  }
+}, 30_000);
+
 test("a click in a popup", async () => {
   expect(await fastAndSlow((page) => popupOf(page).click("#all"), openPopup)).toEqual(Array(2).fill(["message", "task", "timer"]));
 }, 60_000);
