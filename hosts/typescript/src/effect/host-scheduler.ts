@@ -110,6 +110,8 @@ export class EffectHostScheduler implements HostScheduler {
   private running: Running[] = [];
   /** How many calls `run` waits for before it starts them. */
   private expected = 1;
+  /** The `pump` loops waiting for their turn; null while no loop is taking one. */
+  private turns: { readonly until: () => boolean; readonly go: () => void }[] | null = null;
   private readonly maxQuanta: number;
   private readonly ioDeadlineMs: number;
   private readonly settleHorizonNs: bigint;
@@ -176,7 +178,7 @@ export class EffectHostScheduler implements HostScheduler {
    */
   expectCalls(calls: number): void {
     this.expected = Math.min(calls, this.steps.expectedCalls());
-    if (this.running.length >= this.expected) void this.startCalls();
+    if (this.running.length > 0 && this.running.length >= this.expected) void this.startCalls();
   }
 
   /**
@@ -285,7 +287,13 @@ export class EffectHostScheduler implements HostScheduler {
   private async startCalls(): Promise<void> {
     const batch = this.running;
     this.running = [];
-    const out = await this.pump(() => batch.every((e) => e.done), { advanceTimers: this.autoAdvance, due: [] });
+    let out: PumpOutcome;
+    try {
+      out = await this.pump(() => batch.every((e) => e.done), { advanceTimers: this.autoAdvance, due: [] });
+    } catch (err) {
+      for (const e of batch) if (!e.done) e.fail(err as Error);
+      return;
+    }
     if (!out.done && !(out.reason === "idle" && !this.autoAdvance)) {
       const why =
         out.reason === "io"
@@ -487,46 +495,67 @@ export class EffectHostScheduler implements HostScheduler {
     return this.runtime.pendingWork().runnableTasks;
   }
 
+  /**
+   * Runs fibers and moves the clock until `until` holds or nothing more can happen. Calls that
+   * don't start together each have a loop here. The loops take turns, so none of them moves the
+   * clock or reports the step stuck while another is in the middle of a fiber's turn. A loop that
+   * waits for open I/O lets the others go on, since that I/O may need their fibers. The clock
+   * doesn't move while a waiting loop is done, since its caller may run more.
+   */
   private async pump(
     until: () => boolean,
     mode: { readonly advanceTimers: boolean; readonly due: readonly string[]; readonly horizonNs?: bigint },
   ): Promise<PumpOutcome> {
     const open = () => [...this.pendingIo.values()].map((e) => e.key).filter((k) => !mode.due.includes(k));
+    const more = () => until() || this.runnable() > 0 || this.turns!.some((t) => t.until());
     for (let q = 0; q < this.maxQuanta; q++) {
-      if (until()) return { done: true, reason: "done", pendingIo: [] };
-      if (this.runnable() > 0) {
-        // Local I/O completing in the background joins this choice instead of racing it.
-        await this.drainLocalIo();
-        await this.runtime.settleStep(this.picker);
-        continue;
+      if (this.turns === null) this.turns = [];
+      else await new Promise<void>((resolve) => this.turns!.push({ until, go: resolve }));
+      try {
+        if (until()) return { done: true, reason: "done", pendingIo: [] };
+        if (this.runnable() > 0) {
+          // Local I/O completing in the background joins this choice instead of racing it.
+          await this.drainLocalIo();
+          await this.runtime.settleStep(this.picker);
+          continue;
+        }
+        await microtasks();
+        if (more()) continue;
+        // Due timers fire at the current virtual time.
+        const now = this.runtime.nowNs();
+        const due = this.runtime.nextTimerNs();
+        if (due !== null && due <= now) {
+          this.runtime.advanceClockToNs(now);
+          continue;
+        }
+        if (open().length === 0) {
+          // Callbacks of I/O nobody wrapped in `io` that already completed. They may start I/O too.
+          await rawMacrotask();
+          await microtasks();
+          if (more() || open().length > 0) continue;
+          const next = this.runtime.nextTimerNs();
+          if (mode.advanceTimers && next !== null && (mode.horizonNs === undefined || next <= mode.horizonNs)) {
+            this.runtime.advanceClockToNs(next);
+            continue;
+          }
+          return { done: until(), reason: until() ? "done" : "idle", pendingIo: [] };
+        }
+      } finally {
+        this.endTurn();
       }
-      await microtasks();
-      if (until() || this.runnable() > 0) continue;
-      // Due timers fire at the current virtual time.
-      const now = this.runtime.nowNs();
-      const next = this.runtime.nextTimerNs();
-      if (next !== null && next <= now) {
-        this.runtime.advanceClockToNs(now);
-        continue;
-      }
-      if (open().length > 0) {
-        const gaveUp = await this.waitOpenIo(until, mode.due);
-        if (this.runnable() > 0 || until()) continue;
-        // Without giving up, what is open now started after the last of it settled.
-        if (gaveUp && open().length > 0) return { done: false, reason: "io", pendingIo: open() };
-        continue;
-      }
-      // Callbacks of I/O nobody wrapped in `io` that already completed. They may start I/O too.
-      await rawMacrotask();
-      await microtasks();
-      if (until() || this.runnable() > 0 || open().length > 0) continue;
-      if (mode.advanceTimers && next !== null && (mode.horizonNs === undefined || next <= mode.horizonNs)) {
-        this.runtime.advanceClockToNs(next);
-        continue;
-      }
-      return { done: until(), reason: until() ? "done" : "idle", pendingIo: [] };
+      const gaveUp = await this.waitOpenIo(until, mode.due);
+      if (this.runnable() > 0 || until()) continue;
+      // Without giving up, what is open now started after the last of it settled.
+      if (gaveUp && open().length > 0) return { done: false, reason: "io", pendingIo: open() };
     }
     return { done: until(), reason: until() ? "done" : "quanta", pendingIo: open() };
+  }
+
+  /** Hands the turn to the loop that has waited longest, if one has. */
+  private endTurn(): void {
+    const next = this.turns!.shift();
+    if (next === undefined) this.turns = null;
+    else next.go();
   }
 
   /**

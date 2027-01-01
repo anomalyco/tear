@@ -1712,14 +1712,19 @@ export class LocalTrial {
       }
       // Counted per scheduler, since two hosts may share one.
       const unfinished = new Map<HostScheduler, number>();
-      const expectCalls = (name: string, change: number) => {
+      for (const [name, batch] of groups) {
         for (const scheduler of this.byName.get(name)!.schedulers) {
-          const calls = (unfinished.get(scheduler) ?? 0) + change;
+          unfinished.set(scheduler, (unfinished.get(scheduler) ?? 0) + batch.length);
+        }
+      }
+      for (const [scheduler, calls] of unfinished) scheduler.expectCalls?.(calls);
+      const ended = (name: string, acts: number) => {
+        for (const scheduler of this.byName.get(name)!.schedulers) {
+          const calls = unfinished.get(scheduler)! - acts;
           unfinished.set(scheduler, calls);
           scheduler.expectCalls?.(calls);
         }
       };
-      for (const [name, batch] of groups) expectCalls(name, batch.length);
       await Promise.all(
         [...groups].map(async ([name, batch]) => {
           if (this.closed) return;
@@ -1730,7 +1735,7 @@ export class LocalTrial {
             if (!Array.isArray(values) || values.length !== batch.length) {
               throw new Failed("defect", 'host "' + name + '" round() must return one reply for each of its ' + batch.length + " action(s)");
             }
-            expectCalls(name, -batch.length);
+            ended(name, batch.length);
             for (const [i, item] of batch.entries()) replies.push({ sent: item.sent, reply: values[i] });
           } else {
             const done = await this.executor.run(
@@ -1742,7 +1747,7 @@ export class LocalTrial {
                     if (this.closed) return;
                     const reply = await entry.host.act(entry.app, item.action, entry.ctx);
                     if (this.closed) return;
-                    expectCalls(name, -1);
+                    ended(name, 1);
                     out.push({ sent: item.sent, reply: wireValue(reply) });
                   }),
                 );

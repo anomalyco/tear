@@ -375,6 +375,50 @@ describe("EffectHostScheduler", () => {
     sched.teardown();
   }, 2_000);
 
+  test("an effect may run another one on its scheduler", async () => {
+    for (const sleep of [0, 5]) {
+      for (let yields = 0; yields < 5; yields++) {
+        const sched = new EffectHostScheduler();
+        const inner = Effect.gen(function* () {
+          if (sleep > 0) yield* Effect.sleep(sleep);
+          for (let i = 0; i < yields; i++) yield* Effect.yieldNow;
+          return "inner";
+        });
+        expect(await sched.run(Effect.promise(() => sched.run(inner)))).toBe("inner");
+        sched.teardown();
+      }
+    }
+  }, 2_000);
+
+  test("calls that overlap choose one fiber at a time", async () => {
+    const sched = new EffectHostScheduler();
+    sched.begin({ replay: [], calls: 2 });
+    const settleStep = sched.runtime.settleStep.bind(sched.runtime);
+    let choosing = 0;
+    let most = 0;
+    sched.runtime.settleStep = async (picker) => {
+      most = Math.max(most, ++choosing);
+      await settleStep(picker);
+      choosing--;
+    };
+    const yields = Effect.forEach([1, 2, 3], () => Effect.yieldNow);
+    const first = sched.run(yields);
+    sched.expectCalls(1);
+    await Promise.all([first, sched.run(yields)]);
+    expect(most).toBe(1);
+    sched.teardown();
+  }, 2_000);
+
+  test("calls fail with the error that stopped the scheduler, also when expectCalls started them", async () => {
+    const sched = new EffectHostScheduler();
+    sched.begin({ replay: [], calls: 2 });
+    sched.runtime.settleStep = () => Promise.reject(new Error("scheduler stopped"));
+    const call = sched.run(Effect.succeed("x"));
+    sched.expectCalls(1);
+    await expect(call).rejects.toThrow("scheduler stopped");
+    sched.teardown();
+  }, 2_000);
+
   test("a round's calls start together once all of them have arrived", async () => {
     const order: string[] = [];
     const call = (name: string) =>
@@ -568,6 +612,40 @@ describe("EffectHostScheduler in a concurrent round", () => {
     const got = await round([{ id: "x", also: { id: "x2", after: 5 } }, { id: "y", also: { id: "y2", after: 5 } }]);
     expect(got.steps.a!.slice(0, 4)).toEqual(["x:start", "x:end", "y:start", "y:end"]);
     expect(got).toMatchObject({ replied: ["x", "x2", "y", "y2"], errors: [] });
+  }, 2_000);
+
+  test("a call that its act doesn't await shares the clock with a later one", async () => {
+    const wokeAt: Record<string, number> = {};
+    const got = await round([{ id: "x" }, { id: "y" }], {
+      async act({ sched }, { id }) {
+        const start = sched.runtime.nowNs();
+        const sleep = (...ms: number[]) =>
+          sched.run(
+            Effect.andThen(
+              Effect.forEach(ms, (n) => Effect.sleep(n)),
+              Effect.sync(() => void (wokeAt[id] = Number(sched.runtime.nowNs() - start) / 1e6)),
+            ),
+          );
+        if (id === "x") {
+          void sleep(10);
+        } else {
+          // The scheduler has read x's timer by now and waits for a macrotask before it moves the clock.
+          for (let i = 0; i < 40; i++) await Promise.resolve();
+          await sleep(5, 20);
+        }
+        return id;
+      },
+    });
+    expect(wokeAt).toEqual({ x: 10, y: 25 });
+    expect(got).toMatchObject({ replied: ["x", "y"], errors: [] });
+  }, 2_000);
+
+  test("hosts that share a scheduler tell it the calls of all of them at once", async () => {
+    const counts: number[] = [];
+    const sched = new EffectHostScheduler();
+    sched.expectCalls = (calls) => void counts.push(calls);
+    await round([{ id: "x", runs: 0 }, { id: "y", to: "b", runs: 0 }], { open: () => ({ sched, steps: [] }) });
+    expect(counts).toEqual([2, 1, 0]);
   }, 2_000);
 
   test("a failed act fails the round without starting the calls that waited for it", async () => {
