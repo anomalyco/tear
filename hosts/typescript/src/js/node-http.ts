@@ -18,6 +18,12 @@ type Module = "node:http" | "node:https";
 
 const onBun = process.versions["bun"] !== undefined;
 const onOldBun = onBun && Bun.semver.satisfies(Bun.version, "<1.5.0");
+const [nodeMajor = 0, nodeMinor = 0] = (process.versions?.node ?? "").split(".").map(Number);
+/**
+ * Whether destroying a request after its whole response arrived drops the error, as Node does since
+ * 24.22 and 26.10 (nodejs/node#65952). Bun and earlier Node emit it.
+ */
+const dropsLateErrors = !onBun && (nodeMajor > 26 || (nodeMajor === 26 && nodeMinor >= 10) || (nodeMajor === 24 && nodeMinor >= 22));
 
 /** What the shims need from the platform. */
 export interface HttpPort {
@@ -31,7 +37,7 @@ export interface HttpPort {
   unlisten(server: TearHttpServer): void;
   /** An adapter check failed (a response sent twice, …): the request fails with it. */
   check(id: string, detail: string): void;
-  /** Fails the node's current request with what a `request` listener threw, instead of an uncaught exception. */
+  /** Fails the node's current request with what would be an uncaught exception, as what a `request` listener threw. */
   fail(err: unknown): void;
 }
 
@@ -118,6 +124,9 @@ function resetError(message: string): Error {
   return Object.assign(new Error(message), { code: "ECONNRESET" });
 }
 
+/** A `Connection` header that closes the connection once the response is whole, as node:http reads it. */
+const CLOSES = /(?:^|\W)close(?:$|\W)/i;
+
 /** The longest timer Node takes (about 24.8 days). */
 const MAX_TIMEOUT = 2 ** 31 - 1;
 
@@ -158,6 +167,7 @@ interface RequestOptions {
   signal?: AbortSignal;
   timeout?: number;
   auth?: string;
+  agent?: { keepAlive?: boolean; maxSockets?: number } | false | null;
 }
 
 /** The URL and options a `request(url?, options?, cb?)` call names, as the engine reads them. */
@@ -284,6 +294,8 @@ export class TearClientRequest extends EventEmitter {
   writableEnded = false;
   finished = false;
   headersSent = false;
+  /** Whether the connection stays open once the response is whole. Otherwise the request closes then, even unread. */
+  shouldKeepAlive: boolean;
   readonly socket = { remoteAddress: "127.0.0.1", destroy() {}, setTimeout() {}, setNoDelay() {}, setKeepAlive() {} };
   private readonly headers: HeaderLines;
   private readonly parts: Buffer[] = [];
@@ -305,6 +317,7 @@ export class TearClientRequest extends EventEmitter {
     url: string,
     opts: RequestOptions,
     cb: ((res: Readable) => void) | undefined,
+    defaultAgent: unknown,
   ) {
     super();
     this.port = port;
@@ -315,6 +328,15 @@ export class TearClientRequest extends EventEmitter {
     this.host = u.hostname;
     this.protocol = u.protocol;
     this.headers = lowerHeaders(opts.headers);
+    let agent: unknown = opts.agent;
+    if (agent === undefined || agent === null) {
+      if (typeof defaultAgent !== "object" || defaultAgent === null) {
+        throw new TypeError(`Cannot read properties of ${String(defaultAgent)} (reading 'protocol')`);
+      }
+      agent = defaultAgent;
+    }
+    const a = agent as false | { keepAlive?: boolean; maxSockets?: number };
+    this.shouldKeepAlive = typeof a === "object" && a !== null && (a.keepAlive === true || Number.isFinite(a.maxSockets));
     if (cb !== undefined) this.once("response", cb);
     const timeout = opts.timeout === undefined ? 0 : validateTimeout(opts.timeout, "timeout");
     const signal = opts.signal;
@@ -325,6 +347,8 @@ export class TearClientRequest extends EventEmitter {
         const onAbort = () => this.destroy(abortError(signal.reason));
         signal.addEventListener("abort", onAbort, { once: true });
         this.detachSignal = () => signal.removeEventListener("abort", onAbort);
+        // Node listens for the errors of a request with a signal, so one the caller doesn't hear isn't thrown.
+        this.on("error", () => {});
       }
     }
     if (timeout > 0) this.applyTimeout(timeout);
@@ -414,10 +438,10 @@ export class TearClientRequest extends EventEmitter {
     if (msg.complete && msg.readableEnded) return;
     msg.aborted = true;
     msg.emit("aborted");
-    msg.once("close", () => this.closeRequest());
     if (this.disconnected) return;
     this.disconnect(err);
     if (err) process.nextTick(() => this.emit("error", err));
+    setImmediate(() => this.connectionClosed());
   }
 
   /** Drops the connection: the server sees a reset. */
@@ -427,12 +451,13 @@ export class TearClientRequest extends EventEmitter {
     this.controller.abort(err ?? abortError(undefined));
   }
 
-  /** Node's `socketCloseListener`: a response cut short fails, then the request closes. */
-  private connectionClosed(error: Error): void {
-    const msg = this.response;
-    // The caller destroyed the response already: the request closes after it.
-    if (msg?.destroyed) return;
-    msg?.destroy(error);
+  /**
+   * Node's `socketCloseListener`: a response cut short fails, then the request closes. A socket emits
+   * `close` after the ticks and microtasks already queued, hence the `setImmediate` around the calls.
+   */
+  private connectionClosed(error = resetError("aborted")): void {
+    this.disconnected = true;
+    if (!this.response?.complete) this.response?.destroy(error);
     this.closeRequest();
   }
   setNoDelay(): void {}
@@ -461,6 +486,8 @@ export class TearClientRequest extends EventEmitter {
     if (typeof encoding === "function") cb = encoding as () => void;
     this.writableEnded = true;
     this.headersSent = true;
+    const connection = this.headers["connection"];
+    if (connection !== undefined) this.shouldKeepAlive = !CLOSES.test(String(connection));
     this.touch();
     const body = this.parts.length === 0 ? undefined : Buffer.concat(this.parts);
     const init: RequestInit = { method: this.method, headers: webOf(this.headers), signal: this.controller.signal };
@@ -478,19 +505,24 @@ export class TearClientRequest extends EventEmitter {
           (err) => this.responseDestroyed(msg, err),
         );
         this.response = msg;
+        if (CLOSES.test(res.headers.get("connection") ?? "")) this.shouldKeepAlive = false;
         // Before the caller's own listeners, so that the request closes before what they queue.
-        msg.once("end", () => process.nextTick(() => this.closeRequest()));
+        msg.once("end", () => {
+          if (!this.shouldKeepAlive) return;
+          this.detach();
+          process.nextTick(() => this.closeRequest());
+        });
         const hasResponseListener = this.listenerCount("response") > 0;
         this.emit("response", msg);
         if (this.destroyed || msg.destroyed) return;
         pump(res.body, msg, {
           stopped: () => this.destroyed,
           chunk: () => this.touch(),
-          done: () => this.clearTimer(),
-          fail: (err) => {
-            this.disconnected = true;
-            this.connectionClosed(isFetchReset(err) ? resetError("aborted") : err);
+          done: () => {
+            this.clearTimer();
+            if (!this.shouldKeepAlive) setImmediate(() => this.connectionClosed());
           },
+          fail: (err) => this.connectionClosed(isFetchReset(err) ? resetError("aborted") : err),
         });
         if (!hasResponseListener) msg.resume();
       },
@@ -528,21 +560,32 @@ export class TearClientRequest extends EventEmitter {
     const msg = this.response;
     // Node dumps the response: a finished one ends unread, and the request closes with it.
     msg?.removeAllListeners("data").resume();
-    if (this.disconnected || msg?.complete) return this;
+    if (this.disconnected || (msg?.complete && dropsLateErrors)) return this;
     this.disconnect(err);
     const error = err ?? (msg === null ? resetError("socket hang up") : null);
-    if (error) process.nextTick(() => this.emit("error", error));
-    // The socket closes after what the caller queued behind this call.
-    process.nextTick(() => process.nextTick(() => this.connectionClosed(resetError("aborted"))));
+    if (error)
+      process.nextTick(() => {
+        // The response ended first and gave its connection back: nobody hears the socket's error.
+        if (msg?.readableEnded && this.shouldKeepAlive) this.port.fail(error);
+        else this.emit("error", error);
+      });
+    if (msg === null) process.nextTick(() => process.nextTick(() => this.connectionClosed()));
+    else setImmediate(() => this.connectionClosed());
     return this;
   }
 }
 
 /** `http.request` / `http.get` in-band, or an escape for a destination outside the system. */
-export function clientRequest(port: HttpPort, module: Module, get: boolean, args: unknown[]): TearClientRequest {
+export function clientRequest(
+  port: HttpPort,
+  module: Module,
+  get: boolean,
+  args: unknown[],
+  defaultAgent: unknown,
+): TearClientRequest {
   const { url, opts, cb } = parseArgs(module, args);
   if (!port.routes(url)) throw port.escape(`${module} ${get ? "get" : "request"}`, url);
-  const req = new TearClientRequest(port, url, opts, cb);
+  const req = new TearClientRequest(port, url, opts, cb, defaultAgent);
   if (get) req.end();
   return req;
 }

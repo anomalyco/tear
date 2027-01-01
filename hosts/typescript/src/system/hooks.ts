@@ -143,7 +143,7 @@ export interface NetTarget {
   /** `new WebSocket()`, its arguments read: an in-band client socket, or throws an escape. */
   webSocket?(asked: SocketArguments): object;
   /** `node:http(s)` `request`/`get`: an in-band `ClientRequest`, or throws an escape. */
-  httpRequest?(module: "node:http" | "node:https", get: boolean, args: unknown[]): unknown;
+  httpRequest?(module: "node:http" | "node:https", get: boolean, args: unknown[], defaultAgent?: unknown): unknown;
   /** `node:http(s)` `createServer`: a stand-in server whose `listen` binds nothing. */
   httpServer?(module: "node:http" | "node:https", args: unknown[]): unknown;
   /** The `ws` package's `WebSocketServer`: a stand-in taking the node's `ws-open`s. */
@@ -4313,7 +4313,7 @@ function wrapHttp(name: "node:http" | "node:https", m: Mod): void {
       const t = currentNetTarget();
       if (t !== null) {
         if (t.httpRequest === undefined) throw t.escape(api, httpDestination(args, protocol));
-        return t.httpRequest(name, get, args);
+        return t.httpRequest(name, get, args, m["globalAgent"]);
       }
       refuseOffTurn(c, api, httpDestination(args, protocol));
       if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `${api} to ${httpDestination(args, protocol)}`);

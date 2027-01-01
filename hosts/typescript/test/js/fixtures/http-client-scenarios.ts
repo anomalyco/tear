@@ -1,7 +1,7 @@
 /**
- * node:http client scenarios, run against a real local server (mode `real`, under Node) or as a
+ * node:http client scenarios, run against a real local server (mode `real`, under Node or Bun) or as a
  * `js()` host process (modes `client` / `server`). The same table runs in both, so the real run
- * is the reference for the tear run's event order and errors.
+ * is the reference for the tear run's event order and errors. `real <name>` runs one of `UNCAUGHT`.
  */
 import { getEventListeners } from "node:events";
 import { Readable, Stream, pipeline } from "node:stream";
@@ -27,6 +27,7 @@ interface Scenario {
   args?: (url: string) => unknown[]; // what the request is called with, instead of its URL and `opts`
   noEnd?: boolean;
   noResponseListener?: boolean;
+  noErrorListener?: boolean;
   unread?: boolean; // attach res listeners but never read the body
   settle?: number; // wait after the request's `close` before the scenario is done (default 350 ms)
   setup?: (req: any, c: Ctx, s: State) => void;
@@ -47,6 +48,7 @@ const destroyLater = (ms: number, req: any, c: Ctx, err?: Error) =>
   c.after(ms, () => (c.mark("call destroy"), req.destroy(err)));
 const abortLater = (ms: number, req: any, c: Ctx) => c.after(ms, () => (c.mark("call abort"), req.abort()));
 const withSignal = (s: State) => ({ signal: (s.ac = new AbortController()).signal });
+const closing = { headers: { Connection: "Close" } };
 const checkSignalDetached = (req: any, c: Ctx, s: State) =>
   req.on("close", () =>
     c.after(400, () => {
@@ -67,6 +69,8 @@ const unread = (fn: NonNullable<Scenario["onResponse"]>): Scenario => ({
   unread: true,
   onResponse: (res, req, c, s) => c.after(400, () => (c.mark(`complete=${res.complete}`), fn(res, req, c, s))),
 });
+/** As `unread`, on a connection that closes, and the request with it, before `fn` runs. */
+const unreadClosed = (fn: NonNullable<Scenario["onResponse"]>): Scenario => ({ ...unread(fn), settle: 800 });
 
 /** A request made with `args`. The server answers with what it got. */
 const echo = (args: NonNullable<Scenario["args"]>): Scenario => ({ route: "/echo", args });
@@ -119,8 +123,61 @@ export const SCENARIOS: Record<string, Scenario> = {
   "unread-res-destroy": unread((res) => res.destroy()),
   "unread-req-destroy": unread((_res, req) => req.destroy()),
   "unread-req-destroy-err": unread((_res, req) => req.destroy(boom())),
+  "unread-req-destroy-err-ticks": unread((_res, req, c) => {
+    process.nextTick(() => c.mark("tick before"));
+    req.destroy(boom());
+    process.nextTick(() => c.mark("tick after"));
+  }),
+  "unread-req-destroy-err-twice": unread((_res, req) => (req.destroy(boom("ONE")), req.destroy(boom("TWO")))),
+  "unread-req-destroy-non-error": unread((_res, req) => req.destroy({ name: "Plain", message: "object" })),
+  "unread-req-destroy-then-res-err": unread((res, req) => (req.destroy(), res.destroy(boom("RES")))),
+  "unread-req-destroy-err-then-res-err": unread((res, req) => (req.destroy(boom("REQ")), res.destroy(boom("RES")))),
+  "unread-req-destroy-err-on-timeout": unread((_res, req) => req.setTimeout(200, () => req.destroy(boom()))),
   "unread-req-abort": unread((_res, req) => req.abort()),
   "unread-signal-abort": { ...unread((_res, _req, _c, s) => s.ac!.abort()), opts: withSignal },
+  "unread-signal-abort-reason": {
+    ...unread((_res, req, c, s) => {
+      req.on("error", (e: Error) => c.mark(`cause=${fmtErr(e.cause)}`));
+      s.ac!.abort(boom("REASON"));
+    }),
+    opts: withSignal,
+  },
+  "half-read-req-destroy-err": {
+    route: "/slowstream",
+    ms: 100,
+    unread: true,
+    onResponse: (res, req, c) => {
+      res.once("data", () => res.pause());
+      c.after(400, () => (c.mark(`complete=${res.complete}`), req.destroy(boom())));
+    },
+  },
+  "readable-req-destroy-err": {
+    route: "/ok",
+    unread: true,
+    onResponse: (res, req, c) => {
+      res.on("readable", () => c.mark("res.readable"));
+      c.after(400, () => (c.mark(`complete=${res.complete}`), req.destroy(boom())));
+    },
+  },
+  "readable-req-destroy-err-then-res-err-microtask": unread((res, req) => {
+    res.on("readable", () => {});
+    req.destroy(boom("REQ"));
+    queueMicrotask(() => res.destroy(boom("RES")));
+  }),
+  "destroy-req-err-then-res-err-microtask": midBody((res, req) => (req.destroy(boom("REQ")), queueMicrotask(() => res.destroy(boom("RES"))))),
+  "req-destroy-err-in-end": { route: "/ok", onResponse: (res, req) => res.once("end", () => req.destroy(boom())) },
+  // A connection nobody keeps alive closes once the response is whole, and the request with it.
+  "agent-false-read": { route: "/ok", opts: { agent: false } },
+  "agent-false-unread-req-destroy-err": { ...unreadClosed((_res, req) => req.destroy(boom())), opts: { agent: false } },
+  "agent-false-req-destroy-err-in-end": { route: "/ok", opts: { agent: false }, onResponse: (res, req) => res.once("end", () => req.destroy(boom())) },
+  "agent-false-keep-alive-unread-req-destroy-err": { ...unread((_res, req) => req.destroy(boom())), opts: { agent: false, headers: { Connection: "keep-alive" } } },
+  "new-agent-unread-req-destroy-err": { ...unreadClosed((_res, req) => req.destroy(boom())), opts: () => ({ agent: new http.Agent() }) },
+  "keep-alive-agent-unread-req-destroy-err": { ...unread((_res, req) => req.destroy(boom())), opts: () => ({ agent: new http.Agent({ keepAlive: true }) }) },
+  "max-sockets-agent-unread-req-destroy-err": { ...unread((_res, req) => req.destroy(boom())), opts: () => ({ agent: new http.Agent({ maxSockets: 2 }) }) },
+  "req-close-unread-req-destroy-err": { ...unreadClosed((_res, req) => req.destroy(boom())), opts: closing },
+  "req-close-unread-signal-abort": { ...unreadClosed((_res, _req, _c, s) => s.ac!.abort()), opts: (s) => ({ ...withSignal(s), ...closing }) },
+  "res-close-unread-req-destroy-err": { ...unreadClosed((_res, req) => req.destroy(boom())), route: "/close" },
+  "res-close-unread-res-destroy-err": { ...unreadClosed((res) => res.destroy(boom())), route: "/close" },
   "abort-before-end": { route: "/ok", noEnd: true, setup: (req, c) => (c.mark("call abort"), req.abort()) },
   "abort-waiting": { route: "/slow", ms: 1500, setup: (req, c) => abortLater(400, req, c) },
   "abort-after-response": midBody((_res, req) => req.abort()),
@@ -169,6 +226,47 @@ export const SCENARIOS: Record<string, Scenario> = {
   "options-login-under-list": echo((url) => [withLogin(url, "u:p"), { headers: ["Host", "x.test"] }]),
 };
 
+/** Scenarios that can end in an uncaught exception, which takes the process with it: each runs alone. */
+export const UNCAUGHT: Record<string, Scenario> = {
+  // The body is read and `end` is pending, so the connection is given back before its error comes.
+  "read-then-req-destroy-err": unread((res, req) => (res.read(), req.destroy(boom()))),
+  "read-then-req-destroy-err-unheard": { ...unread((res, req) => (res.read(), req.destroy(boom()))), noErrorListener: true },
+  "read-then-signal-abort": { ...unread((res, _req, _c, s) => (res.read(), s.ac!.abort(boom()))), opts: withSignal },
+  "late-data-req-destroy-err": unread((res, req) => res.on("data", () => req.destroy(boom()))),
+  "agent-false-req-destroy-err-unheard": { ...unreadClosed((_res, req) => req.destroy(boom())), opts: { agent: false }, noErrorListener: true },
+  "global-agent-no-keep-alive-req-destroy-err-unheard": {
+    ...unreadClosed((_res, req) => req.destroy(boom())),
+    opts: () => {
+      (http.globalAgent as { keepAlive?: boolean }).keepAlive = false;
+      return {};
+    },
+    noErrorListener: true,
+  },
+  "global-agent-replaced-req-destroy-err-unheard": {
+    ...unreadClosed((_res, req) => req.destroy(boom())),
+    opts: () => {
+      http.globalAgent = new http.Agent();
+      return {};
+    },
+    noErrorListener: true,
+  },
+  "global-agent-no-keep-alive-signal-abort": {
+    ...unreadClosed((_res, _req, _c, s) => s.ac!.abort()),
+    opts: (s) => {
+      (http.globalAgent as { keepAlive?: boolean }).keepAlive = false;
+      return withSignal(s);
+    },
+  },
+  "global-agent-undefined-throws": {
+    route: "/ok",
+    opts: () => {
+      (http as { globalAgent: unknown }).globalAgent = undefined;
+      return {};
+    },
+  },
+  "signal-abort-unheard": { ...unread((_res, _req, _c, s) => s.ac!.abort()), opts: withSignal, noErrorListener: true },
+};
+
 const fmtErr = (e: any): string => (e ? `${e.name}/${e.code ?? "-"}/${JSON.stringify(e.message)}` : "none");
 
 // Server routes and event log, shared by the real server and the js() server host.
@@ -184,6 +282,7 @@ function handler(slog: (id: string, ev: string) => void): (req: any, res: any) =
     res.on("close", () => slog(id, `res.close ended=${res.writableEnded}`));
     res.on("finish", () => slog(id, "res.finish"));
     if (route === "/ok") res.end("ok");
+    else if (route === "/close") res.setHeader("Connection", "close").end("ok");
     else if (route === "/echo") res.end(`${req.method} ${req.url} ${req.headers.authorization}`);
     else if (route === "/slow") setTimeout(() => res.end("slow"), ms);
     else if (route === "/slowstream") slowStream(res, ms);
@@ -273,7 +372,7 @@ function startClient(app: ClientApp, name: string, def: Scenario, base: string) 
   const req: any = (http.request as any)(...args, ...(def.noResponseListener === true ? [] : [onResponse]));
   app.req = req;
   req.on("timeout", () => mark("req.timeout"));
-  req.on("error", (e: Error) => mark(`req.error(${fmtErr(e)})`));
+  if (def.noErrorListener !== true) req.on("error", (e: Error) => mark(`req.error(${fmtErr(e)})`));
   req.on("aborted", () => mark("req.aborted"));
   req.on("abort", () => mark("req.abort"));
   req.on("finish", () => mark("req.finish"));
@@ -299,7 +398,7 @@ async function runReal() {
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   const entries = await Promise.all(
-    Object.entries(SCENARIOS).map(async ([name, def]) => {
+    Object.entries(process.argv[3] === undefined ? SCENARIOS : { [process.argv[3]]: UNCAUGHT[process.argv[3]]! }).map(async ([name, def]) => {
       serverEvents.set(name, []);
       const app: ClientApp = { events: [], t0: 0, done: false, req: undefined, res: undefined, guard: null };
       const done = new Promise<void>((resolve) => (app.finish = resolve));
@@ -322,7 +421,7 @@ else if (mode === "client") {
   await js({
     start: () => app,
     act: (_app, action: { kind: string; name?: string }) => {
-      if (action.kind === "start") return startClient(app, action.name!, SCENARIOS[action.name!]!, "http://server.tear.test"), "ok";
+      if (action.kind === "start") return startClient(app, action.name!, { ...SCENARIOS, ...UNCAUGHT }[action.name!]!, "http://server.tear.test"), "ok";
       if (action.kind === "log") return { events: app.events.slice(), done: app.done, final: finalOf(app) };
       return null;
     },

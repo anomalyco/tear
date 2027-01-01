@@ -5,11 +5,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import { js, rawNet } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import { raw, type SystemRequest } from "../../src/system/index.ts";
-import { SCENARIOS } from "./fixtures/http-client-scenarios.ts";
+import { SCENARIOS, UNCAUGHT } from "./fixtures/http-client-scenarios.ts";
 import { MS, NODE, T, drive, failed, json, msg, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
 
 let open: ReturnType<typeof drive>[] = [];
@@ -598,9 +599,12 @@ const HTTP_CLIENT_FIXTURE = join(import.meta.dir, "fixtures", "http-client-scena
 
 const stripTimes = (events: string[]) => events.map((e) => e.replace(/@\d+$/, ""));
 
-/** Runs the scenario fixture against a real local server on real Node (the reference). */
-function realResults(): Record<string, ScenarioResult> {
-  return JSON.parse(execFileSync(NODE, [HTTP_CLIENT_FIXTURE, "real"], { encoding: "utf8" })) as Record<string, ScenarioResult>;
+/** The real engines: this Bun, whatever `bun` is on PATH, and the Node host processes run on. */
+const ENGINES = { bun: process.execPath, node: NODE };
+
+/** Runs the scenario fixture, or its `alone` scenario, against a real local server on the real engine (the reference). */
+function realResults(engine: "bun" | "node", ...alone: string[]): Record<string, ScenarioResult> {
+  return JSON.parse(execFileSync(ENGINES[engine], [HTTP_CLIENT_FIXTURE, "real", ...alone], { encoding: "utf8", stdio: "pipe" })) as Record<string, ScenarioResult>;
 }
 
 /** Runs every scenario through a js() client and server host on one engine, stepping the virtual clock. */
@@ -685,9 +689,9 @@ async function runScenarios(engine: "bun" | "node", names: readonly string[]) {
 describe.each(["bun", "node"] as const)("node:http client options, timeouts, aborts and errors on %s", (engine) => {
   let expected: Record<string, ScenarioResult>;
   let run: Awaited<ReturnType<typeof runScenarios>>;
-  // The expected order comes from running the same scenarios on real Node, now.
+  // The expected order comes from running the same scenarios on the real engine, now.
   beforeAll(async () => {
-    expected = realResults();
+    expected = realResults(engine);
     run = await runScenarios(engine, Object.keys(SCENARIOS));
   }, 60_000);
 
@@ -707,6 +711,40 @@ describe.each(["bun", "node"] as const)("node:http client options, timeouts, abo
       }
     });
   }
+});
+
+describe.each(["bun", "node"] as const)("node:http client errors nobody may hear on %s", (engine) => {
+  const realOutcome = (name: string) => {
+    try {
+      return stripTimes(realResults(engine, name)[name]!.events);
+    } catch (e) {
+      const uncaught = /boom|The operation was aborted|TypeError/.exec(String(e));
+      if (uncaught === null) throw e;
+      return `uncaught: ${uncaught[0]}`;
+    }
+  };
+  const tearOutcome = async (name: string) => {
+    try {
+      return stripTimes((await runScenarios(engine, [name])).results[name]!.events);
+    } catch (e) {
+      // Only a structured defect reply counts; an unexpected host process exit must fail the test.
+      const defect = /^Error: expected ok, got defect: .*(boom|The operation was aborted|TypeError)/.exec(String(e));
+      if (defect === null) throw e;
+      return `uncaught: ${defect[1]}`;
+    }
+  };
+  for (const name of Object.keys(UNCAUGHT)) {
+    test(name, async () => {
+      const want = realOutcome(name);
+      expect(await tearOutcome(name)).toEqual(want);
+    }, 20_000);
+  }
+
+  test("the client loads where process.versions names no Node", () => {
+    const url = pathToFileURL(join(import.meta.dir, "..", "..", "src", "js", "node-http.ts")).href;
+    const code = `delete process.versions.node; import(${JSON.stringify(url)}).then(() => console.log("loaded", process.versions.node))`;
+    expect(execFileSync(ENGINES[engine], ["-e", code], { encoding: "utf8", stdio: "pipe" })).toBe("loaded undefined\n");
+  });
 });
 
 void raw;

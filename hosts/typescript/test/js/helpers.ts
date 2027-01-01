@@ -119,7 +119,7 @@ export function nodeImports(src: string): string[] {
 
 /** A host process speaking the system protocol on stdin and stdout. */
 export function spawnHost(file: string, args: string[] = [], cwd?: string, before: string[] = []) {
-  return hostProcess(["bun", ...before.flatMap((p) => ["--preload", p]), ...PRELOADS, file, ...args], cwd);
+  return hostProcess([process.execPath, ...before.flatMap((p) => ["--preload", p]), ...PRELOADS, file, ...args], cwd);
 }
 
 /** A host process on real Node.js (`js({ engine: "node" })`), speaking the system protocol on stdin and stdout. */

@@ -1052,8 +1052,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   /** `node:http(s)` `request`/`get` in-band. */
-  httpRequest(module: "node:http" | "node:https", get: boolean, args: unknown[]): unknown {
-    return clientRequest(this.httpPort, module, get, args);
+  httpRequest(module: "node:http" | "node:https", get: boolean, args: unknown[], defaultAgent?: unknown): unknown {
+    return clientRequest(this.httpPort, module, get, args, defaultAgent);
   }
 
   /** `node:http(s)` `createServer`: a stand-in whose `listen` makes it the node's inbound side. */
