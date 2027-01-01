@@ -180,9 +180,15 @@ static uintptr_t g_ldso_lo = 0, g_ldso_hi = 0;
 #define CNT_MAIN_RT_CLK() do { \
     if (tls_is_main && !tls_in_sync_wait) { \
         __atomic_add_fetch(&g_shm->cnt_main_realtime_clock, 1, __ATOMIC_RELAXED); \
-        tls_last_mutex_rt_reads++; \
+        if (tls_last_mutex) tls_last_mutex_rt_reads++; \
     } \
 } while (0)
+// For a forked child, which has its own copy of these reads but shares the counter: only the
+// parent takes them back.
+static inline void forget_lock_clock_reads(void) {
+    tls_last_mutex = NULL;
+    tls_last_mutex_rt_reads = 0;
+}
 #define CNT_MAIN_RND()    do { if (tls_is_main) __atomic_add_fetch(&g_shm->cnt_main_rand, 1, __ATOMIC_RELAXED); } while (0)
 static inline bool is_passthrough(void) {
     return __atomic_load_n(&g_shm->mode, __ATOMIC_RELAXED) == TEAR_MODE_PASSTHROUGH;
@@ -5202,6 +5208,7 @@ static void sigsys_handler_body(int sig, siginfo_t *info, void *uctx) {
             } else if (ret == 0) {
                 pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
                 g_vpid_lk = 0;
+                forget_lock_clock_reads();
                 g_is_root_proc = false;
                 g_my_vpid = assigned_vpid;
                 g_my_vppid = parent_vpid;
@@ -5405,9 +5412,9 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
 // WTF::ParkingLot, which every contended JavaScriptCore lock waits in, locks a mutex, reads
 // CLOCK_REALTIME to check its timeout, then waits on a condition with that mutex (#587). Such a
 // read isn't the app's, so the wait takes it back. The hooks below note the last mutex the main
-// thread asked for and forget the reads made before it. Waiting needs the mutex locked, so at a
-// wait on that same mutex, the reads left were made while holding it, unless it was locked again
-// through a call these hooks don't see. Another mutex locked in between leaves the read counted.
+// thread asked for and forget the reads made before it. Waiting needs the mutex locked, so once a
+// wait on that same mutex succeeds, the reads left were made while holding it, unless it was locked
+// again through a call these hooks don't see. Another mutex locked in between leaves the read counted.
 // Native code that reads the clock for itself while holding a mutex it then waits on looks the
 // same, so that read is missed.
 static inline void note_main_lock(const pthread_mutex_t *mutex) {
@@ -5417,10 +5424,15 @@ static inline void note_main_lock(const pthread_mutex_t *mutex) {
     }
 }
 
-static void take_back_wait_clock_reads(const pthread_mutex_t *mutex) {
-    if (!tls_is_main || tls_last_mutex != mutex || tls_last_mutex_rt_reads == 0) return;
-    uint64_t reads = tls_last_mutex_rt_reads;
+// Call it before the wait: a signal handler's reads during the wait aren't taken back.
+static inline uint32_t wait_clock_reads(const pthread_mutex_t *mutex) {
+    return mutex && tls_last_mutex == mutex ? tls_last_mutex_rt_reads : 0;
+}
+
+static void take_back_wait_clock_reads(uint32_t reads, int rc) {
+    if (rc == EINVAL || rc == EPERM) return; // refused: it never waited
     tls_last_mutex_rt_reads = 0;
+    if (reads == 0) return;
     // A trial reset can zero the counter in between: never take it below zero.
     uint64_t prev = __atomic_load_n(&g_shm->cnt_main_realtime_clock, __ATOMIC_RELAXED);
     while (!__atomic_compare_exchange_n(&g_shm->cnt_main_realtime_clock, &prev, prev > reads ? prev - reads : 0,
@@ -5482,16 +5494,19 @@ int pthread_mutex_clocklock(pthread_mutex_t *mutex, clockid_t clk, const struct 
 
 int pthread_cond_wait(pthread_cond_t *cond, pthread_mutex_t *mutex) {
     if (!real_pcw) resolve_lock_calls();
-    take_back_wait_clock_reads(mutex);
-    return real_pcw(cond, mutex);
+    uint32_t reads = wait_clock_reads(mutex);
+    int rc = real_pcw(cond, mutex);
+    take_back_wait_clock_reads(reads, rc);
+    return rc;
 }
 
 int pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *abstime) {
     if (!real_pctw) resolve_lock_calls();
-    take_back_wait_clock_reads(mutex);
+    uint32_t reads = wait_clock_reads(mutex);
     tls_in_sync_wait++;
     int rc = real_pctw(cond, mutex, abstime);
     tls_in_sync_wait--;
+    take_back_wait_clock_reads(reads, rc);
     return rc;
 }
 
@@ -6038,6 +6053,7 @@ pid_t fork(void) {
     } else if (r == 0) {
         pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
         g_vpid_lk = 0;
+        forget_lock_clock_reads();
         g_is_root_proc = false;
         g_my_vpid = assigned_vpid;
         g_my_vppid = parent_vpid;
@@ -6065,6 +6081,7 @@ pid_t _Fork(void) {
     } else if (r == 0) {
         pid_t my_rp = (pid_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
         g_vpid_lk = 0;
+        forget_lock_clock_reads();
         g_is_root_proc = false;
         g_my_vpid = assigned_vpid;
         g_my_vppid = parent_vpid;
