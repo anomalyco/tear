@@ -6,7 +6,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import type { Page } from "playwright-core";
 import { browser, closeSharedBrowser, sharedBrowser } from "../src/index.ts";
-import { MS, harness, ok } from "./helpers.ts";
+import { type Harness, MS, harness, ok } from "./helpers.ts";
 
 afterAll(() => closeSharedBrowser());
 
@@ -70,6 +70,17 @@ const intercept = async (page: Page, via: (method: string, send: () => Promise<u
   const { send } = proto;
   proto.send = function (method, params) { return via(method, () => send.call(this, method, params), params); };
   return () => { proto.send = send; };
+};
+/** `h.act`, for a harness of `host`, with the 30 s limit lowered to 5 s. */
+const actWithShortLimit = async (h: Harness, action: (page: Page) => Promise<unknown>) => {
+  const platform = host.platform() as unknown as { actTimeoutMs: number };
+  expect(platform.actTimeoutMs).toBe(30_000);
+  platform.actTimeoutMs = 5_000;
+  try {
+    return await h.act(action);
+  } finally {
+    platform.actTimeoutMs = 30_000;
+  }
 };
 /** The log after one act that ends at once, and after one that goes on for 400 ms. */
 const fastAndSlow = async (run: (page: Page) => Promise<unknown>, before?: (page: Page) => Promise<unknown>) => {
@@ -627,7 +638,7 @@ describe.skipIf(process.platform === "darwin")("an act that times out while it w
     try {
       let held = false;
       let frames = 0;
-      const r = await h.act(async (page: Page) => {
+      const r = await actWithShortLimit(h, async (page) => {
         restore = await intercept(page, (method, send) => {
           if (method !== "HeadlessExperimental.beginFrame") return send();
           frames += 1;
@@ -635,7 +646,7 @@ describe.skipIf(process.platform === "darwin")("an act that times out while it w
         });
         await run(page, () => { held = true; });
       });
-      expect(r.ok ? "ok" : r.error.message).toContain("act on web didn't finish in 30000 ms");
+      expect(r.ok ? "ok" : r.error.message).toContain("act on web didn't finish in 5000 ms");
       held = false;
       await Bun.sleep(100);
       frames = 0;
@@ -669,7 +680,7 @@ test.skipIf(process.platform === "darwin")("key presses whose popup frame stays 
       await popupOf(page).evaluate("document.getElementById('post').focus()");
       await popupOf(page).keyboard.press("Enter");
     };
-    const r = await h.act(async (page: Page) => {
+    const r = await actWithShortLimit(h, async (page) => {
       await popupOf(page).reload();
       restore = await intercept(page, async (method, send) => {
         if (method !== "HeadlessExperimental.beginFrame") return send();
@@ -680,7 +691,7 @@ test.skipIf(process.platform === "darwin")("key presses whose popup frame stays 
       held = true;
       await Promise.all([press(page), popupOf(page).press("#post", "Enter", { timeout: 60_000 })]);
     });
-    expect(r.ok ? "ok" : r.error.message).toContain("act on web didn't finish in 30000 ms");
+    expect(r.ok ? "ok" : r.error.message).toContain("act on web didn't finish in 5000 ms");
     held = false;
     frames = 0;
     for (const answer of late) answer();

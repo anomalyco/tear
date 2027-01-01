@@ -152,7 +152,6 @@ interface PageState {
 const DEFAULT_VIEWPORT = { width: 1280, height: 800 } as const;
 const ACT_POLL_MS = 100;
 const ACT_STILL_MS = 1_500;
-const ACT_TIMEOUT_MS = 30_000;
 const REPORT_TIMEOUT_MS = 10_000;
 const CALL_TIMEOUT_MS = Number(process.env["TEAR_CALL_TIMEOUT_MS"]);
 /** Frames are drawn one after another. `end` rejects those that aren't answered yet, and no more are drawn from this queue. */
@@ -264,6 +263,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private frameTickSeq = 0;
   /** Whether a `start` or `act` hook is running. */
   private hookRunning = false;
+  /** How long a `start` or `act` hook may run. */
+  private readonly actTimeoutMs = 30_000;
   private frames = frameQueue();
   /** What the running hook waits for that needs frames in a window, and whether they have to be displayed. */
   private waiting = new Set<{ page: Page; displayed: boolean }>();
@@ -597,14 +598,15 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       },
     );
     const started = Date.now();
-    const timedOut = new SystemFailure("defect", `browser(): ${hook} on ${node} didn't finish in ${ACT_TIMEOUT_MS} ms`);
+    const { actTimeoutMs } = this;
+    const timedOut = new SystemFailure("defect", `browser(): ${hook} on ${node} didn't finish in ${actTimeoutMs} ms`);
     let timer: ReturnType<typeof setTimeout> | undefined;
     // Chromium can leave a frame unanswered, so waiting for frames ends with the hook's time.
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         reject(timedOut);
         this.endFrames(timedOut);
-      }, ACT_TIMEOUT_MS);
+      }, actTimeoutMs);
     });
     timeout.catch(() => {});
     let last: PageState | null = null;
@@ -617,7 +619,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         if (beginFrameControlEnabled()) await Promise.race([this.plainFrames(), timeout]);
         await Promise.race([p, realDelay(ACT_POLL_MS)]);
         if (box.done) break;
-        if (Date.now() - started > ACT_TIMEOUT_MS) {
+        if (Date.now() - started > actTimeoutMs) {
           p.catch(() => {});
           throw timedOut;
         }
@@ -775,13 +777,18 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       // Right after a reload, Chromium can answer a frame that the new document had no part in. A frame it did take part in is
       // the last one, as more would change the order of its tasks.
       const until = Date.now() + 2000;
-      const own = await Promise.race([page.evaluateHandle(() => {
+      const handle = page.evaluateHandle(() => {
         const frame = { drawn: false };
         void (globalThis as unknown as ShimGlobal).__tearWaitFrame!().then(() => { frame.drawn = true; });
         return frame;
-      }).catch(() => null), ended]);
-      do await Promise.race([this.plainFrame(page, cdp), ended]);
-      while (Date.now() < until && await Promise.race([own?.evaluate((frame) => !frame.drawn).catch(() => false), ended]));
+      }).catch(() => null);
+      try {
+        const own = await Promise.race([handle, ended]);
+        do await Promise.race([this.plainFrame(page, cdp), ended]);
+        while (Date.now() < until && await Promise.race([own?.evaluate((frame) => !frame.drawn).catch(() => false), ended]));
+      } finally {
+        void handle.then((own) => own?.dispose()).catch(() => {});
+      }
     };
     await (document.drawing ??= first().finally(() => { delete document.drawing; }));
   }
@@ -837,7 +844,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const send = (method: string, params?: object, options?: object) => {
         const sent = proto.send.call(session, method, params, options);
         const type = (params as { type?: string } | undefined)?.type;
-        if (type === "mouseMoved") return this.whileWaiting(page, false, sent);
+        if (method === "Input.dispatchMouseEvent" && type === "mouseMoved") return this.whileWaiting(page, false, sent);
         if (method !== "Input.dispatchTouchEvent") return sent;
         const { waiting } = this;
         const moved = type === "touchMove";
