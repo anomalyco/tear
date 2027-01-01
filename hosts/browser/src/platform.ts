@@ -607,6 +607,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     timeout.catch(() => {});
     let last: PageState | null = null;
     let stillSince = started;
+    let finished = false;
     try {
       while (!box.done) {
         await Promise.race([this.pulsePinned(this.now()).catch(() => {}), timeout]);
@@ -667,8 +668,10 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       }
       // Timers stay held for this frame, as they are for the frames of a slower act.
       if (!box.failed) await this.releaseHeldTasks(timeout);
+      finished = !box.failed;
     } finally {
       clearTimeout(timer);
+      if (!finished) this.endFrames(new Error(`the ${hook} hook failed`), this.frames.last);
       this.waiting = new Set();
       this.hookRunning = false;
       await this.setCeilingAll(this.virtualMs, false).catch(() => {});
@@ -741,9 +744,10 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     return Promise.race([frame, frames.ended]);
   }
 
-  private endFrames(reason: Error): void {
+  /** After a hook fails, the next frame still waits for `last`. After a timeout it can't, as Chromium may never answer. */
+  private endFrames(reason: Error, last: Promise<unknown> = Promise.resolve()): void {
     this.frames.end(reason);
-    this.frames = frameQueue();
+    this.frames = { ...frameQueue(), last };
   }
 
   private async firstFrame(page: Page): Promise<void> {

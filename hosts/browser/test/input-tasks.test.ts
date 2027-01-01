@@ -624,6 +624,43 @@ test.skipIf(process.platform === "darwin")("key presses whose popup frame stays 
   }
 }, 90_000);
 
+test.skipIf(process.platform === "darwin")("a key press that waits for a popup's frame when its act fails isn't sent later", async () => {
+  const late = Promise.withResolvers<void>();
+  const logs: string[][] = [];
+  let restore = () => {};
+  const h = harness(browser<void, null, string[]>({
+    files,
+    observe,
+    act: async (page) => {
+      await openPopup(page);
+      await popupOf(page).evaluate("document.getElementById('plain').focus()");
+      const asked = Promise.withResolvers<void>();
+      restore = await intercept(page, async (method, send) => {
+        if (method === "HeadlessExperimental.beginFrame") {
+          asked.resolve();
+          await late.promise;
+        }
+        return send();
+      });
+      await Promise.all([popupOf(page).keyboard.press("Enter"), asked.promise.then(() => { throw new Error("act failed"); })]);
+    },
+    stop: async (page) => {
+      logs.push(await observe(page));
+      late.resolve();
+      await Bun.sleep(100);
+      logs.push(await observe(page));
+    },
+  }));
+  await h.open();
+  try {
+    expect((await h.act(null)).ok).toBe(false);
+    await h.close();
+    expect(logs).toEqual([[], []]);
+  } finally {
+    restore();
+  }
+}, 60_000);
+
 test.skipIf(process.platform === "darwin")("an act that fails while a frame is unanswered doesn't stop the next trial", async () => {
   const h = harness(host);
   await h.open();
