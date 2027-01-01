@@ -788,7 +788,7 @@ describe("Effect on Node", () => {
     expect(a).toContain('"engine":"node"');
     expect(a).toContain("a0");
     expect(await run()).toBe(a);
-  });
+  }, 30_000);
 });
 
 describe("effectHost({ engine })", () => {

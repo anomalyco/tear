@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as Clock from "effect/Clock";
@@ -24,10 +24,12 @@ import {
   tearShm,
 } from "../src/system/index.ts";
 import { host, serveTestsOn } from "../src/index.ts";
+import { findDetLib } from "./det-lib.ts";
 import { T0, act, close, fromLines, open, replies } from "./wire.ts";
 
 const T = TEAR_EPOCH_NS;
 const SEC = 1_000_000_000n;
+const detLib = findDetLib();
 const dirs: string[] = [];
 
 function makeShmFile(): string {
@@ -290,26 +292,7 @@ describe("Phase 2A Effect Fixes (T06, T55, T81) & TEAR_SHM Watch", () => {
     expect(hooked).toBe(native);
   });
 
-  test("End-to-end under Ring-1 libtear_det.so (TEAR_DET=1): lockstep clock, SQLite watch trap, and zero rawMacrotask deadlock", async () => {
-    // Locate compiled libtear_det.so from cargo target if present.
-    const targetCandidates = [
-      ...(process.env["CARGO_TARGET_DIR"] ? [join(process.env["CARGO_TARGET_DIR"], "debug/build")] : []),
-      join(import.meta.dir, "../../../target/debug/build"),
-    ];
-    const libName = process.platform === "darwin" ? "libtear_det.dylib" : "libtear_det.so";
-    let libDet: string | null = null;
-    for (const root of targetCandidates) {
-      if (!existsSync(root)) continue;
-      for (const entry of new Bun.Glob(`tear-det-*/out/${libName}`).scanSync({ cwd: root })) {
-        libDet = join(root, entry);
-        break;
-      }
-      if (libDet !== null) break;
-    }
-    if (libDet === null) {
-      // Built during cargo test -p tear-run --test det_integration; skip if running standalone without cargo build.
-      return;
-    }
+  test.skipIf(detLib === null)("End-to-end under Ring-1 libtear_det.so (TEAR_DET=1): lockstep clock, SQLite watch trap, and zero rawMacrotask deadlock", async () => {
     const shmPath = makeShmFile();
     const probe = join(dirs[dirs.length - 1]!, "ring1-probe.ts");
     writeFileSync(
@@ -405,7 +388,7 @@ console.log(JSON.stringify({
     const proc = Bun.spawnSync(["bun", "--preload", preloadBuiltins, probe], {
       env: {
         ...process.env,
-        [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: libDet,
+        [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: detLib!,
         TEAR_SHM_PATH: shmPath,
         TEAR_TIMER_MODE: "off",
         TZ: "UTC",

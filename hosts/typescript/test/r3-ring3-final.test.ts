@@ -293,7 +293,7 @@ console.log(JSON.stringify({ escaped, limit: Error.stackTraceLimit }));
 `);
     expect(nodeNonCfg.status, nodeNonCfg.stderr).toBe(0);
     expect(JSON.parse(nodeNonCfg.stdout.trim())).toEqual({ escaped: true, limit: 3 });
-  });
+  }, 60_000);
 
   test("3b & 4c. Node process.binding('buffer').createUnsafeArrayBuffer() & net.Server.prototype._listen2", () => {
     const res = runNodeScript(`

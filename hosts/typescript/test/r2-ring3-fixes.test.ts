@@ -24,9 +24,11 @@ import { effect, effectHost } from "../src/effect/index.ts";
 import { js } from "../src/js/index.ts";
 import { SystemHostDispatcher } from "../src/system/dispatcher.ts";
 import { TEAR_SHM_MAGIC, TEAR_SHM_OFFSETS, resetTearShmCache } from "../src/system/tear-shm.ts";
+import { findDetLib } from "./det-lib.ts";
 import { T, drive, failed, ok, spawnNodeHost } from "./js/helpers.ts";
 
 const MS = 1_000_000n;
+const detLib = findDetLib();
 const openHosts: ReturnType<typeof drive>[] = [];
 const dirs: string[] = [];
 
@@ -774,14 +776,7 @@ describe("Carbon Review S1/S2 Regressions (#1, #2 real LD_PRELOAD, #4, #5, #6, #
     expect(res.stderr).toBe("");
   });
 
-  test("S1 #2: Cluster #9 under REAL LD_PRELOAD=libtear_det.so (0 false positives on SQLite/Intl, 100% catch on escapes & valueOf sneak)", () => {
-    const candidates = [
-      "/tmp/opencode/target-tear-oc/release/build/tear-det-41761c4947a0a439/out/libtear_det.so",
-      process.env["TEAR_DET_LIB"] ?? "",
-    ].filter((p) => p !== "");
-    const detLib = candidates.find((p) => Bun.file(p).size > 0);
-    if (!detLib) return; // Only skip when libtear_det.so isn't built on this machine.
-
+  test.skipIf(detLib === null)("S1 #2: Cluster #9 under REAL LD_PRELOAD=libtear_det.so (0 false positives on SQLite/Intl, 100% catch on escapes & valueOf sneak)", () => {
     const dir = makeDir();
     const shmPath = join(dir, "real-det.shm");
     const buf = Buffer.alloc(4096);
@@ -797,7 +792,7 @@ describe("Carbon Review S1/S2 Regressions (#1, #2 real LD_PRELOAD, #4, #5, #6, #
       probeScript,
       [
         'import { Database } from "bun:sqlite";',
-        'import { Effect } from "effect";',
+        `import { Effect } from ${JSON.stringify(Bun.resolveSync("effect", import.meta.dir))};`,
         `import { effectHost } from ${JSON.stringify(join(import.meta.dir, "..", "src", "effect", "index.ts"))};`,
         `import { SystemHostDispatcher, TEAR_EPOCH_NS } from ${JSON.stringify(join(import.meta.dir, "..", "src", "system", "index.ts"))};`,
         "const host = effectHost({",
@@ -860,8 +855,8 @@ describe("Carbon Review S1/S2 Regressions (#1, #2 real LD_PRELOAD, #4, #5, #6, #
     const proc = Bun.spawnSync(["bun", "--preload", preload, "--preload", preloadBuiltins, probeScript], {
       env: {
         ...process.env,
-        [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: detLib,
-        TEAR_DET_LIB: detLib,
+        [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: detLib!,
+        TEAR_DET_LIB: detLib!,
         TEAR_SHM_PATH: shmPath,
       },
       stdout: "pipe",
