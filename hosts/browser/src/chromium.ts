@@ -78,6 +78,10 @@ export function chromiumArgs(): string[] {
     // During a scroll Chromium would hold a frame until the page's clock, which is paused, passes the frame's time.
     args.push(`--disable-features=${[...PLAYWRIGHT_DISABLED_FEATURES, "WaitForLateScrollEvents"].join(",")}`);
   }
+  // macOS bounces a page that is scrolled past its edge. Chromium animates that on the clock that tear pauses, so it never
+  // ends, and blocks frames and input. Only this macOS setting turns it off. Its value is an argument of its own: an empty
+  // one means no, and is the only one that Playwright lets through without a "-", which macOS wouldn't read.
+  if (process.platform === "darwin") args.push("-NSScrollViewRubberbanding", "");
   return args;
 }
 

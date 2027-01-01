@@ -263,6 +263,69 @@ fn init_host_rust_builds_a_crate_tear_runs() {
     );
     assert_eq!(passing["testId"], "counter", "{passing}");
     assert_eq!(passing["passed"], 2, "{passing}");
+
+    // Verify TEAR_CHANNEL_ADDR transport (used on Windows where stdin is null)
+    // and ensure connection failures surface as a non-zero exit status.
+    let host_target = dest.join("target");
+    let build = Command::new("cargo")
+        .args(["build", "--manifest-path", manifest.to_str().unwrap()])
+        .env("CARGO_TARGET_DIR", &host_target)
+        .env("RUSTFLAGS", "-D warnings")
+        .output()
+        .expect("build scaffolded host with -D warnings");
+    assert!(build.status.success(), "{}", said(&build));
+    let bin = host_target
+        .join("debug")
+        .join(format!("rust-counter-host{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        bin.is_file(),
+        "expected built host binary at {}",
+        bin.display()
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut child = Command::new(&bin)
+        .env_remove("TEAR_CHANNEL_FDS")
+        .env("TEAR_CHANNEL_ADDR", addr.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn scaffolded host with TEAR_CHANNEL_ADDR");
+    let (mut conn, _) = listener
+        .accept()
+        .expect("host connects to TEAR_CHANNEL_ADDR");
+    use std::io::{BufRead, BufReader, Write};
+    conn.write_all(b"{\"v\":4,\"id\":1,\"op\":\"describe\"}\n")
+        .expect("send describe");
+    conn.flush().unwrap();
+    let mut reply_line = String::new();
+    BufReader::new(&conn)
+        .read_line(&mut reply_line)
+        .expect("read describe reply");
+    assert!(
+        reply_line.contains("\"counter\""),
+        "expected describe reply over TEAR_CHANNEL_ADDR, got: {reply_line:?}"
+    );
+    drop(conn);
+    let status = child.wait().expect("wait for host after channel close");
+    assert!(status.success(), "expected clean exit on EOF, got {status}");
+
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let failed = Command::new(&bin)
+        .env_remove("TEAR_CHANNEL_FDS")
+        .env("TEAR_CHANNEL_ADDR", dead_addr.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn scaffolded host with unreachable TEAR_CHANNEL_ADDR");
+    assert!(
+        !failed.status.success(),
+        "expected non-zero exit when TEAR_CHANNEL_ADDR refuses connection: {}",
+        said(&failed)
+    );
 }
 
 // `tear init` takes a directory name that starts with a digit, and `test` or `build` is a valid

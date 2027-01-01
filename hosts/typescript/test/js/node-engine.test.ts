@@ -314,7 +314,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
         `
           import { createHash } from "node:crypto";
           import { createServer } from "node:net";
-          import { logFailure } from ${JSON.stringify(pathToFileURL(join(FIX, "ws-failure.ts")).href)};
+          import { closeConnecting, logFailure } from ${JSON.stringify(pathToFileURL(join(FIX, "ws-failure.ts")).href)};
           const log = [];
           const server = createServer((sock) => {
             sock.on("error", () => {});
@@ -335,8 +335,10 @@ describe("a js({ engine: \"node\" }) host process", () => {
           const listen = () => new Promise((done) => server.listen(0, "127.0.0.1", () => done("ws://127.0.0.1:" + server.address().port)));
           const run = (what, socket) => new Promise((done) => {
             logFailure(what, socket, log);
-            socket.addEventListener("close", done);
-            if (what === "closed") socket.close();
+            if (what === "closed") {
+              closeConnecting(what, socket, log);
+              setImmediate(done);
+            } else socket.addEventListener("close", done);
           });
           const url = await listen();
           for (const what of ["response", "cut", "lost", "closed"]) await run(what, new WebSocket(url + "/" + what));
@@ -386,6 +388,8 @@ describe("a js({ engine: \"node\" }) host process", () => {
         ],
         ...(what === "lost" ? [[what, "onclose", first]] : []),
         [what, 1006, "", false, listener],
+        // Node gives both events inside close(), and ends at CLOSING.
+        ...(what === "closed" ? [[what, "closed", 2], [what, "microtask", 2], [what, "immediate", 2]] : []),
       ]);
     }
     okay(await h.close());

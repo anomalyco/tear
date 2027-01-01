@@ -310,13 +310,15 @@ describe("the client WebSocket", () => {
           log.push([e instanceof ErrorEvent, message, error instanceof TypeError, (error as Error).message, "cause" in (error as Error), socket.readyState]);
         };
         socket.onclose = (e) => log.push([e.code, e.reason, e.wasClean]);
-        if (messages.length === 0) socket.close();
+        if (messages.length > 0) return;
+        socket.close();
+        log.push(["closed", socket.readyState]);
       };
       const h = track(drive(js<null, null>({ engine: "node", runtime: builtins(), start: () => null, act }), "client"));
       ok(await h.open());
       ok(await h.act(null));
       for (const m of messages) ok(await h.deliver({ conn: "client/0", from: "server", to: "client", ...m } as Message));
-      expect(log).toEqual([[true, "", true, "", false, CLOSED], [1006, "", false]]);
+      expect(log).toEqual([[true, "", true, "", false, CLOSED], [1006, "", false], ...(messages.length === 0 ? [["closed", CLOSING]] : [])]);
     });
   }
 

@@ -19,6 +19,7 @@ use crate::tape_walk::{draw_choice_at, draw_step_frame, stale_choice, DrawCursor
 use crate::test::{action_label, action_tag, failure_info, route_of, Name, ReplyPart};
 use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tear_pbt_core::{derive_subseed, SplitMix64};
 use tear_protocol::{
@@ -99,6 +100,14 @@ struct NodeStream {
     log: StepLog,
 }
 
+/// The typed value lives in the snapshot map passed from step to step.
+/// Encode it on the first world that needs it: the driver can fail to open
+/// before seeing even the boot check.
+struct Observation {
+    at: u64,
+    raw: OnceCell<Option<Box<RawValue>>>,
+}
+
 /// One fake-service call the engine has seen and can address by id.
 struct OpenCallState {
     id: String,
@@ -135,7 +144,7 @@ pub(crate) struct Trial<'a> {
     streams: BTreeMap<String, NodeStream>,
     recorded: Option<StepFrame>,
     touched: BTreeSet<String>,
-    observed: BTreeMap<String, (Value, u64)>,
+    observed: BTreeMap<String, Observation>,
     calls: Vec<OpenCallState>,
     next_call: BTreeMap<String, u64>,
     pending: BTreeMap<u64, PendingSend>,
@@ -539,17 +548,17 @@ impl<'a> Trial<'a> {
 
     /// Observes every node (skipping one that ran no turn and saw no clock move since it was
     /// last observed): the snapshots keyed by node.
-    async fn observe(&mut self) -> Result<Map<String, Value>, Fail> {
+    async fn observe(&mut self, previous: &Map<String, Value>) -> Result<Map<String, Value>, Fail> {
         let mut snap = Map::new();
         let nodes: Vec<String> = self.fabric.nodes().iter().map(|n| n.name.clone()).collect();
         for node in nodes {
             let now = self.fabric.now;
-            if !self.touched.contains(&node) {
-                if let Some((v, at)) = self.observed.get(&node) {
-                    if *at == now {
-                        snap.insert(node, v.clone());
-                        continue;
-                    }
+            if !self.touched.contains(&node)
+                && self.observed.get(&node).is_some_and(|o| o.at == now)
+            {
+                if let Some(value) = previous.get(&node) {
+                    snap.insert(node, value.clone());
+                    continue;
                 }
             }
             let reply = self
@@ -578,9 +587,14 @@ impl<'a> Trial<'a> {
                     node,
                 }));
             }
-            let v = reply.result.unwrap_or(Value::Null);
-            self.observed.insert(node.clone(), (v.clone(), now));
-            snap.insert(node, v);
+            self.observed.insert(
+                node.clone(),
+                Observation {
+                    at: now,
+                    raw: OnceCell::new(),
+                },
+            );
+            snap.insert(node, reply.result.unwrap_or(Value::Null));
         }
         self.touched.clear();
         Ok(snap)
@@ -594,12 +608,14 @@ impl<'a> Trial<'a> {
     }
 
     fn world(&self, step: usize, snapshots: &Map<String, Value>, events: &[Event]) -> World {
-        let snapshots = snapshots
+        let snapshots = self
+            .observed
             .iter()
-            .filter_map(|(node, value)| {
-                serde_json::value::to_raw_value(value)
-                    .ok()
-                    .map(|raw| (node.clone(), raw))
+            .filter_map(|(node, observation)| {
+                let raw = observation
+                    .raw
+                    .get_or_init(|| serde_json::value::to_raw_value(snapshots.get(node)?).ok());
+                raw.clone().map(|raw| (node.clone(), raw))
             })
             .collect();
         World {
@@ -910,7 +926,7 @@ impl<'a> Trial<'a> {
             }
         }
         self.settle().await?;
-        let snapshots = self.observe().await?;
+        let snapshots = self.observe(snapshots).await?;
         self.last_snapshot = Some(Value::Object(snapshots.clone()));
         let world = self.world(index + 1, &snapshots, &self.events);
         let completions = std::mem::take(&mut self.completions);
@@ -987,7 +1003,8 @@ impl<'a> Trial<'a> {
             route,
             reply,
             state,
-            snapshot: Some(Value::Object(snapshots.clone())),
+            // The check succeeded, so the step can take the snapshot kept for a failure.
+            snapshot: self.last_snapshot.take(),
             events: std::mem::take(&mut self.events),
             failures: std::mem::take(&mut self.step_failures),
             streams: frame.streams.clone(),
@@ -1639,7 +1656,7 @@ impl<'a> Trial<'a> {
         }
         self.switch.begin(None);
         self.settle().await?;
-        let snapshots = self.observe().await?;
+        let snapshots = self.observe(&Map::new()).await?;
         self.last_snapshot = Some(Value::Object(snapshots.clone()));
         let opened = self
             .ask_driver(

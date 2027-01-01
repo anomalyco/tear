@@ -417,7 +417,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     let n = 0;
     for (const c of this.clientConns.values()) if (c.state === "streaming") n++;
     for (const s of this.serverConns.values()) if (s.state === "streaming") n++;
-    for (const w of this.wsClients.values()) if (w.readyState === 1 || w.readyState === 2) n++;
+    for (const w of this.wsClients.values()) if (w.readyState !== 0 && !w.closed) n++;
     for (const w of this.wsServers.values()) if (!w.closed) n++;
     return n;
   }

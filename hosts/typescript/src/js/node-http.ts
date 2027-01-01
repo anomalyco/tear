@@ -283,6 +283,8 @@ export class TearClientRequest extends EventEmitter {
   readonly reusedSocket = false;
   aborted = false;
   destroyed = false;
+  /** Stays `true` after the end or a destroy, as in node:http. `Stream.prototype.pipe` skips chunks without it. */
+  writable = true;
   writableEnded = false;
   finished = false;
   headersSent = false;
@@ -557,6 +559,8 @@ export class TearServerResponse extends EventEmitter {
   statusCode = 200;
   statusMessage = "";
   headersSent = false;
+  /** Always `true`, as {@link TearClientRequest.writable}. */
+  writable = true;
   writableEnded = false;
   finished = false;
   destroyed = false;

@@ -1214,6 +1214,58 @@ fn det_exec_supports_timer_mode_flag_and_standalone_timers() {
     }
 }
 
+/// Bun gets its JSC flags under any name: a `bun-1.4.5` symlink or a script that execs it.
+#[cfg(unix)]
+#[test]
+fn det_exec_sets_buns_jsc_flags_whatever_the_program_is_called() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let bun = std::env::var("TEAR_BUN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "bun".to_owned());
+    let found = Command::new(&bun)
+        .args(["-p", "process.execPath"])
+        .output()
+        .expect("run bun");
+    let real = String::from_utf8(found.stdout).expect("utf8 path");
+    let real = real.trim();
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plain = dir.path().join("bun");
+    let versioned = dir.path().join("bun-1.4.5");
+    let script = dir.path().join("bun-wrapper");
+    symlink(real, &plain).expect("symlink bun");
+    symlink(real, &versioned).expect("symlink bun-1.4.5");
+    std::fs::write(&script, format!("#!/bin/sh\nexec '{real}' \"$@\"\n")).expect("write wrapper");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let flags = |program: &std::path::Path| -> Value {
+        let out = Command::new(tear_bin())
+            .args(["det", "exec", "--no-namespaces", "--seed", "7", "--"])
+            .arg(program)
+            .args([
+                "-e",
+                "console.log(JSON.stringify(Object.fromEntries(Object.entries(process.env)\
+                 .filter(([k]) => /^BUN_(JSC|GC)_/.test(k)))))",
+            ])
+            .output()
+            .expect("run det exec");
+        assert!(
+            out.status.success(),
+            "{program:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse json")
+    };
+
+    let expected = flags(&plain);
+    assert_eq!(expected["BUN_JSC_enableConcurrentJIT"], "0", "{expected}");
+    assert_eq!(expected["BUN_JSC_forcedWeakRandomSeed"], "7", "{expected}");
+    assert_eq!(flags(&versioned), expected);
+    assert_eq!(flags(&script), expected);
+}
+
 #[test]
 fn det_exec_existing_shm_timer_mode_is_page_backed() {
     let dir = tempfile::tempdir().expect("tempdir");

@@ -3,6 +3,7 @@ export function logSubclass(url: string, log: unknown[]): WebSocket {
   // An app's wrapper, there before the first subclass socket.
   const { get, set, ...rest } = Object.getOwnPropertyDescriptor(WebSocket.prototype, "binaryType")!;
   Object.defineProperty(WebSocket.prototype, "binaryType", { ...rest, get() { return get!.call(this); }, set(type) { set!.call(this, type); } });
+  Object.defineProperty(WebSocket.prototype, "protocol", { enumerable: false });
   class Sub extends WebSocket {
     sent = 0;
     closed = "the app's"; // tear's socket has a `closed` too
@@ -25,6 +26,7 @@ export function logSubclass(url: string, log: unknown[]): WebSocket {
   const s = new Sub(url);
   log.push([s instanceof Sub, s instanceof WebSocket, Object.getPrototypeOf(s) === Sub.prototype, s.constructor === Sub]);
   log.push([s.readyState, s.url === `${url}#sub`, s.closed, s.deliver(), Object.keys(s).sort()]);
+  log.push(["protocol", Object.getOwnPropertyDescriptor(WebSocket.prototype, "protocol")!.enumerable]);
   s.addEventListener("open", (ev) => log.push(["open", ev.target === s, s.readyState]));
   s.onopen = function (ev) {
     s.binaryType = "arraybuffer";
@@ -43,6 +45,7 @@ export function logSubclass(url: string, log: unknown[]): WebSocket {
 export const SUBCLASS_LOG = [
   [true, true, true, true],
   [0, true, "the app's", "the app's", ["closed", "onclose", "sent"]],
+  ["protocol", false],
   ["open", true, 1],
   ["onopen", true, true, "arraybuffer", 1],
   ["message", "sub hi"],

@@ -4,6 +4,7 @@
  * is the reference for the tear run's event order and errors.
  */
 import { getEventListeners } from "node:events";
+import { Readable, Stream, pipeline } from "node:stream";
 
 const mode = process.argv[2];
 // Loaded only when this file runs as a process: the test imports it for the table, and node:http
@@ -30,6 +31,13 @@ interface Scenario {
   onResponse?: (res: any, req: any, c: Ctx, s: State) => void;
 }
 
+/** Pipes `text` through an old-style stream, as form-data does. */
+const pipeOld = (text: string, into: any) => {
+  const old = new Stream();
+  old.pipe(into);
+  old.emit("data", text);
+  old.emit("end");
+};
 const boom = (code = "CUSTOM") => Object.assign(new Error("boom"), { code });
 const destroyInAborted = (res: any, c: Ctx) => res.once("aborted", () => (c.mark(`destroyed=${res.destroyed}`), res.destroy()));
 const destroyOnTimeout = (req: any) => req.on("timeout", () => req.destroy());
@@ -120,6 +128,9 @@ export const SCENARIOS: Record<string, Scenario> = {
       c.after(1300, () => req.end("c"));
     },
   },
+  "old-style-stream-pipe": { route: "/old", noEnd: true, opts: { method: "POST" }, setup: (req) => pipeOld("a", req) },
+  "readable-pipe": { route: "/old", noEnd: true, opts: { method: "POST" }, setup: (req) => Readable.from(["a"]).pipe(req) },
+  "pipeline": { route: "/old", noEnd: true, opts: { method: "POST" }, setup: (req, c) => pipeline(Readable.from(["a"]), req, (err) => c.mark(`pipeline(${err})`)) },
   "timeout-two-pauses": { route: "/pauses", opts: { timeout: 500 } },
   "setTimeout-after-timeout": { route: "/slow", ms: 1800, opts: { timeout: 500 }, setup: (req) => req.once("timeout", () => req.setTimeout(500)) },
   "timeout-too-long": { route: "/slow", ms: 1300, opts: { timeout: 2 ** 31 } },
@@ -162,6 +173,9 @@ function handler(slog: (id: string, ev: string) => void): (req: any, res: any) =
     else if (route === "/hold") res.writeHead(200, { "content-type": "text/plain" }).write("a");
     else if (route === "/buffered") {
       req.resume().on("end", () => res.end("ok"));
+    } else if (route === "/old") {
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c)).on("end", () => pipeOld(`got ${body}`, res));
     } else if (route === "/pauses") {
       res.writeHead(200, { "content-type": "text/plain" }).write("a");
       setTimeout(() => res.write("b"), 900);

@@ -288,14 +288,17 @@ export function uninstallHooks(holder: object): void {
   s.net = null;
   const saved = s.saved ?? [];
   s.saved = null;
-  for (let i = saved.length - 1; i >= 0; i--) restore(saved[i]!);
-  syncBuiltinESMExports();
-  s.appFds.clear();
-  clearVirtualFsWatchers();
-  clearPinnedWeakRefs();
-  clearVirtualAtomicsWaiters();
-  restoreShmEnv();
-  setDeterministicRuntimeActive(false);
+  try {
+    restoreAll(saved);
+  } finally {
+    syncBuiltinESMExports();
+    s.appFds.clear();
+    clearVirtualFsWatchers();
+    clearPinnedWeakRefs();
+    clearVirtualAtomicsWaiters();
+    restoreShmEnv();
+    setDeterministicRuntimeActive(false);
+  }
 }
 
 /** Whether any holder has the wrappers installed. */
@@ -724,6 +727,19 @@ function restore({ target, key, descriptor }: Saved): void {
   } catch {
     (target as Record<PropertyKey, unknown>)[key] = descriptor?.value;
   }
+}
+
+/** Restores every entry, last first, then throws the first failure: what an app froze mustn't leave the rest hooked. */
+function restoreAll(saved: readonly Saved[]): void {
+  let failure: unknown;
+  for (let i = saved.length - 1; i >= 0; i--) {
+    try {
+      restore(saved[i]!);
+    } catch (err) {
+      failure ??= err;
+    }
+  }
+  if (failure !== undefined) throw failure;
 }
 
 const msOf = (ns: bigint) => Number(ns / 1_000_000n);
@@ -1950,7 +1966,9 @@ function install(s: HookState): Saved[] {
       throw escapeOn(c!, "unhooked-traffic", `new WebSocket(${asked.url})`);
     } as unknown as typeof WebSocket;
     const { proto, routeAccessors } = socketPrototype(RawWebSocket.prototype, SOCKET_KEYS, inBandSocket);
-    set(proto, "constructor", TearWebSocket);
+    // `proto` inherits its `constructor`, set on the native one below: an app may freeze `proto`, for good.
+    // One the app gives it goes with the trial.
+    saved.push({ target: proto, key: "constructor", descriptor: undefined });
     Object.defineProperty(TearWebSocket, "prototype", { value: proto, writable: false });
     // Node knows an EventTarget by a static of its class, which a subclass inherits through this one.
     Object.setPrototypeOf(TearWebSocket, EventTarget);
@@ -3341,9 +3359,10 @@ function socketPrototype(native: object, keys: readonly string[], inBand: (self:
         slot.get = routed.get!;
         slot.set = routed.set;
         // Without the forwarder, which is slow on Node once `slot` has changed. Not over what an app or a
-        // spy put there, and a frozen `proto` keeps the forwarder.
+        // spy put there, and a frozen `proto` keeps the forwarder. Only `get` and `set`: an app may have
+        // changed `enumerable`.
         const now = Object.getOwnPropertyDescriptor(proto, key);
-        if (now?.get === forward.get && now?.set === forward.set) Reflect.defineProperty(proto, key, routed);
+        if (now?.get === forward.get && now?.set === forward.set) Reflect.defineProperty(proto, key, { get: routed.get, set: routed.set });
       });
     }
   }
@@ -5074,6 +5093,6 @@ export function attachRealm(realmGlobal: Record<string, unknown>): () => void {
   return () => {
     if (detached) return;
     detached = true;
-    for (let i = saved.length - 1; i >= 0; i--) restore(saved[i]!);
+    restoreAll(saved);
   };
 }
