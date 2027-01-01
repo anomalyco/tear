@@ -152,6 +152,9 @@ pub fn collect_artifacts(dir: &Path, hosts: &[String]) -> Vec<Value> {
                 m.insert("host".to_owned(), json!(h));
                 m.insert("path".to_owned(), json!(path));
                 if e["kind"] == FRAME_SERIES {
+                    if !e["meta"].is_null() && !e["meta"].is_object() {
+                        continue;
+                    }
                     let frames = read_frames(dir, &path).len();
                     e["meta"]["frames"] = json!(frames);
                 }
@@ -820,6 +823,12 @@ pub fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("manifest.json"), text + "\n")
         .map_err(|e| format!("{}: {e}", dir.join("manifest.json").display()))?;
+    std::fs::write(dir.join("index.html"), player_html(dir, manifest)?)
+        .map_err(|e| format!("{}: {e}", dir.join("index.html").display()))
+}
+
+/// The same player for recordings written to disk and frames supplied after the run.
+pub(crate) fn player_html(dir: &Path, manifest: &Value) -> Result<String, String> {
     let frames: serde_json::Map<String, Value> = series(dir, manifest, None)
         .into_iter()
         .filter_map(|(a, frames)| {
@@ -831,11 +840,7 @@ pub fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), String> {
         .collect();
     let data = json!({ "manifest": manifest, "frames": frames });
     let embedded = script_json(&data)?;
-    std::fs::write(
-        dir.join("index.html"),
-        VIEWER.replacen(DATA_SLOT, &embedded, 1),
-    )
-    .map_err(|e| format!("{}: {e}", dir.join("index.html").display()))
+    Ok(VIEWER.replacen(DATA_SLOT, &embedded, 1))
 }
 
 /// v as JSON safe inside an HTML script: no < at all (</script>, <!--, <script), and no line

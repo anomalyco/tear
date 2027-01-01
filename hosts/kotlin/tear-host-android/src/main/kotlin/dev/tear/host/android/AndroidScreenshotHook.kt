@@ -21,7 +21,9 @@ import java.io.FileOutputStream
  * this process shares that filesystem. A device dialing in over `--listen` doesn't: `adb reverse`
  * forwards the socket, not files. The hook then writes nothing and returns null, and
  * [unavailable] names the directory it couldn't create, so a person can see why the recording
- * has no frames. Copying a device's recording to tear is still to come.
+ * has no frames. To record on a device, give the hook a copy of the recording context with
+ * a device-local directory. After the run, copy that directory to the recording's `host/`
+ * before starting `tear view` (see the mobile guide).
  *
  * [capture] is safe to call from any thread; the writer serializes the index.
  */

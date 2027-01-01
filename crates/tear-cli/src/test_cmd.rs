@@ -1105,7 +1105,10 @@ fn prepared_recording(dir: &Path) -> CliResult<PathBuf> {
 /// Stamps the trial's steps with its frames' clock: the first frame is the epoch, and step i
 /// runs from frame i's time to frame i+1's (or the last frame's). A single-host trial reports no
 /// clock of its own, so the host's frames are its clock. Returns how many frames the trial kept.
-fn stamp_steps(manifest: &mut Value, series: &[(Value, Vec<crate::recording::Frame>)]) -> usize {
+pub(crate) fn stamp_steps(
+    manifest: &mut Value,
+    series: &[(Value, Vec<crate::recording::Frame>)],
+) -> usize {
     let frames: usize = series.iter().map(|(_, frames)| frames.len()).sum();
     let Some(first_series) = series.first().map(|(_, frames)| frames) else {
         return frames;

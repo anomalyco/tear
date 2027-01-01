@@ -11,6 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 pub const HELP: &str = "\
 tear view — play a recording (tear test <FILE> --record <DIR>)
@@ -285,7 +286,8 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         return crate::explore_view::run(&opts);
     }
     let o = parse(args, flags)?;
-    let manifest = read_manifest(&o.dir).map_err(CliError::new)?;
+    let mut manifest = read_manifest(&o.dir).map_err(CliError::new)?;
+    let attached = attach_device_frames(&o.dir, &mut manifest);
     if let Some(out) = &o.video {
         return video(&o, &manifest, out);
     }
@@ -304,7 +306,38 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             json: report,
         });
     }
-    serve(&o)
+    let player = attached
+        .then(|| crate::recording::player_html(&o.dir, &manifest))
+        .transpose()
+        .map_err(CliError::new)?;
+    serve(&o, player.map(Arc::from))
+}
+
+// A dialed-in phone may only get its files back to the runner after tear has
+// written the manifest and embedded it in index.html. Keep both originals intact.
+fn attach_device_frames(dir: &Path, manifest: &mut Value) -> bool {
+    use crate::recording::{collect_artifacts, FRAME_SERIES, SINGLE_HOST};
+
+    if manifest["version"] != crate::recording::MANIFEST_VERSION
+        || !manifest["system"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("--listen "))
+        || manifest["hosts"] != json!([SINGLE_HOST])
+        || !manifest["artifacts"].as_array().is_some_and(Vec::is_empty)
+    {
+        return false;
+    }
+    let mut artifacts = collect_artifacts(dir, &[SINGLE_HOST.to_owned()]);
+    artifacts.retain(|a| {
+        a["kind"] == FRAME_SERIES && a["meta"]["frames"].as_u64().is_some_and(|n| n > 0)
+    });
+    if artifacts.is_empty() {
+        return false;
+    }
+    manifest["artifacts"] = Value::Array(artifacts);
+    let frames = series(dir, manifest, None);
+    crate::test_cmd::stamp_steps(manifest, &frames);
+    true
 }
 
 /// A recording's summary, for people and agents.
@@ -416,7 +449,7 @@ fn info_human(r: &Value) -> String {
 
 // ---- serving the player ----
 
-fn serve(o: &ViewOpts) -> CliResult<Outcome> {
+fn serve(o: &ViewOpts, player: Option<Arc<str>>) -> CliResult<Outcome> {
     let dir = std::fs::canonicalize(&o.dir)
         .map_err(|e| CliError::new(format!("{}: {e}", o.dir.display())))?;
     if !dir.join("index.html").is_file() {
@@ -447,8 +480,9 @@ fn serve(o: &ViewOpts) -> CliResult<Outcome> {
     }
     for stream in listener.incoming().flatten() {
         let dir = dir.clone();
+        let player = player.clone();
         std::thread::spawn(move || {
-            let _ = answer(stream, &dir);
+            let _ = answer(stream, &dir, player.as_deref());
         });
     }
     Ok(Outcome::Passthrough {
@@ -476,7 +510,7 @@ pub(crate) fn open_browser(url: &str) {
     }
 }
 
-fn answer(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, dir: &Path, player: Option<&str>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
     reader.read_line(&mut line)?;
@@ -518,6 +552,15 @@ fn answer(mut stream: TcpStream, dir: &Path) -> std::io::Result<()> {
             "404 Not Found",
             "text/plain",
             b"not found\n",
+            head,
+        );
+    }
+    if let ("index.html", Some(html)) = (rel, player) {
+        return respond(
+            &mut stream,
+            "200 OK",
+            content_type(rel),
+            html.as_bytes(),
             head,
         );
     }
@@ -922,6 +965,69 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_copied_after_a_listen_run_reach_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = json!({
+            "version": 1, "testId": "counter", "system": "--listen 127.0.0.1:9000",
+            "hosts": ["host"], "epochNs": "0", "clock": false,
+            "steps": [{"index": 0}], "artifacts": []
+        });
+        crate::recording::write_manifest(root, &manifest).unwrap();
+        let html = std::fs::read(root.join("index.html")).unwrap();
+        let summary = || {
+            let args = [root.to_string_lossy().into_owned(), "--info".to_owned()];
+            let Outcome::Result { json, .. } = command(&args, &GlobalFlags::default()).unwrap()
+            else {
+                panic!("expected a summary");
+            };
+            json
+        };
+        assert_eq!(summary()["frameCount"], 0);
+        let host = root.join("host");
+        std::fs::create_dir_all(host.join("frames")).unwrap();
+        let entry = json!({"kind":"frame-series", "node":"host", "path":"frames.jsonl"});
+        std::fs::write(host.join("artifacts.json"), json!([entry]).to_string()).unwrap();
+        std::fs::write(
+            host.join("frames.jsonl"),
+            concat!(
+                "{\"seq\":0,\"tNs\":\"42\",\"file\":\"frames/0000.png\"}\n",
+                "{\"seq\":1,\"tNs\":\"600000042\",\"file\":\"frames/0001.png\"}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(summary()["frameCount"], 0);
+        for name in ["0000.png", "0001.png"] {
+            std::fs::write(host.join("frames").join(name), "png").unwrap();
+        }
+        let result = summary();
+        assert_eq!(result["frameCount"], 2);
+        assert_eq!(result["stepList"][0]["tStartNs"], "42");
+        assert_eq!(result["stepList"][0]["tEndNs"], "600000042");
+        assert_eq!(result["artifacts"][0]["path"], "host/frames.jsonl");
+
+        let mut preview = manifest.clone();
+        assert!(attach_device_frames(root, &mut preview));
+        let player = crate::recording::player_html(root, &preview).unwrap();
+        assert!(player.contains("host/frames/0001.png"));
+        assert!(!attach_device_frames(root, &mut preview));
+        let mut local = manifest.clone();
+        local["system"] = json!("counter.tear.ts");
+        assert!(!attach_device_frames(root, &mut local));
+        let mut other_version = manifest.clone();
+        other_version["version"] = json!(99);
+        assert!(!attach_device_frames(root, &mut other_version));
+        std::fs::write(
+            host.join("artifacts.json"),
+            r#"[{"kind":"frame-series","path":"frames.jsonl","meta":false}]"#,
+        )
+        .unwrap();
+        assert_eq!(summary()["frameCount"], 0);
+        assert_eq!(read_manifest(root).unwrap(), manifest);
+        assert_eq!(std::fs::read(root.join("index.html")).unwrap(), html);
+    }
 
     #[test]
     fn a_badge_is_a_png_of_its_text() {

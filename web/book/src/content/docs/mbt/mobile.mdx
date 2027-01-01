@@ -240,9 +240,52 @@ The bridge is [AutoCloseable](https://developer.android.com/reference/java/lang/
 
 A host that doesn't drive Compose reports real looper time and refuses to be advanced: an app on the real main looper fails `no-quiet` rather than pretending to be virtual. `AndroidScreenshotHook` writes a PNG, a `frames.jsonl` line stamped with the trial clock, and the `artifacts.json` entry that declares the series per recorded step under the trial's `recordDir` when `--record` is on, so `tear view` shows frames beside the trial's steps whenever that directory is on tear's own filesystem (see below).
 
+### Copy Android screenshots
+
+For a single Android host, start `tear test --listen 127.0.0.1:9000 --record ./rec` on the runner.
+Use the port and token as above. In your instrumentation test, choose a fresh directory under the
+target app's [external files directory](https://developer.android.com/training/data-storage/app-specific)
+for the recorded trial. The host's original `recordDir` names a path on the runner.
+Give only the screenshot hook a copy of the context with a local path, keeping the trial's clock:
+
+```kotlin
+import android.content.Context
+import android.util.Log
+import dev.tear.host.HostCtx
+import dev.tear.host.android.AndroidScreenshotHook
+import java.io.File
+
+fun screenshots(ctx: HostCtx, app: Context): AndroidScreenshotHook {
+    if (ctx.recordDir.isNullOrBlank()) return AndroidScreenshotHook(ctx)
+    val dir = File(checkNotNull(app.getExternalFilesDir(null)), "tear-run-1")
+    check(dir.mkdir()) { "Choose a fresh recording directory: $dir" }
+    Log.i("tear", "Screenshots: ${dir.absolutePath}")
+    return AndroidScreenshotHook(ctx.copy(recordDir = dir.absolutePath))
+}
+```
+
+Create the hook once per trial. Capture frame 0 at boot, then one frame after each step.
+Change `tear-run-1` for each recording. Keep the app installed until the copy finishes.
+For example, run the installed test with `adb shell am instrument` so a build task doesn't
+uninstall the app and discard its files before you can copy them.
+
+After the run, use the path logged by that trial on a device where
+[`adb pull`](https://developer.android.com/tools/adb) can read the directory:
+
+```sh
+sh examples/android/pull-frames.sh /storage/emulated/0/Android/data/com.example.app/files/tear-run-1 ./rec
+tear view ./rec --info
+tear view ./rec
+```
+
+The script copies the whole directory into `rec/host` and refuses to replace an existing one.
+For a single-host `--listen` recording with an empty artifact list, `tear view` reads the copied
+series and stamps the steps with the frame times in memory. Restart the viewer after copying.
+The original `manifest.json` and standalone `index.html` still show the run as it was before the copy.
+
 ## What tear sees, and what it doesn't
 
-- **A recording lives on tear's machine.** `recordDir` is a directory tear hands the host and reads back after the host exits, and `adb reverse` forwards the protocol socket, not files. A device or emulator dialing in over `--listen` can't write it, so `AndroidScreenshotHook` records no frames and `unavailable` names the directory it couldn't create: a recorded device trial shows its steps with no frames. Transferring a device's recording is a follow-up.
+- **A recording lives on tear's machine.** `adb reverse` forwards only the protocol socket. Without a local recording directory on the device, `AndroidScreenshotHook` reports an inaccessible path through `unavailable`. To include screenshots, [copy the device's files after the run](#copy-android-screenshots).
 - **The host is inside the app, so the app's log isn't on the channel.** Frames travel on the socket; anything the app prints to stdout, stderr or logcat stays there and can't corrupt a frame. tear keeps the host's stderr with a failure when it started the host itself; a host the platform started writes its own log.
 - **Determinism is the host's, not the device's.** The virtual clock, the task scheduler and the database gates are host-side. A device runs its real threads and its real I/O, so a race that the app's own scheduler reports shrinks and replays; a race in code that ignores the host's clock and scheduler doesn't. There is no native ring 0–2 determinism on a phone, by design.
 - **One host, one test, one connection.** `--listen` serves a single host and a single test; a system's hosts are still started by tear, and components still run in a browser on the machine. A test that needs several apps on a device runs them as one host that composes them.
