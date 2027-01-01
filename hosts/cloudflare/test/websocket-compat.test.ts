@@ -1,6 +1,7 @@
 /**
  * What a WebSocket does by the Worker's compatibility date and flags: `binaryType`'s default, and
- * who answers the peer's close. Every expectation was recorded from workerd 1.20261216.1.
+ * who answers the peer's close. The expectations were recorded from workerd 1.20261216.1, except
+ * that a socket whose connection is lost after the peer's close ends here (`readyState` 3, not 2).
  */
 import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -34,7 +35,7 @@ const dir = mkdtempSync(join(tmpdir(), "tear-cf-ws-compat-"));
 writeFileSync(
   join(dir, "worker.js"),
   `const log = [];
-  function listen(ws) {
+  function listen(ws, ctx) {
     ws.addEventListener("message", async ({ data }) => {
       if (data === "timer") return void setTimeout(() => log.push("timer"), 2000);
       if (data === "arraybuffer" || data === "nonsense") ws.binaryType = data;
@@ -50,6 +51,7 @@ writeFileSync(
       if (e.reason === "lost") setTimeout(() => { log.push("lost:" + ws.readyState); try { ws.send("late"); } catch {} }, 1000);
       if (e.reason === "answer later") setTimeout(() => ws.close(4100, "later"), 1000);
       if (e.reason === "throw") throw new Error("planned");
+      if (e.reason === "abort") (ctx.storage.put("x", 1), ws.close(4100, "mine"), ctx.abort("planned"));
     });
   }
   // ?half=<JSON>: accept()'s allowHalfOpen.
@@ -57,10 +59,10 @@ writeFileSync(
     const value = new URL(url).searchParams.get("half");
     return value === null ? undefined : { allowHalfOpen: value === "undefined" ? undefined : JSON.parse(value) };
   };
-  function serve(options) {
+  function serve(options, ctx) {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept(options);
-    listen(server);
+    listen(server, ctx);
     return new Response(null, { status: 101, webSocket: client });
   }
   export class Room {
@@ -68,7 +70,7 @@ writeFileSync(
     fetch(request) {
       const path = new URL(request.url).pathname;
       if (path === "/object/log") return Response.json(log);
-      if (path === "/object" || path === "/relay") return serve(half(request));
+      if (path === "/object" || path === "/relay") return serve(half(request), this.ctx);
       const [client, server] = Object.values(new WebSocketPair());
       if (path === "/hibernatable") this.ctx.acceptWebSocket(server);
       else {
@@ -295,6 +297,14 @@ test.each(owners)("with a manual reply, a late answer doesn't reach the connecti
   rig.wsSend(ws, "hi");
   await settled();
   expect(rig.frames(ws)).toEqual(["ws-accept", "ws-accept", "hi"]);
+});
+
+test("with a manual reply, an answer that an abort drops with its write still ends the connection", async () => {
+  await boot(REPLY[1]);
+  const ws = await open("/object");
+  rig.wsClose(ws, 4002, "abort");
+  await rig.run();
+  expect(rig.frames(ws)).toEqual(["ws-accept", "close:1006:planned"]);
 });
 
 test("with a manual reply, a lost connection isn't a close to answer", async () => {

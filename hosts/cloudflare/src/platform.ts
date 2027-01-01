@@ -1008,10 +1008,13 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.writes.confirmed = d.writes.issued;
     // Held output is dropped with the writes it waited for; connections it would have opened never existed.
     d.wire.forget(d.held.filter((h) => h.m.kind === "request" || h.m.kind === "ws-open").map((h) => h.m.conn));
-    // A close the object sent that never left: the socket isn't closing after all.
+    // A close the object sent that never left: the socket isn't closing after all. One that's already
+    // gone (the close answered the peer's, or the object opened it) ends here: nothing else tells the peer.
     for (const h of d.held) {
-      const s = h.m.kind === "ws-close" ? d.sockets.get(h.m.conn) : undefined;
+      if (h.m.kind !== "ws-close") continue;
+      const s = d.sockets.get(h.m.conn);
       if (s !== undefined) s.closing = undefined;
+      else t.out.push({ ...h.m, code: 1006, reason });
     }
     d.held = [];
     // A close the peer began while webSocketClose ran still gets its answer: the handler is gone.
