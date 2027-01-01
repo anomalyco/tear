@@ -541,10 +541,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const run = this.options.act;
     if (run === undefined) throw new SystemFailure("defect", `browser(): host ${node} has no act`);
     if (!this.started) throw new SystemFailure("defect", `browser(): node ${node}'s page hasn't finished starting`);
+    const called = Date.now();
     return this.request(async () => {
       await this.advance();
       const before = await this.state();
-      const result = await this.finish(node, "act", before, run(this.livePage(), action as Action, this.ctx, this.app as App));
+      const result = await this.finish(node, "act", before, run(this.livePage(), action as Action, this.ctx, this.app as App), called);
       await this.advance();
       await this.frame(`act ${short(action)}`);
       return { kind: "done", result: result === undefined ? null : result };
@@ -557,7 +558,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
    * CacheStorage, and navigations resolve cleanly) and BeginFrame (so Playwright actionability
    * checks such as `page.click` succeed).
    */
-  private async finish<T>(node: string, hook: "start" | "act", before: PageState, work: T | Promise<T>): Promise<T> {
+  private async finish<T>(node: string, hook: "start" | "act", before: PageState, work: T | Promise<T>, called?: number): Promise<T> {
     let from = before.nextConn;
     let fromTimer = before.nextTimerSeq ?? 0;
     let fromRaf = before.nextRafSeq ?? 0;
@@ -638,7 +639,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         }
       }
       // Timers stay held for this frame, as they are for the frames of a slower act.
-      if (!box.failed) await this.releaseHeldTasks();
+      if (!box.failed) await this.releaseHeldTasks(hook, called);
     } finally {
       this.hookRunning = false;
       await this.setCeilingAll(this.virtualMs, false).catch(() => {});
@@ -652,7 +653,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
    * (`DeferRendererTasksAfterInput`). The clock is paused, so draw that frame once the hook ends. It syncs no
    * animations and runs no rAF callbacks: `advance()` does that at the stops where they are due.
    */
-  private async releaseHeldTasks(): Promise<void> {
+  private async releaseHeldTasks(hook: "start" | "act", called?: number): Promise<void> {
     this.hookRunning = false;
     if (beginFrameControlEnabled()) {
       await this.pulsePinned(this.now()).catch(() => {});
@@ -664,7 +665,13 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const frames = Promise.all(Array.from(waiting, (w) =>
         w.evaluate(() => (globalThis as unknown as ShimGlobal).__tearWaitFrame?.()).catch(() => {}).finally(() => waiting.delete(w)),
       ));
+      // tear's own call timeout ends an act without naming a cause, so this ends before it, counted from when tear called.
+      // An act that took nearly that long still gets 200 ms for its frame, or what is left less 100 ms, but at least 50 ms.
+      const now = Date.now();
+      const since = called ?? now;
+      const until = Math.max(since + STUCK_ADVANCE_MS, now + Math.max(50, Math.min(200, since + 2 * CLOCK_TIMEOUT_MS - 100 - now)));
       while (waiting.size > 0) {
+        if (Date.now() > until) throw new SystemFailure("defect", `browser(): Chromium drew no frame after the ${hook} hook`);
         await this.pulsePinned(this.now()).catch(() => {});
         if (waiting.size > 0) await Promise.race([frames, realDelay(8)]);
         // Chromium draws no frame while a view transition's callback runs. `advance()` waits for the page's, not a popup's.

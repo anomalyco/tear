@@ -266,3 +266,123 @@ test("two clicks in one act don't hang it when the first starts a 0 ms timer", a
     await h.close();
   }
 }, 60_000);
+
+// Chromium on macOS draws its own frames. tear gives up on an act after 10 s, and its error doesn't name a cause.
+test.skipIf(process.platform !== "darwin")("an act whose frame never comes fails with an error that says so", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    const began = Date.now();
+    const r = await h.act((page: Page) => {
+      // The limit counts an act's synchronous part too.
+      while (Date.now() < began + 700) {}
+      return page.evaluate("void (globalThis.__tearWaitFrame = () => new Promise(() => {}))");
+    });
+    expect(r.ok ? "ok" : r.error.message).toContain("Chromium drew no frame after the act hook");
+    expect(Date.now() - began).toBeLessThan(10_000);
+  } finally {
+    await h.close();
+  }
+}, 30_000);
+
+test.skipIf(process.platform !== "darwin")("an act that takes almost all of its 10 s still gets its frame", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    ok(await h.act(() => Bun.sleep(9_700)));
+  } finally {
+    await h.close();
+  }
+}, 30_000);
+
+// macOS bounced the page here, and the bounce never ended. On Linux wheel and touch still time out while the act runs (#570).
+describe.skipIf(process.platform !== "darwin")("a wheel turn or touch drag that scrolls nothing", () => {
+  const wheel = (page: Page, deltaY = 40) => page.mouse.wheel(0, deltaY);
+  const tall = "document.body.style.height = '5000px'";
+  const click = (page: Page) => page.click("#post", { timeout: 5_000 });
+  const drag = async (page: Page) => {
+    const cdp = await page.context().newCDPSession(page);
+    const touch = (type: string, ...touchPoints: { x: number; y: number }[]) => cdp.send("Input.dispatchTouchEvent", { type: type as "touchStart", touchPoints });
+    // Sent together: after a pause of 30 ms, Chromium on macOS doesn't answer the next move, with or without the bounce.
+    await Promise.all([touch("touchStart", { x: 100, y: 300 }), ...[280, 240, 200].map((y) => touch("touchMove", { x: 100, y })), touch("touchEnd")]);
+  };
+
+  for (const [name, before, run] of [
+    ["on a page with nothing to scroll", async () => {}, (page) => wheel(page)],
+    ["up at the top of the page", (page) => page.evaluate(tall), async (page) => { await page.mouse.move(100, 100); await wheel(page, -40); }],
+    ["down at the bottom of the page", (page) => page.evaluate(`${tall}; scrollTo(0, 5000)`), async (page) => { await page.mouse.move(100, 100); await wheel(page); }],
+    ["in a frame", (page) => page.evaluate(`new Promise((resolve) => {
+      const frame = document.createElement("iframe");
+      frame.src = "/";
+      frame.onload = () => resolve();
+      document.body.append(frame);
+    })`), async (page) => { await page.hover("iframe"); await wheel(page); }],
+    ["in a popup", (page) => openPopup(page), (page) => wheel(popupOf(page))],
+    ["twice in one act", async () => {}, async (page) => { await wheel(page); await wheel(page); }],
+    ["a touch drag", async () => {}, drag],
+  ] as [name: string, before: (page: Page) => Promise<unknown>, run: (page: Page) => Promise<void>][]) {
+    test(`${name}: the act ends, and the next click works`, async () => {
+      const h = harness(host);
+      await h.open();
+      try {
+        ok(await h.act(before));
+        ok(await h.act(run));
+        ok(await h.act(click));
+        expect(await h.observe<string[]>()).toEqual(["message"]);
+      } finally {
+        await h.close();
+      }
+    }, 30_000);
+  }
+
+  for (const [name, run] of [["a wheel turn", wheel], ["a touch drag", drag]] as [name: string, run: (page: Page) => Promise<void>][]) {
+    test(`a click after ${name} in the same act`, async () => {
+      const h = harness(host);
+      await h.open();
+      try {
+        ok(await h.act(async (page: Page) => { await run(page); await click(page); }));
+        expect(await h.observe<string[]>()).toEqual(["message"]);
+      } finally {
+        await h.close();
+      }
+    }, 30_000);
+  }
+
+  test("in the start hook", async () => {
+    const h = harness(browser<void, null, string[]>({ files, start: (page) => wheel(page), observe }));
+    await h.open();
+    try {
+      expect(await h.observe<string[]>()).toEqual([]);
+    } finally {
+      await h.close();
+    }
+  }, 30_000);
+
+  test("the page's clock and timers don't move", async () => {
+    const seen: unknown[] = [];
+    for (const run of [async () => {}, (page: Page) => wheel(page)]) {
+      const h = harness(host);
+      await h.open();
+      try {
+        ok(await h.act((page: Page) => page.evaluate(`
+          const start = Date.now(), began = performance.now();
+          const at = (name) => log.push([name, Date.now() - start, performance.now() - began].join(" "));
+          for (const ms of [0, 5, 60, 60, 200, 450]) setTimeout(() => { at("timer " + ms); postMessage("x", "*"); }, ms);
+          setInterval(() => at("interval"), 100);
+          requestAnimationFrame(() => at("frame"));
+          void 0`)));
+        let next = ok(await h.act(run)).nextTimerNs;
+        const due: (bigint | null)[] = [next];
+        const end = h.now + 600n * MS;
+        while (next !== null && next <= end) {
+          next = (await h.timers(next)).nextTimerNs;
+          due.push(next);
+        }
+        seen.push([due, await h.observe<string[]>()]);
+      } finally {
+        await h.close();
+      }
+    }
+    expect(seen[1]).toEqual(seen[0]!);
+  }, 30_000);
+});

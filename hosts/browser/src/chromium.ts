@@ -67,6 +67,10 @@ export function chromiumArgs(): string[] {
   if (beginFrameControlEnabled()) {
     args.push("--enable-begin-frame-control", "--run-all-compositor-stages-before-draw");
   }
+  // macOS bounces a page that is scrolled past its edge. Chromium animates that on the clock that tear pauses, so it never
+  // ends, and blocks frames and input. Only this macOS setting turns it off. Its value is an argument of its own: an empty
+  // one means no, and is the only one that Playwright lets through without a "-", which macOS wouldn't read.
+  if (process.platform === "darwin") args.push("-NSScrollViewRubberbanding", "");
   return args;
 }
 
