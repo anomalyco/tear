@@ -2552,6 +2552,55 @@ static __inline int is_in_main_exe(uintptr_t a) {
     return g_exe_lo && a >= g_exe_lo && a < g_exe_hi;
 }
 
+/* The Windows worker-pool gate (TEAR_SINGLE_WORKER=1) parks duplicate CreateThread workers
+ * inside the main executable, which is specific to Bun's Zig ThreadPool. Restrict it to real
+ * Bun runtimes (using PE section / runtime export signatures rather than bare filenames or
+ * export-name prefixes) so inherited TEAR_SINGLE_WORKER=1 never parks threads in native child
+ * tools, wrapper shims named bun.exe, or helpers with bun-* export names. */
+static int is_bun_process(void) {
+    HMODULE m = GetModuleHandleW(NULL);
+    if (!m) return 0;
+
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)m;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0) return 0;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)((const uint8_t *)m + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+
+    size_t img_size = (size_t)nt->OptionalHeader.SizeOfImage;
+    const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        if (memcmp(sec[i].Name, ".bunblt", 7) == 0 && sec[i].Name[7] == '\0') {
+            return 1;
+        }
+    }
+
+    /* Fallback if a Bun build omits .bunblt: require Node-API exports plus a Bun/JSC runtime
+     * marker (never matching Node/V8 or plain native binaries named bun.exe / bun-*.exe). */
+    if (GetProcAddress(m, "napi_module_register") != NULL) {
+        if (GetProcAddress(m, "?scavenge@api@bmalloc@@YAXXZ") != NULL ||
+            GetProcAddress(m, "dumpBtjsTrace") != NULL) {
+            return 1;
+        }
+        if (nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXPORT) {
+            const IMAGE_DATA_DIRECTORY *exp_dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            if (exp_dir->VirtualAddress &&
+                exp_dir->Size >= sizeof(IMAGE_EXPORT_DIRECTORY) &&
+                (size_t)exp_dir->VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) <= img_size) {
+                const IMAGE_EXPORT_DIRECTORY *exp = (const IMAGE_EXPORT_DIRECTORY *)((const uint8_t *)m + exp_dir->VirtualAddress);
+                if (exp->Name && (size_t)exp->Name < img_size) {
+                    const char *ename = (const char *)((const uint8_t *)m + exp->Name);
+                    size_t max_len = img_size - (size_t)exp->Name;
+                    if ((max_len >= 8 && _strnicmp(ename, "bun.exe", 8) == 0) ||
+                        (max_len >= 4 && _strnicmp(ename, "bun-", 4) == 0)) {
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 static volatile LONG g_main_in_iocp = 0;
 static volatile LONG g_pool0_ready = 0;
 static volatile LONG g_pending_new_workers = 0;
@@ -3894,8 +3943,10 @@ static void init(HMODULE self) {
     if (GetProcAddress(GetModuleHandleW(NULL), "RAND_bytes") != NULL) {
         g_group_on[G_OSSL] = 1;
     }
-    g_single_worker = (int)env_u64(L"TEAR_SINGLE_WORKER", 0);
-    if (g_single_worker) g_group_on[G_SW] = 1;
+    if (env_u64(L"TEAR_SINGLE_WORKER", 0) && is_bun_process()) {
+        g_single_worker = 1;
+        g_group_on[G_SW] = 1;
+    }
     g_net_passthrough_ext = (int)env_u64(L"TEAR_NET_PASSTHROUGH_EXT", 0);
     {
         char ossl_m[32];
@@ -3924,6 +3975,7 @@ static void init(HMODULE self) {
         if (env_has(L"TEAR_HOOKS_OFF", g_group_names[g])) g_group_on[g] = 0;
         if (env_has(L"TEAR_HOOKS_ON", g_group_names[g])) g_group_on[g] = 1;
     }
+    if (!g_group_on[G_SW]) g_single_worker = 0;
     if (g_group_on[G_TIMER] && g_timer_mode == TIMER_OFF) g_timer_mode = TIMER_AUTO;
     if (g_group_on[G_HEAP]) init_arena();
     if (g_ncpu && g_group_on[G_SYS]) set_peb_ncpu(g_ncpu);

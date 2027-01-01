@@ -297,7 +297,7 @@ impl DetEnv {
             EngineKind::Bun => {
                 // Other programs read this one too, so it stays with a detected Bun.
                 env.push(("DO_NOT_TRACK".into(), "1".into()));
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
                 if cfg.enable_preload {
                     env.push(("TEAR_SINGLE_WORKER".into(), "1".into()));
                 }
@@ -767,6 +767,39 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout),
                 "42",
                 "no-SHM DetEnv seed handling must stay unchanged"
+            );
+        }
+    }
+
+    #[test]
+    fn det_env_sets_single_worker_for_bun_with_preload_on_macos_and_windows() {
+        let bun_preload = DetEnv::build(&DetConfig::for_engine(EngineKind::Bun, 7), None);
+        let has_sw = bun_preload
+            .env
+            .iter()
+            .any(|(k, v)| k == "TEAR_SINGLE_WORKER" && v == "1");
+        assert_eq!(
+            has_sw,
+            cfg!(any(target_os = "macos", target_os = "windows")),
+            "TEAR_SINGLE_WORKER=1 must be set for Bun+preload on macOS and Windows only"
+        );
+
+        let bun_ring2 = DetEnv::build(&DetConfig::ring2_only(EngineKind::Bun, 7), None);
+        assert!(
+            !bun_ring2.env.iter().any(|(k, _)| k == "TEAR_SINGLE_WORKER"),
+            "ring2_only Bun must not emit TEAR_SINGLE_WORKER"
+        );
+
+        for engine in [
+            EngineKind::Node,
+            EngineKind::Rust,
+            EngineKind::Swift,
+            EngineKind::Generic,
+        ] {
+            let det = DetEnv::build(&DetConfig::for_engine(engine, 7), None);
+            assert!(
+                !det.env.iter().any(|(k, _)| k == "TEAR_SINGLE_WORKER"),
+                "{engine:?} must not emit TEAR_SINGLE_WORKER"
             );
         }
     }

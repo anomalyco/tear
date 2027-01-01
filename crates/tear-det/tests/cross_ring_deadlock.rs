@@ -74,10 +74,6 @@ rl.on("line", async (line) => {{
 
     let args = vec!["-e".to_owned(), script];
     let mut cmd = det_env.build_command(program, &args);
-    #[cfg(target_os = "windows")]
-    if engine == EngineKind::Bun {
-        cmd.env("TEAR_SINGLE_WORKER", "1");
-    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

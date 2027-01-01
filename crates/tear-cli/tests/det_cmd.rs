@@ -99,6 +99,26 @@ fn tear_det_env_json_node_and_net_policies() {
     assert_eq!(vt["env"]["TEAR_TIMER_MODE"], "auto");
 }
 
+#[test]
+fn tear_det_env_json_bun_sets_single_worker_on_macos_and_windows() {
+    let out = Command::new(tear_bin())
+        .args(["det", "env", "--engine", "bun", "--seed", "7", "--json"])
+        .output()
+        .expect("run tear det env --engine bun");
+    assert!(
+        out.status.success(),
+        "tear det env --engine bun failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    let env = v["env"].as_object().expect("env object");
+    let single_worker = env.get("TEAR_SINGLE_WORKER").and_then(Value::as_str);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert_eq!(single_worker, Some("1"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    assert_eq!(single_worker, None);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn tear_det_exec_preserves_node_fork_ipc_blocks_external_and_survives_child_exec() {

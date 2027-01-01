@@ -133,10 +133,6 @@ const {{ execFileSync }} = require("node:child_process");
 
     let args = vec!["-e".to_owned(), script];
     let mut cmd = det_env.build_command(program, &args);
-    #[cfg(target_os = "windows")]
-    if engine == EngineKind::Bun {
-        cmd.env("TEAR_SINGLE_WORKER", "1");
-    }
     let out = cmd.output().expect("spawn js probe");
     assert!(
         out.status.success(),
@@ -288,6 +284,192 @@ fn main() {
         r1.contains(r#"["a.txt", "m.txt", "z.txt"]"#),
         "read_dir must be sorted: {r1}"
     );
+}
+
+#[test]
+fn bun_multithreaded_native_child_does_not_hang_and_bun_child_stays_deterministic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("mt_child.rs");
+    let bin = tmp.path().join(if cfg!(windows) {
+        "mt_child.exe"
+    } else {
+        "mt_child"
+    });
+    let shim_dir = tmp.path().join("shim");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    let fake_bun_bin = shim_dir.join(if cfg!(windows) { "bun.exe" } else { "bun" });
+    let helper_src = tmp.path().join("bun_helper.rs");
+    let helper_bin = tmp.path().join(if cfg!(windows) {
+        "bun-helper.exe"
+    } else {
+        "bun-helper"
+    });
+    let mt_source = r#"
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn main() {
+    let done = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let d = Arc::clone(&done);
+        handles.push(thread::spawn(move || {
+            d.fetch_add(1, Ordering::SeqCst);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    println!("WORKERS={}|{now}", done.load(Ordering::SeqCst));
+}
+"#;
+    std::fs::write(&src, mt_source).unwrap();
+    std::fs::write(
+        &helper_src,
+        format!("{mt_source}\n#[no_mangle]\npub extern \"C\" fn helper_version() -> u32 {{ 1 }}\n"),
+    )
+    .unwrap();
+
+    let status = Command::new("rustc")
+        .args(["-O", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .status()
+        .expect("compile mt_child");
+    assert!(status.success(), "rustc failed for mt_child");
+    std::fs::copy(&bin, &fake_bun_bin).expect("copy mt_child as fake bun");
+
+    let mut helper_cmd = Command::new("rustc");
+    helper_cmd
+        .args(["--crate-name", "bun_helper", "-O", "-o"])
+        .arg(&helper_bin)
+        .arg(&helper_src);
+    #[cfg(all(target_os = "windows", target_env = "msvc"))]
+    helper_cmd.args(["-C", "link-arg=/EXPORT:helper_version"]);
+    let helper_status = helper_cmd.status().expect("compile bun-helper");
+    assert!(helper_status.success(), "rustc failed for bun-helper");
+
+    let run_once = || -> String {
+        let work = tempfile::tempdir().unwrap();
+        let shm = TearShm::create_temp(42, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+            .unwrap();
+        let cfg = DetConfig::for_engine(EngineKind::Bun, 42);
+        let det_env = DetEnv::build(&cfg, Some(shm.path()));
+
+        let child_bun_script = r#"
+const fs = require("node:fs");
+const fsp = require("node:fs/promises");
+const path = require("node:path");
+const zlib = require("node:zlib");
+(async () => {
+  const dir = process.argv[1];
+  for (const name of ["z.txt", "a.txt", "m.txt"]) {
+    fs.writeFileSync(path.join(dir, name), "child-" + name.repeat(200));
+  }
+  await fsp.stat(dir);
+  const order = [];
+  await Promise.all([
+    fsp.readFile(path.join(dir, "a.txt"), "utf8").then((v) => order.push("a:" + v.length)),
+    fsp.readFile(path.join(dir, "m.txt"), "utf8").then((v) => order.push("m:" + v.length)),
+    new Promise((res, rej) => zlib.gzip("tear-child-pool".repeat(200), (e, b) => e ? rej(e) : res(order.push("z:" + b.length)))),
+  ]);
+  console.log(JSON.stringify({ now: Date.now(), order }));
+})();
+"#;
+        let script = format!(
+            r#"
+const fs = require("node:fs");
+const path = require("node:path");
+const mtBin = {mt_bin:?};
+const fakeBunBin = {fake_bun_bin:?};
+const helperBin = {helper_bin:?};
+const workDir = {work_dir:?};
+const childBunScript = {child_bun_script:?};
+
+async function runChild(argv, env) {{
+  const proc = Bun.spawn(argv, {{ stdout: "pipe", stderr: "pipe", env }});
+  const [code, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  if (code !== 0) {{
+    throw new Error(`child failed (code=${{code}}): stderr=${{stderr}}`);
+  }}
+  return stdout.trim();
+}}
+
+(async () => {{
+  const inherited = await runChild([mtBin], undefined);
+  const copiedEnv = await runChild([mtBin], {{ ...process.env }});
+  const fakeBun = await runChild([fakeBunBin], undefined);
+  const bunHelper = await runChild([helperBin], undefined);
+  const childDir = path.join(workDir, "bun-child");
+  fs.mkdirSync(childDir, {{ recursive: true }});
+  const bunChild = await runChild([process.execPath, "-e", childBunScript, childDir], undefined);
+  console.log(JSON.stringify({{ inherited, copiedEnv, fakeBun, bunHelper, bunChild: JSON.parse(bunChild) }}));
+}})();
+"#,
+            mt_bin = bin.to_string_lossy(),
+            fake_bun_bin = fake_bun_bin.to_string_lossy(),
+            helper_bin = helper_bin.to_string_lossy(),
+            work_dir = work.path().to_string_lossy(),
+            child_bun_script = child_bun_script,
+        );
+
+        let mut cmd = det_env.build_command("bun", &["-e".to_owned(), script]);
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn bun child probe");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if child.try_wait().expect("try_wait").is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let out = child.wait_with_output().expect("collect timed-out probe");
+                panic!(
+                    "bun child probe timed out after 10s (likely parked non-Bun child thread): stdout={} stderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let out = child.wait_with_output().expect("collect bun child probe");
+        assert!(
+            out.status.success(),
+            "bun child probe failed (status={:?}): stdout={} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    let baseline = run_once();
+    let expected_mt = r#""WORKERS=4|1767225600000000000""#;
+    for key in ["inherited", "copiedEnv", "fakeBun", "bunHelper"] {
+        assert!(
+            baseline.contains(&format!(r#""{key}":{expected_mt}"#)),
+            "{key} child must finish all 4 workers under Ring-1 virtual clock: {baseline}"
+        );
+    }
+    assert!(
+        baseline.contains(r#""bunChild":{"now":1767225600000,"order":"#),
+        "Bun child must run under Ring-1 virtual clock: {baseline}"
+    );
+    for _ in 0..5 {
+        assert_eq!(
+            baseline,
+            run_once(),
+            "Bun -> native & Bun -> Bun child run must stay deterministic"
+        );
+    }
 }
 
 #[test]
