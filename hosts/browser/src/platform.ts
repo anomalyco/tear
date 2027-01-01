@@ -958,6 +958,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.app = undefined;
     this.started = false;
     this.hookRunning = false;
+    this.lastFrame = Promise.resolve();
+    this.waitingInputs = new Set();
     this.nextTimer = null;
     this.topTimer = null;
     this.frameTimers = new Map();

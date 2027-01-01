@@ -410,6 +410,40 @@ describe.skipIf(process.platform === "darwin")("an act that times out while it w
   }, 90_000);
 });
 
+test.skipIf(process.platform === "darwin")("an act that fails while a frame is unanswered doesn't stop the next trial", async () => {
+  const h = harness(host);
+  await h.open();
+  let restore = () => {};
+  try {
+    let frames = 0;
+    let held = false;
+    const r = await h.act(async (page: Page) => {
+      restore = await intercept(page, (method, send) => {
+        if (method !== "HeadlessExperimental.beginFrame") return send();
+        frames += 1;
+        return held ? new Promise(() => {}) : send();
+      });
+      await openPopup(page);
+      // The act draws frames every 100 ms. Between two of them, hold the one that the key press asks for.
+      for (let before = -1; before !== frames; await Bun.sleep(20)) before = frames;
+      held = true;
+      frames = 0;
+      void popupOf(page).keyboard.press("Enter").catch(() => {});
+      while (frames === 0) await Bun.sleep(1);
+      throw new Error("act failed");
+    });
+    expect(r.ok).toBe(false);
+    held = false;
+    await h.close();
+    await h.open();
+    ok(await h.act((page: Page) => page.click("#post")));
+    expect(await h.observe<string[]>()).toEqual(["message"]);
+  } finally {
+    restore();
+    await h.close();
+  }
+}, 60_000);
+
 // On macOS the callback comes first in both acts.
 test.skipIf(process.platform === "darwin")("a view transition's callback comes after a 0 ms timer in a fast and a slow act", async () => {
   const run = async (page: Page) => { await page.click("#timer"); await page.evaluate("document.getElementById('transition').click()"); };
