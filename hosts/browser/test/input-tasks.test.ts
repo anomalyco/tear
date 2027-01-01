@@ -348,6 +348,10 @@ describe.skipIf(process.platform === "darwin")("a popup's 0 ms timer comes befor
     ["after a click in the page", async () => {}],
     ["and a lookup in the popup", (popup) => popup.$("body")],
     ["and a key press in the popup", (popup) => popup.keyboard.press("a")],
+    ["and a key press after history.replaceState", async (popup) => {
+      await popup.evaluate("history.replaceState({}, '', '?edit')");
+      await popup.keyboard.press("a");
+    }],
   ] as [string, (popup: Page) => Promise<unknown>][]) test(name, async () => {
     const run = async (page: Page) => {
       await popupOf(page).evaluate(`

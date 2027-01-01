@@ -488,6 +488,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.pageRef = page;
     const cdp = await context.newCDPSession(page);
     this.cdp = cdp;
+    this.watchDocument(page, cdp);
     this.virtualMs = Number(initialNs / NS_PER_MS);
     this.virtualElapsedMs = 0;
     this.frameTickSeq = 0;
@@ -750,6 +751,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.frames = { ...frameQueue(), last };
   }
 
+  /** Playwright's "framenavigated" also fires for history.replaceState, which keeps the document. */
+  private watchDocument(page: Page, cdp: CDPSession): void {
+    cdp.on("Page.frameNavigated", (e) => { if (e.frame.parentId === undefined) this.documents.set(page, { drawn: false }); });
+  }
+
   private async firstFrame(page: Page): Promise<void> {
     const document = this.documents.get(page);
     if (document === undefined || document.drawn) return;
@@ -783,7 +789,6 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
 
   private watchWindow(page: Page): void {
     this.documents.set(page, { drawn: false });
-    page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) this.documents.set(page, { drawn: false }); });
     const wheel = page.mouse.wheel.bind(page.mouse);
     page.mouse.wheel = (deltaX, deltaY) => {
       const { waiting } = this;
@@ -1251,6 +1256,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private async configurePopupPage(context: PwContext, popup: Page): Promise<void> {
     try {
       const pCdp = await context.newCDPSession(popup);
+      this.watchDocument(popup, pCdp);
       await pCdp.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" }).catch(() => {});
       await pCdp.send("Emulation.setLocaleOverride", { locale: "en-US" }).catch(() => {});
       await pCdp.send("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: 2 }).catch(() => {});
