@@ -156,7 +156,7 @@ export class Wire {
   readonly node: string;
   private readonly origins: ReadonlyArray<readonly [string, string]>;
   private readonly send: (message: Message) => void;
-  private readonly opts: WireOptions;
+  private readonly opts: Omit<WireOptions, "replaces">;
   private readonly outbound = new Map<string, Outbound>();
   /** Outbound WebSockets the peer accepted: the end the caller holds, by connection. */
   private readonly sockets = new Map<string, { to: string; end: TearWebSocket }>();
@@ -176,11 +176,13 @@ export class Wire {
   constructor(opts: WireOptions) {
     this.node = opts.node;
     this.send = opts.send;
-    this.opts = opts;
+    // Not kept: each wire would hold on to all those before it.
+    const { replaces, ...rest } = opts;
+    this.opts = rest;
     // Late messages on the replaced wire's connections may still come: a number used again would name
     // one of them, here or at a peer still closing it.
-    this.nextConn = opts.replaces?.nextConn ?? 1;
-    this.closed = opts.replaces?.closed ?? new Set();
+    this.nextConn = replaces?.nextConn ?? 1;
+    this.closed = replaces?.closed ?? new Set();
     this.origins = Object.entries(opts.urls).flatMap(([name, url]) => {
       try {
         return [[new URL(url).origin, name] as const];
