@@ -501,10 +501,13 @@ function parseResponse(bytes: Buffer): { status: number; headers: Record<string,
   const head = parseHead(bytes.subarray(0, split));
   const body = bytes.subarray(split + 4);
   if (!isChunked(head.headers)) return { ...head, body };
-  const { data, rest, ended } = dechunk(body);
+  const { data, rest, ended, left } = dechunk(body);
   // Nothing follows a whole reply, so what's left is a cut-off chunk or bytes after the last.
-  if (rest.length > 0) {
-    throw new Error(ended ? `${rest.length} bytes after the last chunk` : `response ends inside a chunk (${rest.length} bytes left)`);
+  if (ended && rest.length > 0) {
+    throw new Error(`${rest.length} bytes after the last chunk`);
+  }
+  if (!ended && left > 0) {
+    throw new Error(`response ends inside a chunk (${left} bytes left)`);
   }
   return { ...head, body: data };
 }
@@ -537,7 +540,6 @@ function bodyOf(bytes: Buffer): string | Uint8Array {
 }
 
 const RAW_PART_KEYS = new Set(["kind", "text", "bytes"]);
-const EMPTY_PART_KEYS = new Set(["kind"]);
 const RESPOND_SPEC_KEYS = new Set(["kind", "status", "headers", "json", "body", "text"]);
 
 function assertReplyKeys(
@@ -604,14 +606,141 @@ function validChunkExt(ext: Buffer): boolean {
   return !inQuotes && !escaped;
 }
 
+const HEAD_END = Buffer.from("\r\n\r\n");
+const CRLF = Buffer.from("\r\n");
+
+interface ServiceFraming {
+  chunked?: boolean;
+  /** Buffered partial pieces not yet concatenated into one Buffer. */
+  parts: Buffer[];
+  /** Total byte length across `parts`. */
+  len: number;
+  /** Byte prefix of `parts` already known to contain no head terminator (or CRLF when chunked). */
+  checkedLen: number;
+  /** True once `0\r\n` has been parsed and we are reading trailer lines until `\r\n`. */
+  inTrailers: boolean;
+  /** Minimum total bytes needed before a buffered chunk can finish (`undefined` when unknown). */
+  need?: number;
+}
+
+function emptyFraming(chunked?: boolean): ServiceFraming {
+  return { chunked, parts: [], len: 0, checkedLen: 0, inTrailers: false };
+}
+
+function clearFramingParts(framing: ServiceFraming): void {
+  framing.parts = [];
+  framing.len = 0;
+  framing.checkedLen = 0;
+  framing.inTrailers = false;
+  framing.need = undefined;
+}
+
+function appendFramingPart(framing: ServiceFraming, part: Buffer): void {
+  if (part.length === 0) return;
+  framing.parts.push(part);
+  framing.len += part.length;
+}
+
+function tailBytes(parts: readonly Buffer[], n: number): Buffer {
+  const out = Buffer.allocUnsafe(n);
+  let need = n;
+  for (let i = parts.length - 1; i >= 0 && need > 0; i--) {
+    const p = parts[i]!;
+    const take = Math.min(need, p.length);
+    p.copy(out, need - take, p.length - take, p.length);
+    need -= take;
+  }
+  return need === 0 ? out : out.subarray(need);
+}
+
 /**
- * Takes every complete HTTP/1.1 chunk off the front of `buf`: their data, what is left, and
- * whether the last chunk (and its trailer) came. Mirrors `dechunk` in the Rust fabric.
+ * Reports whether `sep` appears anywhere in `[parts..., raw]` ending at or after `checkedLen`.
+ * Walks backward from the end of `parts`, so work is proportional only to unchecked bytes + `raw`.
  */
-function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
+function hasBoundarySince(
+  parts: readonly Buffer[],
+  totalLen: number,
+  checkedLen: number,
+  raw: Buffer,
+  sep: Buffer,
+): boolean {
+  const overlap = sep.length - 1;
+  if (checkedLen === totalLen) {
+    if (raw.indexOf(sep) !== -1) return true;
+    if (totalLen === 0 || raw.length === 0) return false;
+    const prev = tailBytes(parts, overlap);
+    const head = raw.subarray(0, overlap);
+    return Buffer.concat([prev, head], prev.length + head.length).indexOf(sep) !== -1;
+  }
+  const from = Math.max(0, checkedLen - overlap);
+  let startIdx = parts.length;
+  let offset = totalLen;
+  while (startIdx > 0 && offset > from) {
+    startIdx--;
+    offset -= parts[startIdx]!.length;
+  }
+  let tail: Buffer = Buffer.alloc(0);
+  const scan = (chunk: Buffer): boolean => {
+    if (chunk.length === 0) return false;
+    if (tail.length > 0) {
+      const head = chunk.subarray(0, overlap);
+      if (Buffer.concat([tail, head], tail.length + head.length).indexOf(sep) !== -1) return true;
+    }
+    if (chunk.indexOf(sep) !== -1) return true;
+    if (chunk.length >= overlap) {
+      tail = chunk.subarray(chunk.length - overlap);
+    } else if (tail.length > 0) {
+      const merged = Buffer.concat([tail, chunk], tail.length + chunk.length);
+      tail = merged.length > overlap ? merged.subarray(merged.length - overlap) : merged;
+    } else {
+      tail = chunk;
+    }
+    return false;
+  };
+  for (let i = startIdx; i < parts.length; i++) {
+    const p = parts[i]!;
+    const slice = offset < from ? p.subarray(from - offset) : p;
+    offset += p.length;
+    if (scan(slice)) return true;
+  }
+  return scan(raw);
+}
+
+/**
+ * Takes every complete HTTP/1.1 chunk off the front of `buf`: their data, what is left, whether
+ * the last chunk (and its trailer) came, whether we are mid-trailers, and the minimum length
+ * `rest` needs to finish its leading chunk when known. Mirrors `dechunk` in the Rust fabric.
+ */
+function dechunk(
+  buf: Buffer,
+  inTrailers = false,
+): { data: Buffer; rest: Buffer; ended: boolean; inTrailers: boolean; left: number; need?: number } {
   const data: Buffer[] = [];
   let pos = 0;
+  let leftFrom = 0;
   let ended = false;
+  let trailers = inTrailers;
+  let need: number | undefined;
+  if (trailers) {
+    for (let end = buf.indexOf("\r\n", pos); end !== -1; end = buf.indexOf("\r\n", pos)) {
+      if (end === pos) {
+        ended = true;
+        pos = end + 2;
+        break;
+      }
+      const line = buf.toString("utf8", pos, end);
+      if (!/^[\w!#$%&'*+.^`|~-]+:[^\r\n]*$/.test(line)) throw new Error(`bad chunk trailer ${JSON.stringify(line)}`);
+      pos = end + 2;
+    }
+    return {
+      data: Buffer.alloc(0),
+      rest: buf.subarray(pos),
+      ended,
+      inTrailers: !ended,
+      left: ended ? buf.length - pos : buf.length,
+      need: undefined,
+    };
+  }
   for (let eol = buf.indexOf("\r\n", pos); eol !== -1; eol = buf.indexOf("\r\n", pos)) {
     const rawLine = buf.subarray(pos, eol);
     const semi = rawLine.indexOf(0x3b);
@@ -627,27 +756,38 @@ function dechunk(buf: Buffer): { data: Buffer; rest: Buffer; ended: boolean } {
     }
     const start = eol + 2;
     if (size === 0) {
-      // The last chunk: optional trailer lines, then an empty line. Until that line has come,
-      // the last chunk stays in the buffer.
-      for (let at = start, end = buf.indexOf("\r\n", at); end !== -1; at = end + 2, end = buf.indexOf("\r\n", at)) {
-        if (end === at) {
+      // The last chunk: optional trailer lines, then an empty line. Validated trailer lines
+      // advance `pos` so long trailer blocks stay O(N), while `leftFrom` keeps the whole
+      // unterminated final chunk for `parseResponse`.
+      trailers = true;
+      leftFrom = pos;
+      pos = start;
+      for (let end = buf.indexOf("\r\n", pos); end !== -1; end = buf.indexOf("\r\n", pos)) {
+        if (end === pos) {
           ended = true;
-          pos = at + 2;
+          trailers = false;
+          pos = end + 2;
+          leftFrom = pos;
           break;
         }
-        const line = buf.toString("utf8", at, end);
+        const line = buf.toString("utf8", pos, end);
         if (!/^[\w!#$%&'*+.^`|~-]+:[^\r\n]*$/.test(line)) throw new Error(`bad chunk trailer ${JSON.stringify(line)}`);
+        pos = end + 2;
       }
       break;
     }
-    if (buf.length < start + size + 2) break;
+    if (buf.length < start + size + 2) {
+      need = start - pos + size + 2;
+      break;
+    }
     if (buf[start + size] !== 0x0d || buf[start + size + 1] !== 0x0a) {
       throw new Error(`chunk of size ${JSON.stringify(rawLine.toString("utf8"))} isn't followed by CRLF`);
     }
     data.push(buf.subarray(start, start + size));
     pos = start + size + 2;
+    leftFrom = pos;
   }
-  return { data: Buffer.concat(data), rest: buf.subarray(pos), ended };
+  return { data: Buffer.concat(data), rest: buf.subarray(pos), ended, inTrailers: trailers, left: buf.length - leftFrom, need };
 }
 
 export class ReplaySwitch {
@@ -673,7 +813,7 @@ export class ReplaySwitch {
   private readonly openServiceReqs: OpenServiceRequest[] = [];
   private readonly serviceCallCounts = new Map<string, number>();
   /** Per streamed call: whether it is chunked, once its head is sent, and bytes not yet a whole head or chunk. */
-  private readonly framing = new Map<string, { readonly chunked?: boolean; buf: Buffer }>();
+  private readonly framing = new Map<string, ServiceFraming>();
 
   private readonly scheduler = new StepScheduler();
   /** What the switch delivered this step, in delivery order. */
@@ -1452,14 +1592,20 @@ export class ReplaySwitch {
     for (const frame of frames) {
       const framing = this.framing.get(req.id);
       if (frame.kind === "partial") {
-        const buf = Buffer.concat([framing?.buf ?? Buffer.alloc(0), Buffer.from(frame.body)]);
-        this.framing.set(req.id, { ...framing, buf });
+        const body = Buffer.from(frame.body);
+        if (framing === undefined) {
+          const next = emptyFraming();
+          appendFramingPart(next, body);
+          this.framing.set(req.id, next);
+        } else {
+          appendFramingPart(framing, body);
+        }
         continue;
       }
-      if (framing !== undefined) framing.buf = Buffer.alloc(0);
+      if (framing !== undefined) clearFramingParts(framing);
       if (frame.kind === "head") {
         req.streaming = true;
-        this.framing.set(req.id, { chunked: isChunked(normalizeHeaders(frame.headers)), buf: Buffer.alloc(0) });
+        this.framing.set(req.id, emptyFraming(isChunked(normalizeHeaders(frame.headers))));
         this.enqueue(
           {
             conn: c.name,
@@ -1496,31 +1642,81 @@ export class ReplaySwitch {
    */
   private replySend(req: OpenServiceRequest, raw: Buffer): void {
     const framing = this.framing.get(req.id);
+    if (framing === undefined && raw.length === 0) return;
     let chunked = framing?.chunked;
-    let buf = framing === undefined ? raw : Buffer.concat([framing.buf, raw]);
+    let inTrailers = framing?.inTrailers ?? false;
+    if (chunked === undefined) {
+      if (!hasBoundarySince(framing?.parts ?? [], framing?.len ?? 0, framing?.checkedLen ?? 0, raw, HEAD_END)) {
+        const next = framing ?? emptyFraming();
+        appendFramingPart(next, raw);
+        next.checkedLen = next.len;
+        if (framing === undefined) this.framing.set(req.id, next);
+        return;
+      }
+    } else if (chunked && framing !== undefined) {
+      if (framing.need !== undefined && framing.len + raw.length < framing.need) {
+        appendFramingPart(framing, raw);
+        return;
+      }
+      if (framing.need === undefined && !hasBoundarySince(framing.parts, framing.len, framing.checkedLen, raw, CRLF)) {
+        appendFramingPart(framing, raw);
+        framing.checkedLen = framing.len;
+        return;
+      }
+    }
+
+    const prevChecked = framing?.checkedLen ?? 0;
+    const joined =
+      framing === undefined || framing.len === 0
+        ? raw
+        : raw.length === 0
+          ? framing.parts.length === 1
+            ? framing.parts[0]!
+            : Buffer.concat(framing.parts, framing.len)
+          : Buffer.concat([...framing.parts, raw], framing.len + raw.length);
+    let buf = joined;
     const frames: ServiceWireFrame[] = [];
+    let ended = false;
+    let need: number | undefined;
     try {
-      const split = chunked === undefined ? buf.indexOf("\r\n\r\n") : -1;
+      const searchFrom = Math.max(0, prevChecked - 3);
+      const split = chunked === undefined ? buf.indexOf("\r\n\r\n", searchFrom) : -1;
       if (split !== -1) {
         const head = parseHead(buf.subarray(0, split));
         frames.push({ kind: "head", ...head });
         chunked = isChunked(head.headers);
+        inTrailers = false;
         buf = buf.subarray(split + 4);
       }
       if (chunked !== undefined) {
-        const out = chunked ? dechunk(buf) : { data: buf, rest: Buffer.alloc(0), ended: false };
+        const out = chunked
+          ? dechunk(buf, inTrailers)
+          : { data: buf, rest: Buffer.alloc(0), ended: false, inTrailers: false, left: 0, need: undefined };
         if (out.ended && out.rest.length > 0) throw new Error(`${out.rest.length} bytes after the last chunk`);
         if (out.data.length > 0) frames.push({ kind: "chunk", body: bodyOf(out.data) });
-        if (out.ended) frames.push({ kind: "end" });
+        if (out.ended) {
+          frames.push({ kind: "end" });
+          ended = true;
+        }
         buf = out.rest;
+        inTrailers = out.inTrailers;
+        need = out.need;
       }
     } catch (err) {
       throw new Error(`service call ${req.id}: ${(err as Error).message}`);
     }
-    // Only this part's own bytes, as in `Framing::partial`: the ones before them are buffered.
-    const left = buf.subarray(Math.max(0, buf.length - raw.length));
-    if (left.length > 0) frames.push({ kind: "partial", body: left });
-    this.enqueueFramesFor(req, frames);
+    if (frames.length > 0) this.enqueueFramesFor(req, frames);
+    if (!ended) {
+      const cur = this.framing.get(req.id) ?? emptyFraming(chunked);
+      const rest = buf.length > 0 && buf.length < joined.length ? Buffer.from(buf) : buf;
+      cur.chunked = chunked;
+      cur.parts = rest.length > 0 ? [rest] : [];
+      cur.len = rest.length;
+      cur.checkedLen = chunked === undefined || (chunked === true && need === undefined) ? rest.length : 0;
+      cur.inTrailers = inTrailers;
+      cur.need = need;
+      this.framing.set(req.id, cur);
+    }
   }
 
   /**
@@ -1554,7 +1750,7 @@ export class ReplaySwitch {
       }
     }
     // The bytes of a decoded frame are all in the part, so the ones buffered for it must not come first.
-    if (framing !== undefined && frames.length > 0 && frames[0]!.kind !== "partial") framing.buf = Buffer.alloc(0);
+    if (framing !== undefined && frames.length > 0 && frames[0]!.kind !== "partial") clearFramingParts(framing);
     const body = bodyOf(Buffer.concat(out));
     return typeof body === "string" ? { kind: "send", text: body } : { kind: "send", bytes: [...body] };
   }
@@ -1618,14 +1814,12 @@ export class ReplaySwitch {
       this.replySend(req, raw);
       return;
     }
-    if (kind === "end") {
-      assertReplyKeys(call, p, EMPTY_PART_KEYS);
-      this.enqueueFramesFor(req, [{ kind: "end" }]);
-      return;
-    }
-    if (kind === "cut") {
-      assertReplyKeys(call, p, EMPTY_PART_KEYS);
-      this.enqueueFramesFor(req, [{ kind: "cut" }]);
+    if (kind === "end" || kind === "cut") {
+      assertReplyKeys(call, p, RAW_PART_KEYS);
+      if (p["text"] != null || p["bytes"] != null) {
+        throw new Error(`service call ${call}: a reply part's 'text' or 'bytes' comes only with respond or send`);
+      }
+      this.enqueueFramesFor(req, [{ kind }]);
       return;
     }
     if (kind === "head") {

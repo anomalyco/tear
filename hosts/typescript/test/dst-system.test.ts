@@ -732,11 +732,95 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
       /llm#1.*unknown field "extra"/,
     );
     expect(() => openCall().replyService("llm", "llm#1", { kind: "end", bytes: [1] })).toThrow(
-      /llm#1.*unknown field "bytes"/,
+      /llm#1.*comes only with respond or send/,
     );
     expect(() => openCall().replyService("llm", "llm#1", { kind: "cut", text: "x" })).toThrow(
-      /llm#1.*unknown field "text"/,
+      /llm#1.*comes only with respond or send/,
     );
+    expect(() => openCall().replyService("llm", "llm#1", { kind: "end", extra: null })).toThrow(
+      /llm#1.*unknown field "extra"/,
+    );
+    for (const kind of ["end", "cut"] as const) {
+      for (const nulls of [{ text: null }, { bytes: null }, { text: null, bytes: null }]) {
+        const sw = openCall();
+        sw.replyService("llm", "llm#1", { kind, ...nulls });
+        expect(appReceives(sw)).toEqual([{ kind: kind === "end" ? "end" : "reset" }]);
+      }
+    }
+    // Null text/bytes alongside the other field is also accepted, as in Rust's Option<T>.
+    const nullSend = openCall();
+    nullSend.replyService("llm", "llm#1", { kind: "send", text, bytes: null });
+    expect(appReceives(nullSend)).toEqual(streamed(200, "\u00e9"));
+    const nullBytes = openCall();
+    nullBytes.replyService("llm", "llm#1", { kind: "respond", text: null, bytes: [...bytes] });
+    expect(appReceives(nullBytes)).toEqual([{ kind: "response", status: 200, body: { text: "\u00e9" }, stream: undefined }]);
+  });
+
+  test("split head terminators, chunk lines, trailers and buffered partial frames stay intact across many sends", () => {
+    // Head terminator split one byte at a time, including empty sends in between.
+    const sw1 = openCall();
+    for (const piece of ["HTTP/1.1 200 OK", "", "\r", "\n", "Transfer-Encoding: chunked", "\r", "\n", "\r", "\n", "3", "\r", "\n", "a", "b", "c", "\r", "\n", "0", "\r", "\n", "X-One: 1", "\r", "\n", "X-Two: 2", "\r", "\n", "\r", "\n"]) {
+      sw1.replyService("llm", "llm#1", { kind: "send", text: piece });
+    }
+    expect(appReceives(sw1)).toEqual([...streamed(200, "abc"), { kind: "end" }]);
+
+    // Multiple partial frames before a send, including a bad trailer that leaves prior framing intact.
+    const sw2 = openCall();
+    sw2.replyService("llm", "llm#1", reply.sseHead());
+    sw2.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "partial", body: "0\r\n" }]);
+    sw2.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "partial", body: "X-A: 1\r\n" }]);
+    expect(() => sw2.replyService("llm", "llm#1", { kind: "send", text: "bad-trailer\r\n" })).toThrow(/bad chunk trailer/);
+    sw2.replyService("llm", "llm#1", { kind: "send", text: "X-B: 2\r\n\r\n" });
+    expect(appReceives(sw2)).toEqual([{ kind: "response", status: 200, body: undefined, stream: true }, { kind: "end" }]);
+
+    // Partial frame after validated trailers, followed by final CRLF.
+    const sw3 = openCall();
+    sw3.replyService("llm", "llm#1", reply.sseHead());
+    sw3.replyService("llm", "llm#1", { kind: "send", text: "0\r\nX-A: 1\r\n" });
+    sw3.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "partial", body: "X-B: 2\r\n" }]);
+    sw3.replyService("llm", "llm#1", { kind: "send", text: "\r\n" });
+    expect(appReceives(sw3)).toEqual([{ kind: "response", status: 200, body: undefined, stream: true }, { kind: "end" }]);
+
+    // Partial frame carrying a complete head followed by an empty send.
+    const sw4 = openCall();
+    sw4.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "partial", body: "HTTP/1.1 200 OK\r\n\r\nhi" }]);
+    sw4.replyService("llm", "llm#1", { kind: "send", text: "" });
+    expect(appReceives(sw4)).toEqual(streamed(200, "hi"));
+
+    // Alternating partial frames and raw sends across an incomplete head, chunk extension, and trailer
+    // scan only newly added bytes (avoiding repeated full-buffer Buffer.concat).
+    const sw5 = openCall();
+    const origConcat = Buffer.concat;
+    let concatBytes = 0;
+    Buffer.concat = ((list: readonly Uint8Array[], totalLength?: number) => {
+      const out = origConcat(list, totalLength);
+      concatBytes += out.length;
+      return out;
+    }) as typeof Buffer.concat;
+    try {
+      const piece = "a".repeat(256);
+      sw5.replyService("llm", "llm#1", { kind: "send", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Pad: " });
+      for (let i = 0; i < 64; i++) {
+        sw5.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "partial", body: piece }]);
+        sw5.replyService("llm", "llm#1", { kind: "send", text: piece });
+      }
+      sw5.replyService("llm", "llm#1", { kind: "send", text: "\r\n\r\n3;ext=" });
+      for (let i = 0; i < 64; i++) {
+        sw5.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "partial", body: piece }]);
+        sw5.replyService("llm", "llm#1", { kind: "send", text: piece });
+      }
+      sw5.replyService("llm", "llm#1", { kind: "send", text: "\r\nabc\r\n0\r\nX-Tr: " });
+      for (let i = 0; i < 64; i++) {
+        sw5.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "partial", body: piece }]);
+        sw5.replyService("llm", "llm#1", { kind: "send", text: piece });
+      }
+      sw5.replyService("llm", "llm#1", { kind: "send", text: "\r\n\r\n" });
+    } finally {
+      Buffer.concat = origConcat;
+    }
+    expect(appReceives(sw5)).toEqual([...streamed(200, "abc"), { kind: "end" }]);
+    // Total payload across the 3 sections is ~96 KiB; rescanning prior parts on each partial exceeds 112 KiB.
+    expect(concatBytes).toBeLessThan(112 * 1024);
   });
 
   test("a head that isn't UTF-8 is refused, as in the fabric", () => {
@@ -941,7 +1025,8 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
   test("a whole chunked response that is cut off or goes on is refused, as the fabric refuses it", () => {
     for (const [chunks, error] of [
       ["3\r\nabc\r\n5\r\nde", "inside a chunk"],
-      ["3\r\nabc\r\n0\r\n", "inside a chunk"],
+      ["3\r\nabc\r\n0\r\n", "inside a chunk (3 bytes left)"],
+      ["3\r\nabc\r\n0\r\nX-Sum: 1\r\n", "inside a chunk (13 bytes left)"],
       ["3\r\nabc\r\n0\r\n\r\njunk", "after the last chunk"],
       ["3\r\nabc\r\n0\r\nX-Sum: 1\r\n\r\njunk", "after the last chunk"],
     ] as const) {

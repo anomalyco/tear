@@ -288,16 +288,27 @@ fn a_chunk_split_across_many_sends_is_exported_once() {
     sends.extend([part.as_str(); 64]);
     sends.push("y\r\n0\r\n\r\n");
     let body = part.repeat(64) + "y";
-    let code = reaches_the_app_in_its_exported_test(&split_send(&texts(&sends), &body));
+    let code = reaches_the_app_in_its_exported_test_with(
+        &split_send(&texts(&sends), &body),
+        &["--no-shrink"],
+    );
     assert!(code.len() < 2 * body.len(), "{} bytes", code.len());
 }
 
 /// The planted bug, found at the last send, fails the exported test; without the bug it passes.
 fn reaches_the_app_in_its_exported_test(system: &str) -> String {
+    reaches_the_app_in_its_exported_test_with(system, &[])
+}
+
+fn reaches_the_app_in_its_exported_test_with(system: &str, extra_test_args: &[&str]) -> String {
     let project = Project::new();
     project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
     project.install("split.system.ts", system);
-    let args = ["test", "split.system.ts", "--plant-bug", "--runs", "1"];
+    let args = [
+        &["test", "split.system.ts", "--plant-bug", "--runs", "1"][..],
+        extra_test_args,
+    ]
+    .concat();
     let run = json(&project.tear(&args), 1);
     assert_eq!(
         run["failure"]["origin"]["operator"], "assert:whole-body",
