@@ -3556,7 +3556,6 @@ function wrapFs(fs: Mod): void {
   }
 }
 
-/** `node:crypto`'s randomness: watched or served from the node's stream. */
 /** The bytes `randomFill` writes: `offset` and `size` count elements of a typed array, as in Node and Bun. */
 function randomFillRange(buf: unknown, offset: unknown = 0, size?: unknown): Uint8Array {
   if (!types.isAnyArrayBuffer(buf) && !ArrayBuffer.isView(buf)) {
@@ -3566,7 +3565,8 @@ function randomFillRange(buf: unknown, offset: unknown = 0, size?: unknown): Uin
   const unit = (buf as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
   const bytes = (name: string, value: unknown, max: number): number => {
     if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value * unit > max) {
-      throw Object.assign(new RangeError(`The value of "${name}" is out of range. It must be >= 0 && <= ${max / unit}. Received ${String(value)}`), { code: "ERR_OUT_OF_RANGE" });
+      const scaled = typeof value === "number" ? value * unit : value;
+      throw Object.assign(new RangeError(`The value of "${name}" is out of range. It must be >= 0 && <= ${max}. Received ${String(scaled)}`), { code: "ERR_OUT_OF_RANGE" });
     }
     return value * unit;
   };
@@ -3575,6 +3575,7 @@ function randomFillRange(buf: unknown, offset: unknown = 0, size?: unknown): Uin
   return view.subarray(start, start + length);
 }
 
+/** `node:crypto`'s randomness: watched or served from the node's stream. */
 function wrapCrypto(nodeCrypto: Mod): void {
   const h = () => currentTimeHandler();
   const later = (c: TimeHandler, fn: () => void) => c.timer("immediate", fn, 0, false, null);
@@ -3645,7 +3646,7 @@ function wrapCrypto(nodeCrypto: Mod): void {
       later(c, () => (cb as (e: null, n: number) => void)(null, n));
       return undefined;
     },
-    randomFillSync<T extends ArrayBufferView | ArrayBufferLike>(buf: T, offset?: number, size?: number): T {
+    randomFillSync<T extends ArrayBufferView | ArrayBufferLike>(buf: T, offset = 0, size?: number): T {
       const c = serve("randomFillSync");
       if (c === null) return (raw.randomFillSync as (...a: unknown[]) => T)(...arguments);
       c.fill(randomFillRange(buf, offset, size));

@@ -867,6 +867,10 @@ describe("DST swarm host-core regressions", () => {
         expect(nodeCrypto.randomFillSync(buf)).toBe(buf);
         expect(new Uint8Array(buf).some((b) => b !== 0)).toBe(true);
       }
+      // Node and Bun report bytes in the message, and declare one parameter.
+      expect(() => nodeCrypto.randomFillSync(new Uint32Array(4), 5)).toThrow("<= 16. Received 20");
+      expect(() => nodeCrypto.randomFillSync(new Uint32Array(4), -1)).toThrow("<= 16. Received -4");
+      expect(nodeCrypto.randomFillSync.length).toBe(1);
       const later = new Uint32Array(4);
       nodeCrypto.randomFill(later, 1, 2, () => {});
       expect(filled(later)).toEqual([false, true, true, false]);
