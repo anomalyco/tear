@@ -3557,6 +3557,24 @@ function wrapFs(fs: Mod): void {
 }
 
 /** `node:crypto`'s randomness: watched or served from the node's stream. */
+/** The bytes `randomFill` writes: `offset` and `size` count elements of a typed array, as in Node and Bun. */
+function randomFillRange(buf: unknown, offset: unknown = 0, size?: unknown): Uint8Array {
+  if (!types.isAnyArrayBuffer(buf) && !ArrayBuffer.isView(buf)) {
+    throw Object.assign(new TypeError('The "buffer" argument must be an instance of ArrayBuffer or ArrayBufferView'), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  const view = ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf);
+  const unit = (buf as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
+  const bytes = (name: string, value: unknown, max: number): number => {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value * unit > max) {
+      throw Object.assign(new RangeError(`The value of "${name}" is out of range. It must be >= 0 && <= ${max / unit}. Received ${String(value)}`), { code: "ERR_OUT_OF_RANGE" });
+    }
+    return value * unit;
+  };
+  const start = bytes("offset", offset, view.length);
+  const length = size === undefined ? view.length - start : bytes("size", size, view.length - start);
+  return view.subarray(start, start + length);
+}
+
 function wrapCrypto(nodeCrypto: Mod): void {
   const h = () => currentTimeHandler();
   const later = (c: TimeHandler, fn: () => void) => c.timer("immediate", fn, 0, false, null);
@@ -3627,56 +3645,21 @@ function wrapCrypto(nodeCrypto: Mod): void {
       later(c, () => (cb as (e: null, n: number) => void)(null, n));
       return undefined;
     },
-    randomFillSync<T extends ArrayBufferView>(buf: T, offset = 0, size?: number): T {
+    randomFillSync<T extends ArrayBufferView | ArrayBufferLike>(buf: T, offset?: number, size?: number): T {
       const c = serve("randomFillSync");
       if (c === null) return (raw.randomFillSync as (...a: unknown[]) => T)(...arguments);
-      if (!ArrayBuffer.isView(buf)) {
-        throw Object.assign(new TypeError('The "buffer" argument must be an instance of ArrayBufferView'), { code: "ERR_INVALID_ARG_TYPE" });
-      }
-      const view = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-      if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > view.length) {
-        throw Object.assign(
-          new RangeError(`The value of "offset" is out of range. It must be >= 0 && <= ${view.length}. Received ${String(offset)}`),
-          { code: "ERR_OUT_OF_RANGE" },
-        );
-      }
-      const fillSize = size === undefined ? view.length - offset : size;
-      if (typeof fillSize !== "number" || !Number.isInteger(fillSize) || fillSize < 0 || offset + fillSize > view.length) {
-        throw Object.assign(
-          new RangeError(`The value of "size" is out of range. It must be >= 0 && <= ${view.length - offset}. Received ${String(size)}`),
-          { code: "ERR_OUT_OF_RANGE" },
-        );
-      }
-      c.fill(view.subarray(offset, offset + fillSize));
+      c.fill(randomFillRange(buf, offset, size));
       return buf;
     },
-    randomFill(buf: ArrayBufferView, ...rest: unknown[]) {
+    randomFill(buf: ArrayBufferView | ArrayBufferLike, ...rest: unknown[]) {
       const c = serve("randomFill");
       if (c === null) return (raw.randomFill as AnyFn)(buf, ...rest);
       const cb = rest.pop();
       if (typeof cb !== "function") {
         throw Object.assign(new TypeError('The "callback" argument must be of type function'), { code: "ERR_INVALID_ARG_TYPE" });
       }
-      if (!ArrayBuffer.isView(buf)) {
-        throw Object.assign(new TypeError('The "buffer" argument must be an instance of ArrayBufferView'), { code: "ERR_INVALID_ARG_TYPE" });
-      }
       const [offset, size] = rest as [number | undefined, number | undefined];
-      const view = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-      const start = offset === undefined ? 0 : offset;
-      if (typeof start !== "number" || !Number.isInteger(start) || start < 0 || start > view.length) {
-        throw Object.assign(
-          new RangeError(`The value of "offset" is out of range. It must be >= 0 && <= ${view.length}. Received ${String(offset)}`),
-          { code: "ERR_OUT_OF_RANGE" },
-        );
-      }
-      const fillSize = size === undefined ? view.length - start : size;
-      if (typeof fillSize !== "number" || !Number.isInteger(fillSize) || fillSize < 0 || start + fillSize > view.length) {
-        throw Object.assign(
-          new RangeError(`The value of "size" is out of range. It must be >= 0 && <= ${view.length - start}. Received ${String(size)}`),
-          { code: "ERR_OUT_OF_RANGE" },
-        );
-      }
-      c.fill(view.subarray(start, start + fillSize));
+      c.fill(randomFillRange(buf, offset, size));
       later(c, () => cb(null, buf));
       return undefined;
     },

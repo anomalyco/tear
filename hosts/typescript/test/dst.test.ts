@@ -855,6 +855,26 @@ describe("DST swarm host-core regressions", () => {
     }
   });
 
+  test("node:crypto randomFill takes offset and size in elements, and any ArrayBuffer", async () => {
+    const { controller } = setupWithShm();
+    controller._beginTest({ file: "crypto-fill.test.ts", fullName: "crypto fill units" });
+    try {
+      const filled = (a: Uint32Array) => Array.from(a, (x) => x !== 0);
+      expect(filled(nodeCrypto.randomFillSync(new Uint32Array(4), 1, 2))).toEqual([false, true, true, false]);
+      expect(filled(nodeCrypto.randomFillSync(new Uint32Array(4), 2))).toEqual([false, false, true, true]);
+      expect(() => nodeCrypto.randomFillSync(new Uint32Array(4), 2, 3)).toThrow(RangeError);
+      for (const buf of [new ArrayBuffer(8), new SharedArrayBuffer(8)]) {
+        expect(nodeCrypto.randomFillSync(buf)).toBe(buf);
+        expect(new Uint8Array(buf).some((b) => b !== 0)).toBe(true);
+      }
+      const later = new Uint32Array(4);
+      nodeCrypto.randomFill(later, 1, 2, () => {});
+      expect(filled(later)).toEqual([false, true, true, false]);
+    } finally {
+      await controller._endTest({ failOnLeakedTimers: false });
+    }
+  });
+
   test("t07-01 / t08-B4: overlapping _beginTest throws loud concurrent-tests error", async () => {
     const { controller } = setupWithShm();
     controller._beginTest({ file: "conc.test.ts", fullName: "first" });
