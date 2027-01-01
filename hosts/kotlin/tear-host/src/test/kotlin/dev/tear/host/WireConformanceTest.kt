@@ -3,7 +3,6 @@ package dev.tear.host
 import dev.tear.host.json.JsonNull
 import dev.tear.host.json.JsonObject
 import dev.tear.host.json.JsonString
-import dev.tear.host.json.JsonValue
 import dev.tear.host.json.JsonWriter
 import dev.tear.host.json.jsonBool
 import dev.tear.host.json.jsonInt
@@ -40,6 +39,7 @@ import dev.tear.host.wire.decodeHello
 import dev.tear.host.wire.encodeHello
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -203,7 +203,7 @@ class WireConformanceTest {
         assertTrue("the db stream is a pct strategy", db is Schedule.Strategy)
         db as Schedule.Strategy
         assertEquals(9UL, db.seed)
-        assertEquals(8, db.points)
+        assertEquals(8L, db.points)
         val capped = decode(
             """{"v":4,"id":3,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"db":{"strategy":"pct","seed":"9","depth":$MAX_PCT_DEPTH}}}""",
         ).request as WireRequest.Act
@@ -227,6 +227,79 @@ class WireConformanceTest {
         refuses("""{"v":4,"id":3,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"db":{"strategy":"chaos","seed":"9"}}}""", "an unknown strategy")
         refuses("""{"v":4,"id":3,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"db":{"strategy":"pct","seed":"9","points":0}}}""", "a schedule point count of 0")
         refuses("""{"v":4,"id":3,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"io":{}}}""", "an unknown schedule stream")
+    }
+
+    @Test
+    fun scheduleFieldsKeepTheFullU32Range() {
+        for (value in listOf(1L, 2_147_483_647L, 2_147_483_648L, 4_294_967_295L)) {
+            val strategy = decodeRuntimeSchedule(
+                """{"strategy":"pct","seed":"9","points":$value,"calls":$value}""",
+            ) as Schedule.Strategy
+            val replay = decodeRuntimeSchedule(
+                """{"replay":[{"at":$value,"pick":$value,"nth":$value}],"calls":$value}""",
+            ) as Schedule.Replay
+            val decision = replay.replay.single()
+
+            assertEquals("points=$value", value, strategy.points)
+            assertEquals("strategy calls=$value", value, strategy.calls)
+            assertEquals("replay calls=$value", value, replay.calls)
+            assertEquals("at=$value", value, decision.at)
+            assertEquals("pick=$value", value, decision.pick)
+            assertEquals("nth=$value", value, decision.nth)
+        }
+
+        val replay = decodeRuntimeSchedule("""{"replay":[{"at":0,"pick":0}]}""") as Schedule.Replay
+        assertEquals(0L, replay.replay.single().at)
+        assertEquals(0L, replay.replay.single().pick)
+    }
+
+    @Test
+    fun scheduleFieldsRejectNumbersOutsideTheirWireRange() {
+        val invalidU32 = listOf("-1", "1.0", "4294967296", "9223372036854775807", "18446744073709551615")
+        for (value in invalidU32 + "0") {
+            for (field in listOf("points", "calls")) {
+                assertThrows("strategy $field=$value", WireProtocolException::class.java) {
+                    decodeRuntimeSchedule("""{"strategy":"pct","seed":"9","$field":$value}""")
+                }
+            }
+            assertThrows("replay calls=$value", WireProtocolException::class.java) {
+                decodeRuntimeSchedule("""{"replay":[],"calls":$value}""")
+            }
+            assertThrows("nth=$value", WireProtocolException::class.java) {
+                decodeRuntimeSchedule("""{"replay":[{"at":0,"pick":1,"nth":$value}]}""")
+            }
+        }
+        for (value in invalidU32) {
+            assertThrows("at=$value", WireProtocolException::class.java) {
+                decodeRuntimeSchedule("""{"replay":[{"at":$value,"pick":1}]}""")
+            }
+            assertThrows("pick=$value", WireProtocolException::class.java) {
+                decodeRuntimeSchedule("""{"replay":[{"at":0,"pick":$value}]}""")
+            }
+        }
+    }
+
+    private fun decodeRuntimeSchedule(schedule: String): Schedule {
+        val act = decode(
+            """{"v":4,"id":3,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"runtime":$schedule}}""",
+        ).request as WireRequest.Act
+        return checkNotNull(act.schedules.runtime)
+    }
+
+    @Test
+    fun unsupportedRequestVersionIsReportedAsU32() {
+        val error = assertThrows(WireProtocolException::class.java) {
+            decode("""{"v":4294967295,"id":3,"op":"describe"}""")
+        }
+        assertEquals("unsupported protocol version: 4294967295 (expected 4)", error.message)
+    }
+
+    @Test
+    fun unsupportedHelloVersionIsReportedAsU32() {
+        val error = assertThrows(WireProtocolException::class.java) {
+            decodeHello("""{"v":4294967295,"hello":"host","name":"main"}""" + "\n")
+        }
+        assertEquals("hello for protocol version 4294967295, expected 4", error.message)
     }
 
     @Test
@@ -586,6 +659,5 @@ class WireConformanceTest {
         // A JSON null body is not the same as no body.
         val empty = call.copy(body = JsonNull)
         assertEquals(JsonNull, empty.body)
-        assertTrue("JsonValue is a sealed interface", call.body is JsonValue)
     }
 }

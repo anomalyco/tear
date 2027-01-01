@@ -33,8 +33,8 @@ fun decodeHello(line: String): Hello {
         refuse(null, "invalid hello: " + (e.message ?: "malformed JSON"))
     }
     val obj = value.asObject() ?: refuse(null, "invalid hello: expected a JSON object")
-    val version = obj.uint("v") ?: refuse(null, "invalid hello: 'v' must be a number")
-    if (version != PROTOCOL_VERSION) {
+    val version = obj.u32("v") ?: refuse(null, "invalid hello: 'v' must be a number")
+    if (version != PROTOCOL_VERSION.toLong()) {
         refuse(null, "hello for protocol version " + version + ", expected " + PROTOCOL_VERSION)
     }
     val hello = obj.string("hello") ?: refuse(null, "invalid hello: 'hello' must be a string")
@@ -49,5 +49,5 @@ fun decodeHello(line: String): Hello {
         null
     }
     if (token != null && token.isEmpty()) refuse(null, "hello: 'token' must not be empty")
-    return Hello(v = version, hello = hello, name = name, token = token)
+    return Hello(v = PROTOCOL_VERSION, hello = hello, name = name, token = token)
 }

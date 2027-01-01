@@ -5,9 +5,11 @@ import dev.tear.host.wire.FrameReassembler
 import dev.tear.host.wire.MAX_CHUNKS_PER_FRAME
 import dev.tear.host.wire.MAX_FRAME_BYTES
 import dev.tear.host.wire.MAX_IN_FLIGHT_STREAMS
+import dev.tear.host.wire.WireProtocolException
 import dev.tear.host.wire.encodeChunkedFrame
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -170,6 +172,30 @@ class ChunkingTest {
         bad(0, MAX_CHUNKS_PER_FRAME + 1)
         // A multi-chunk frame may not carry an empty part.
         bad(0, 2, "")
+    }
+
+    @Test
+    fun oversizedChunkTotalIsReportedBeforeCheckingSequence() {
+        val error = assertThrows(WireProtocolException::class.java) {
+            FrameReassembler().pushLine("""{"v":4,"chunk":{"id":"1","seq":0,"total":4294967295,"data":"eA=="}}""")
+        }
+        assertEquals("chunk: 'total' 4294967295 exceeds limit $MAX_CHUNKS_PER_FRAME", error.message)
+    }
+
+    @Test
+    fun outOfRangeChunkSequenceIsReportedAsU32() {
+        val error = assertThrows(WireProtocolException::class.java) {
+            FrameReassembler().pushLine("""{"v":4,"chunk":{"id":"1","seq":4294967295,"total":2,"data":"eA=="}}""")
+        }
+        assertEquals("chunk: seq 4294967295 is out of range for total 2", error.message)
+    }
+
+    @Test
+    fun unsupportedChunkVersionIsReportedAsU32() {
+        val error = assertThrows(WireProtocolException::class.java) {
+            FrameReassembler().pushLine("""{"v":4294967295,"chunk":{"id":"1","seq":0,"total":2,"data":"eA=="}}""")
+        }
+        assertEquals("unsupported protocol version: 4294967295 (expected 4)", error.message)
     }
 
     @Test

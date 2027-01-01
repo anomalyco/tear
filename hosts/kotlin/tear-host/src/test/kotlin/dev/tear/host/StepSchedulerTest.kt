@@ -9,6 +9,8 @@ import dev.tear.host.schedule.ScheduleLog
 import dev.tear.host.schedule.StepScheduler
 import dev.tear.host.schedule.StepSchedulerOptions
 import dev.tear.host.schedule.Task
+import dev.tear.host.wire.RequestCodec
+import dev.tear.host.wire.WireRequest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -26,7 +28,7 @@ class StepSchedulerTest {
         return (0 until points).joinToString(",") { ts[scheduler.pick(ts)].id }
     }
 
-    private fun strategy(kind: ScheduleKind, seed: ULong, depth: Int? = null, points: Int? = null) =
+    private fun strategy(kind: ScheduleKind, seed: ULong, depth: Int? = null, points: Long? = null) =
         Schedule.Strategy(strategy = kind, seed = seed, depth = depth, points = points)
 
     @Test
@@ -128,6 +130,57 @@ class StepSchedulerTest {
         )
     }
 
+    private fun driveWireSchedule(schedule: String): String {
+        val frame = """{"v":4,"id":1,"op":"act","node":"app","nowNs":"5","action":null,"schedules":{"runtime":$schedule}}"""
+        val act = RequestCodec.decode(frame + "\n").request as WireRequest.Act
+        return drive(StepScheduler(), act.schedules.runtime, tasks("1", "2", "3"), 8)
+    }
+
+    @Test
+    fun largePctWidthsMatchRustDraws() {
+        // Vectors from tear_protocol::StepScheduler with tasks 1, 2, 3 and depth 2.
+        val max = """{"strategy":"pct","seed":"1782971816","depth":2,"points":4294967295}"""
+        val firstAboveInt = """{"strategy":"pct","seed":"422949275","depth":2,"points":2147483648}"""
+        assertEquals("1,1,1,2,2,2,2,2", driveWireSchedule(max))
+        assertEquals("1,1,1,3,2,2,2,2", driveWireSchedule(firstAboveInt))
+    }
+
+    @Test
+    fun largePctWidthConsumesItsDrawEvenWhenTheChangePointIsZero() {
+        val schedule = """{"strategy":"pct","seed":"1699837378","depth":2,"points":4294967295}"""
+        assertEquals("2,2,2,2,2,2,2,2", driveWireSchedule(schedule))
+    }
+
+    @Test
+    fun largeIndexReplayPickClampsToTheLastRunnableTask() {
+        for (pick in listOf(2_147_483_647L, 2_147_483_648L, 4_294_967_295L)) {
+            val schedule = """{"replay":[{"at":0,"pick":$pick}]}"""
+            assertEquals("pick=$pick", "3,2,2,2,2,2,2,2", driveWireSchedule(schedule))
+        }
+    }
+
+    @Test
+    fun largeLabelReplayPickClampsInTheRecordedOrder() {
+        val schedule = """{"replay":[{"at":0,"pick":4294967295,"among":["2","3","1"],"nth":1}]}"""
+        assertEquals("1,1,1,1,1,1,1,1", driveWireSchedule(schedule))
+    }
+
+    @Test
+    fun labelReplayIgnoresTheIndexSentinel() {
+        val schedule = """{"replay":[{"at":4294967295,"pick":1,"among":["1","2","3"],"nth":1}]}"""
+        assertEquals("2,2,2,2,2,2,2,2", driveWireSchedule(schedule))
+    }
+
+    @Test
+    fun largeReplayAddressesDoNotMatchEarlyChoices() {
+        for (value in listOf(2_147_483_648L, 4_294_967_295L)) {
+            val byIndex = """{"replay":[{"at":$value,"pick":1}]}"""
+            val byLabel = """{"replay":[{"at":0,"pick":1,"among":["1","2","3"],"nth":$value}]}"""
+            assertEquals("at=$value", "1,1,1,1,1,1,1,1", driveWireSchedule(byIndex))
+            assertEquals("nth=$value", "1,1,1,1,1,1,1,1", driveWireSchedule(byLabel))
+        }
+    }
+
     private class NaiveSplitMix64(private var state: ULong) {
         fun nextU64(): ULong {
             state += 0x9E37_79B9_7F4A_7C15uL
@@ -157,7 +210,7 @@ class StepSchedulerTest {
         private var rng: NaiveSplitMix64? = null
         private val changePoints = HashSet<ULong>()
         private var used: BooleanArray = BooleanArray(0)
-        private val occurrences = HashMap<List<String>, Int>()
+        private val occurrences = HashMap<List<String>, Long>()
         private val demoted = ArrayList<String>()
         private val decisions = ArrayList<ScheduleDecision>()
         private val labels = LinkedHashMap<String, String>()
@@ -178,7 +231,7 @@ class StepSchedulerTest {
                 val random = NaiveSplitMix64(strategy.seed)
                 if (strategy.strategy == ScheduleKind.PCT) {
                     val depth = (strategy.depth ?: opts.pctDepth).coerceAtLeast(1)
-                    val points = (strategy.points ?: opts.pctExpectedPoints).coerceAtLeast(1)
+                    val points = (strategy.points ?: opts.pctExpectedPoints.toLong()).coerceAtLeast(1)
                     for (i in 1 until depth) {
                         changePoints.add(random.below(points.toULong()))
                     }
@@ -218,7 +271,7 @@ class StepSchedulerTest {
             val key = names.sorted()
             val nth = (occurrences[key] ?: 0) + 1
             occurrences[key] = nth
-            val point = decisions.size
+            val point = decisions.size.toLong()
             var index = 0
             when (val active = schedule) {
                 is Schedule.Replay -> {
@@ -232,7 +285,7 @@ class StepSchedulerTest {
                         }
                         if (byIndex != null) {
                             used[byIndex] = true
-                            index = active.replay[byIndex].pick.coerceIn(0, n - 1)
+                            index = active.replay[byIndex].pick.coerceIn(0, (n - 1).toLong()).toInt()
                         }
                     }
                 }
@@ -286,7 +339,7 @@ class StepSchedulerTest {
             replay: List<ReplayDecision>,
             used: BooleanArray,
             key: List<String>,
-            nth: Int,
+            nth: Long,
         ): Int? {
             replay.forEachIndexed { i, decision ->
                 if (used[i]) return@forEachIndexed
@@ -300,7 +353,7 @@ class StepSchedulerTest {
         private fun resolveLabel(decision: ReplayDecision, names: List<String>): Int {
             val among = decision.among ?: return 0
             if (among.isEmpty()) return 0
-            val pick = decision.pick.coerceIn(0, among.size - 1)
+            val pick = decision.pick.coerceIn(0, (among.size - 1).toLong()).toInt()
             val target = among[pick]
             var duplicate = 0
             for (i in 0 until pick) {
@@ -406,7 +459,7 @@ class StepSchedulerTest {
         val replay = ArrayList<ReplayDecision>()
         log.decisions.forEachIndexed { i, d ->
             if (d.pick != 0 || rng.below(4) == 0) {
-                replay.add(ReplayDecision(at = i, pick = d.pick + if (rng.below(3) == 0) 1 else 0))
+                replay.add(ReplayDecision(at = i.toLong(), pick = d.pick.toLong() + if (rng.below(3) == 0) 1 else 0))
             }
         }
         if (replay.isNotEmpty()) {
@@ -419,7 +472,7 @@ class StepSchedulerTest {
     }
 
     private fun addressed(log: ScheduleLog): List<ReplayDecision> {
-        val seen = HashMap<List<String>, Int>()
+        val seen = HashMap<List<String>, Long>()
         val out = ArrayList<ReplayDecision>()
         log.decisions.forEachIndexed { index, decision ->
             val names = decision.runnable.map { log.name(it) }
@@ -427,7 +480,7 @@ class StepSchedulerTest {
             val nth = (seen[key] ?: 0) + 1
             seen[key] = nth
             if (decision.pick != 0) {
-                out.add(ReplayDecision(at = index, pick = decision.pick, among = names, nth = nth))
+                out.add(ReplayDecision(at = index.toLong(), pick = decision.pick.toLong(), among = names, nth = nth))
             }
         }
         return out
@@ -448,9 +501,9 @@ class StepSchedulerTest {
             replay.add(first.copy(pick = first.pick + 1, among = first.among?.toList()))
         }
         log.decisions.forEachIndexed { i, d ->
-            if (rng.below(3) == 0) replay.add(ReplayDecision(at = i, pick = d.pick + 1))
+            if (rng.below(3) == 0) replay.add(ReplayDecision(at = i.toLong(), pick = d.pick.toLong() + 1))
             if (rng.below(5) == 0) {
-                replay.add(ReplayDecision(at = i, pick = 1, among = listOf("ghost-1", "ghost-2"), nth = i + 1))
+                replay.add(ReplayDecision(at = i.toLong(), pick = 1, among = listOf("ghost-1", "ghost-2"), nth = i + 1L))
             }
         }
         return shuffled(rng, replay)
@@ -473,7 +526,7 @@ class StepSchedulerTest {
                         ScheduleKind.PCT,
                         rng.next(),
                         depth = 1 + rng.below(4),
-                        points = 1 + rng.below(8),
+                        points = 1L + rng.below(8),
                     )
                     4 -> lastLog?.let { Schedule.Replay(exactReplayFromLog(it, rng)) }
                     else -> lastLog?.let { Schedule.Replay(labelReplayFromLog(it, rng)) }

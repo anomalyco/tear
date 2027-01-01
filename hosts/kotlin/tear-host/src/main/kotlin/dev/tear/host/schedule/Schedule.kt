@@ -23,19 +23,19 @@ enum class ScheduleKind(val wire: String) {
 /** One recorded deviation for a [Schedule.Replay]. */
 data class ReplayDecision(
     /** The choice point's index in the step (0-based): the address without `among`. */
-    val at: Int,
+    val at: Long,
     /** The index of the task that ran, in the default order (and in `among`). */
-    val pick: Int,
+    val pick: Long,
     /** The runnable tasks' names, in default order. */
     val among: List<String>? = null,
     /** 1-based occurrence of this set of names among the step's choice points. */
-    val nth: Int? = null,
+    val nth: Long? = null,
 )
 
 /** What a host that schedules its own tasks does during one step on one stream. */
 sealed class Schedule {
     /** A round's size, sent with its first `act`. */
-    abstract val calls: Int?
+    abstract val calls: Long?
 
     data class Strategy(
         val strategy: ScheduleKind,
@@ -44,18 +44,18 @@ sealed class Schedule {
         /** PCT depth (change points + 1); hosts default to 2. */
         val depth: Int? = null,
         /** PCT: how many choice points to expect in this step; hosts default to 8. */
-        val points: Int? = null,
-        override val calls: Int? = null,
+        val points: Long? = null,
+        override val calls: Long? = null,
     ) : Schedule()
 
     /** Follow recorded decisions; every other choice point runs the default task. */
     data class Replay(
         val replay: List<ReplayDecision>,
-        override val calls: Int? = null,
+        override val calls: Long? = null,
     ) : Schedule()
 
     /** The same schedule, telling the host a round of `n` calls is coming. */
-    fun withCalls(n: Int): Schedule = when (this) {
+    fun withCalls(n: Long): Schedule = when (this) {
         is Strategy -> copy(calls = n)
         is Replay -> copy(calls = n)
     }

@@ -52,10 +52,10 @@ private class SplitMix64(private var state: ULong) {
     }
 }
 
-private data class LabelKey(val names: List<String>, val nth: Int)
+private data class LabelKey(val names: List<String>, val nth: Long)
 
 private class ReplayIndex(
-    val byAt: HashMap<Int, MutableList<Int>>,
+    val byAt: HashMap<Long, MutableList<Int>>,
     val byLabel: HashMap<LabelKey, MutableList<Int>>,
     val hasLabels: Boolean,
 )
@@ -120,14 +120,14 @@ class StepScheduler(
     private var rng: SplitMix64? = null
     private val changePoints = HashSet<ULong>()
     private var used: BooleanArray = BooleanArray(0)
-    private val occurrences = HashMap<List<String>, Int>()
+    private val occurrences = HashMap<List<String>, Long>()
     private val demoted = ArrayList<String>()
     private val demotedRanks = HashMap<String, Int>()
     private var replayIndex: ReplayIndex? = null
     private val decisions = ArrayList<ScheduleDecision>()
     private val labels = LinkedHashMap<String, String>()
     private var forced: ULong = 0uL
-    private var totalChoices: ULong = 0uL
+    private var totalChoices: Long = 0L
 
     /**
      * Starts a request with tear's schedule (`null`: the default order). A step has several
@@ -171,7 +171,7 @@ class StepScheduler(
         decisions.clear()
         labels.clear()
         forced = 0uL
-        totalChoices = 0uL
+        totalChoices = 0L
 
         val strategy = schedule as? Schedule.Strategy
         if (strategy != null) {
@@ -180,7 +180,7 @@ class StepScheduler(
             val random = SplitMix64(strategy.seed)
             if (strategy.strategy == ScheduleKind.PCT) {
                 val depth = (strategy.depth ?: opts.pctDepth).coerceIn(1, MAX_PCT_DEPTH)
-                val points = (strategy.points ?: opts.pctExpectedPoints).coerceAtLeast(1)
+                val points = (strategy.points ?: opts.pctExpectedPoints.toLong()).coerceAtLeast(1)
                 for (i in 1 until depth) {
                     changePoints.add(random.below(points.toULong()))
                 }
@@ -190,7 +190,7 @@ class StepScheduler(
         val replay = schedule as? Schedule.Replay
         if (replay != null) {
             used = BooleanArray(replay.replay.size)
-            val byAt = HashMap<Int, MutableList<Int>>()
+            val byAt = HashMap<Long, MutableList<Int>>()
             val byLabel = HashMap<LabelKey, MutableList<Int>>()
             var hasLabels = false
             replay.replay.forEachIndexed { i, decision ->
@@ -238,7 +238,7 @@ class StepScheduler(
         val ordered = order(runnable)
         val n = ordered.size
         val point = totalChoices
-        totalChoices += 1uL
+        totalChoices += 1
         var index = 0
 
         when (val active = schedule) {
@@ -258,11 +258,10 @@ class StepScheduler(
                     }
                 }
                 if (!labelHit) {
-                    val byAtKey = if (point <= Int.MAX_VALUE.toULong()) point.toInt() else null
-                    val byIndex = byAtKey?.let { indexState?.byAt?.get(it) }?.firstOrNull { !used[it] }
+                    val byIndex = indexState?.byAt?.get(point)?.firstOrNull { !used[it] }
                     if (byIndex != null) {
                         used[byIndex] = true
-                        index = active.replay[byIndex].pick.coerceIn(0, n - 1)
+                        index = active.replay[byIndex].pick.coerceIn(0, (n - 1).toLong()).toInt()
                     }
                 }
             }
@@ -275,7 +274,7 @@ class StepScheduler(
                         }
                     }
                     ScheduleKind.PCT -> {
-                        if (changePoints.contains(point)) {
+                        if (changePoints.contains(point.toULong())) {
                             index = 1 + random.below((n - 1).toULong()).toInt()
                         }
                     }
@@ -319,7 +318,7 @@ class StepScheduler(
     private fun resolveLabel(decision: ReplayDecision, names: List<String>): Int {
         val among = decision.among ?: return 0
         if (among.isEmpty()) return 0
-        val pick = decision.pick.coerceIn(0, among.size - 1)
+        val pick = decision.pick.coerceIn(0, (among.size - 1).toLong()).toInt()
         val target = among[pick]
         var duplicate = 0
         for (i in 0 until pick) {
