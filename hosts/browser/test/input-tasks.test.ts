@@ -312,6 +312,31 @@ test.skipIf(process.platform === "darwin")("page.mouse in a popup in the act tha
   expect(await fastAndSlow(run)).toEqual([["message"], ["message"]]);
 }, 60_000);
 
+describe.skipIf(process.platform === "darwin")("input over CDP in a popup in the act that opens it", () => {
+  test("a touch", async () => {
+    const run = async (page: Page) => {
+      const { x, y } = (await page.locator("#touch").boundingBox())!;
+      await openPopup(page);
+      const cdp = await page.context().newCDPSession(popupOf(page));
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: x + 5, y: y + 5 }] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+    expect(await fastAndSlow(run)).toEqual(Array(2).fill(["message", "task", "timer"]));
+  }, 60_000);
+
+  test("a key press", async () => {
+    const run = async (page: Page) => {
+      await openPopup(page);
+      await popupOf(page).evaluate("document.getElementById('post').focus()");
+      const cdp = await page.context().newCDPSession(popupOf(page));
+      const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", text: "\r", ...key });
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+    };
+    expect(await fastAndSlow(run)).toEqual([["message"], ["message"]]);
+  }, 60_000);
+});
+
 // Overlapping frames make Chromium's GPU process exit.
 test.skipIf(process.platform === "darwin")("a popup's first frame waits for the one being drawn", async () => {
   const h = harness(host);

@@ -260,6 +260,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private lastFrame: Promise<unknown> = Promise.resolve();
   /** The running hook's wheel and touch events that wait for a displayed frame. */
   private waitingInputs = new Set<Promise<unknown>>();
+  /** Waits for a popup's first frame. */
+  private firstFrames = new WeakMap<Page, () => Promise<void>>();
   private app: App | undefined;
   private started = false;
   private nextTimer: bigint | null = null;
@@ -758,12 +760,16 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const session = await newSession(target);
       const page = "mainFrame" in target ? target : target.page();
       const proto = Object.getPrototypeOf(session) as { send(method: string, params?: object): Promise<never> };
-      session.send = (method: string, params?: object) => {
+      const send = (method: string, params?: object) => {
         const sent = proto.send.call(session, method, params);
         if (method !== "Input.dispatchTouchEvent") return sent;
         const inputs = this.waitingInputs;
         const moved = (params as { type?: string } | undefined)?.type === "touchMove";
         return this.whileDisplayed(moved ? sent.then((r) => this.commitScroll(page, inputs).then(() => r)) : sent);
+      };
+      session.send = (method: string, params?: object) => {
+        const draw = method.startsWith("Input.") ? this.firstFrames.get(page) : undefined;
+        return draw === undefined ? send(method, params) : draw().then(() => send(method, params));
       };
       return session;
     };
@@ -771,7 +777,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
 
   /**
    * Chromium drops input to a new window until its first frame. A locator's click waits for frames by itself, but a key
-   * press and `page.mouse` don't, so the popup's first action, key press or mouse input waits here for one.
+   * press, `page.mouse` and input over CDP don't, so the popup's first action or input waits here for one.
    */
   private drawBeforeInput(popup: Page): void {
     let drawn: Promise<void> | null = null;
@@ -779,6 +785,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const cdp = this.popupCdps.get(popup);
       if (cdp !== undefined) await this.plainFrame(cdp);
     }));
+    this.firstFrames.set(popup, draw);
     void popup.addLocatorHandler(popup.locator(":root"), draw, { times: 1, noWaitAfter: true }).catch(() => {});
     for (const [device, names] of [[popup.keyboard, ["down", "press", "type"]], [popup.mouse, ["move", "down", "click", "wheel"]]] as const) {
       const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<void>>;
