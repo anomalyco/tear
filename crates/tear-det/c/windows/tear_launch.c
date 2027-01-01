@@ -14,6 +14,7 @@
 #include <wchar.h>
 #include "detours.h"
 #include "../tear_shm.h"
+#include "tear_launch_cmdline.h"
 
 static tear_shm_t *open_shm(const wchar_t *path, int create_if_missing) {
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -95,9 +96,10 @@ int wmain(int argc, wchar_t **argv) {
     }
     /* pass the rest of the raw command line through untouched */
     const wchar_t *raw = GetCommandLineW();
-    const wchar_t *sep = wcsstr(raw, L" -- ");
-    if (!sep) { fwprintf(stderr, L"tear_launch: missing -- <command>\n"); return 2; }
-    wchar_t *cmd = _wcsdup(sep + 4);
+    const wchar_t *target = tear_launch_find_target_cmdline(raw);
+    if (!target) { fwprintf(stderr, L"tear_launch: missing -- <command>\n"); return 2; }
+    wchar_t *cmd = _wcsdup(target);
+    if (!cmd) { fwprintf(stderr, L"tear_launch: out of memory\n"); return 2; }
 
     if (shm) {
         tear_shm_t *s = open_shm(shm, 1);

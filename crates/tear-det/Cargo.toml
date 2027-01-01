@@ -9,4 +9,5 @@ description = "Native OS determinism layer (Rings 0-2): TearShm, C shared shims 
 libc = "0.2.191"
 
 [dev-dependencies]
+tear-pbt = { path = "../tear-pbt" }
 tempfile = "3"
