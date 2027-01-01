@@ -5,6 +5,7 @@
  */
 import { getEventListeners } from "node:events";
 import { Readable, Stream, pipeline } from "node:stream";
+import { parse } from "node:url";
 
 const mode = process.argv[2];
 // Loaded only when this file runs as a process: the test imports it for the table, and node:http
@@ -23,6 +24,7 @@ interface Scenario {
   route: string;
   ms?: number;
   opts?: Record<string, unknown> | ((s: State) => Record<string, unknown>);
+  args?: (url: string) => unknown[]; // what the request is called with, instead of its URL and `opts`
   noEnd?: boolean;
   noResponseListener?: boolean;
   unread?: boolean; // attach res listeners but never read the body
@@ -65,6 +67,10 @@ const unread = (fn: NonNullable<Scenario["onResponse"]>): Scenario => ({
   unread: true,
   onResponse: (res, req, c, s) => c.after(400, () => (c.mark(`complete=${res.complete}`), fn(res, req, c, s))),
 });
+
+/** A request made with `args`. The server answers with what it got. */
+const echo = (args: NonNullable<Scenario["args"]>): Scenario => ({ route: "/echo", args });
+const withLogin = (url: string, login: string) => url.replace("//", `//${login}@`);
 
 export const SCENARIOS: Record<string, Scenario> = {
   "timeout-wait-no-destroy": { route: "/slow", ms: 1300, opts: { timeout: 500 } },
@@ -151,6 +157,16 @@ export const SCENARIOS: Record<string, Scenario> = {
       }
     },
   },
+  "options-url-parse": echo((url) => [parse(withLogin(url, "u%40:p"))]),
+  "options-null": echo((url) => [url, { signal: null, method: null, protocol: null, headers: null, host: null, agent: null }]),
+  "options-over-url": echo((url) => {
+    const { hostname, port, pathname, search } = new URL(url);
+    return ["http://u:p@elsewhere.test:9/x", { host: "other.test", hostname, port, path: pathname + search, method: "put" }];
+  }),
+  "options-auth": echo((url) => [withLogin(url, "u:p"), { auth: "ü:%40" }]),
+  "options-login": echo((url) => [withLogin(url, "%C3%BC"), { headers: { Authorization: "" } }]),
+  "options-login-under-header": echo((url) => [withLogin(url, "u:p"), { headers: { AUTHORIZATION: ["mine"] } }]),
+  "options-login-under-list": echo((url) => [withLogin(url, "u:p"), { headers: ["Host", "x.test"] }]),
 };
 
 const fmtErr = (e: any): string => (e ? `${e.name}/${e.code ?? "-"}/${JSON.stringify(e.message)}` : "none");
@@ -168,6 +184,7 @@ function handler(slog: (id: string, ev: string) => void): (req: any, res: any) =
     res.on("close", () => slog(id, `res.close ended=${res.writableEnded}`));
     res.on("finish", () => slog(id, "res.finish"));
     if (route === "/ok") res.end("ok");
+    else if (route === "/echo") res.end(`${req.method} ${req.url} ${req.headers.authorization}`);
     else if (route === "/slow") setTimeout(() => res.end("slow"), ms);
     else if (route === "/slowstream") slowStream(res, ms);
     else if (route === "/hold") res.writeHead(200, { "content-type": "text/plain" }).write("a");
@@ -252,7 +269,8 @@ function startClient(app: ClientApp, name: string, def: Scenario, base: string) 
     r.on("close", () => mark("res.close"));
     def.onResponse?.(r, req, ctx, state);
   };
-  const req: any = def.noResponseListener === true ? http.request(url, opts) : http.request(url, opts, onResponse);
+  const args = def.args?.(url) ?? [url, opts];
+  const req: any = (http.request as any)(...args, ...(def.noResponseListener === true ? [] : [onResponse]));
   app.req = req;
   req.on("timeout", () => mark("req.timeout"));
   req.on("error", (e: Error) => mark(`req.error(${fmtErr(e)})`));

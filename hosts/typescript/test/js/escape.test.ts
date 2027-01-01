@@ -12,6 +12,9 @@ import { T, URLS, drive, failed, ok, spawnHost } from "./helpers.ts";
 export const ESCAPES: Record<string, () => Promise<unknown> | unknown> = {
   "node:http request": async () => (await import("node:http")).request("http://example.com/x"),
   "node:http get": async () => (await import("node:http")).get({ hostname: "db.internal", port: 5432, path: "/" }),
+  "node:http request over a peer's URL": async () => (await import("node:http")).request("http://u:p@server.tear.test/x", { hostname: "db.internal", port: "5432" }),
+  "node:http request to a host that parses as a peer's": async () => (await import("node:http")).request({ hostname: "server.tear.test/x" }),
+  "node:http request to a socket": async () => (await import("node:http")).request("http://server.tear.test/x", { socketPath: "/run/db.sock" }),
   "node:https request": async () => (await import("node:https")).request("https://api.example.com/v1"),
   "node:dgram createSocket": async () => (await import("node:dgram")).createSocket("udp4"),
   "node:child_process spawn": async () => (await import("node:child_process")).spawn("git", ["status"]),
@@ -36,6 +39,9 @@ export const ESCAPES: Record<string, () => Promise<unknown> | unknown> = {
 const DESTINATIONS: Record<string, string> = {
   "node:http request": "http://example.com/x",
   "node:http get": "http://db.internal:5432/",
+  "node:http request over a peer's URL": "http://db.internal:5432/x",
+  "node:http request to a host that parses as a peer's": "http://server.tear.test%2Fx:80/",
+  "node:http request to a socket": "unix:/run/db.sock",
   "node:https request": "https://api.example.com/v1",
   "node:net connect": "redis.internal:6379",
   "node:child_process spawn": "git status",
@@ -48,7 +54,12 @@ const DESTINATIONS: Record<string, string> = {
 };
 
 /** The API an escape names, where it isn't the case's own name. */
-const NAMED: Record<string, string> = { XMLHttpRequest: "fetch" };
+const NAMED: Record<string, string> = {
+  XMLHttpRequest: "fetch",
+  "node:http request over a peer's URL": "node:http request",
+  "node:http request to a host that parses as a peer's": "node:http request",
+  "node:http request to a socket": "node:http request",
+};
 
 function host() {
   return drive(

@@ -63,6 +63,10 @@ describe("node:http clients through the switch", () => {
                 res.on("end", () => log.push(["end"]));
               });
             }
+            if (a.kind === "options") {
+              http.get({ host: "::1", path: "/a", method: "DELETE" });
+              http.get({ host: "server.tear.test", defaultPort: 8081 });
+            }
             if (a.kind === "abort") {
               const req = http.request("http://server.tear.test/slow", { method: "GET" });
               req.on("error", (e) => log.push(["error", e.name]));
@@ -119,6 +123,15 @@ describe("node:http clients through the switch", () => {
     ok(await h.deliver(msg.chunk("client/0", "server", "client", "data: 2\n\n")));
     ok(await h.deliver(msg.end("client/0", "server", "client")));
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["chunk", "data: 1\n\n"], ["chunk", "data: 2\n\n"], ["end"]]);
+  });
+
+  test("http.get takes an IPv6 host, a method and a default port", async () => {
+    const h = client();
+    ok(await h.open({ urls: { server: "http://server.tear.test:8081", v6: "http://[::1]" } }));
+    expect(json(ok(await h.act({ kind: "options" })).out)).toMatchObject([
+      { to: "v6", method: "DELETE", url: "http://[::1]/a", headers: {} },
+      { to: "server", method: "GET", url: "http://server.tear.test:8081/", headers: {} },
+    ]);
   });
 
   test("destroying a request resets its connection", async () => {
@@ -667,7 +680,7 @@ async function runScenarios(engine: "bun" | "node", names: readonly string[]) {
   }
 }
 
-describe.each(["bun", "node"] as const)("node:http client timeouts, aborts and errors on %s", (engine) => {
+describe.each(["bun", "node"] as const)("node:http client options, timeouts, aborts and errors on %s", (engine) => {
   let expected: Record<string, ScenarioResult>;
   let run: Awaited<ReturnType<typeof runScenarios>>;
   // The expected order comes from running the same scenarios on real Node, now.

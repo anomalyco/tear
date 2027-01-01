@@ -9,9 +9,10 @@
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
 import { inspect, types } from "node:util";
-import { httpDestination } from "../system/hooks.ts";
+import { type HttpOptions, httpAddress, httpOptions } from "../system/hooks.ts";
 import { NULL_BODY } from "./body.ts";
 import { isFetchReset, refusalOf } from "./http-reset.ts";
+import { basic } from "./ws.ts";
 
 type Module = "node:http" | "node:https";
 
@@ -156,22 +157,17 @@ interface RequestOptions {
   headers?: Headers_;
   signal?: AbortSignal;
   timeout?: number;
+  auth?: string;
 }
 
-/** The URL and options a `request(url?, options?, cb?)` call names. */
+/** The URL and options a `request(url?, options?, cb?)` call names, as the engine reads them. */
 function parseArgs(module: Module, args: unknown[]): { url: string; opts: RequestOptions; cb: ((res: Readable) => void) | undefined } {
-  let url: URL | null = null;
-  let opts: RequestOptions = {};
-  let cb: ((res: Readable) => void) | undefined;
-  for (const a of args) {
-    if (typeof a === "function") cb = a as (res: Readable) => void;
-    else if (typeof a === "string") url = new URL(a);
-    else if (a instanceof URL) url = a;
-    else if (typeof a === "object" && a !== null) opts = { ...opts, ...(a as RequestOptions) };
-  }
-  if (url === null) url = new URL(httpDestination([opts], module === "node:https" ? "https:" : "http:"));
-  else if (opts.path !== undefined) url = new URL(opts.path, url);
-  return { url: url.href, opts, cb };
+  const opts = httpOptions(args) as HttpOptions & RequestOptions;
+  const headers = lowerHeaders(opts.headers);
+  // A list of headers goes out as it is.
+  if (opts.auth && !headers["authorization"] && !Array.isArray(opts.headers)) headers["authorization"] = basic(Buffer.from(opts.auth));
+  const cb = args.find((a) => typeof a === "function") as ((res: Readable) => void) | undefined;
+  return { url: httpAddress(opts, module === "node:https" ? "https:" : "http:"), opts: { ...opts, method: opts.method || "GET", signal: opts.signal || undefined, headers }, cb };
 }
 
 /** An `IncomingMessage`: a readable body with the head as properties. */
@@ -546,7 +542,7 @@ export class TearClientRequest extends EventEmitter {
 export function clientRequest(port: HttpPort, module: Module, get: boolean, args: unknown[]): TearClientRequest {
   const { url, opts, cb } = parseArgs(module, args);
   if (!port.routes(url)) throw port.escape(`${module} ${get ? "get" : "request"}`, url);
-  const req = new TearClientRequest(port, url, get ? { ...opts, method: "GET" } : opts, cb);
+  const req = new TearClientRequest(port, url, opts, cb);
   if (get) req.end();
   return req;
 }

@@ -31,6 +31,7 @@
 import { EventEmitter, getEventListeners } from "node:events";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
+import { urlToHttpOptions } from "node:url";
 import { types } from "node:util";
 import { SystemFailure } from "./contract.ts";
 import { libuvErrno } from "./errno.ts";
@@ -2630,15 +2631,42 @@ function safeJson(text: string): unknown {
 
 // --- Destinations, for escape messages.
 
+/** What `node:http` reads of its options to connect. */
+export interface HttpOptions {
+  protocol?: unknown;
+  hostname?: unknown;
+  host?: unknown;
+  port?: unknown;
+  defaultPort?: unknown;
+  path?: unknown;
+  socketPath?: unknown;
+  agent?: { protocol?: unknown; defaultPort?: unknown } | null;
+}
+
+/** The options of a `node:http` call, over its URL's, as the engine merges them. */
+export function httpOptions(args: unknown[]): HttpOptions {
+  const [input, options] = args;
+  const like = input as (URL & { auth?: unknown; path?: unknown }) | null | undefined;
+  const url = typeof input === "string" ? new URL(input) : like?.href && like.protocol && like.auth === undefined && like.path === undefined ? like : null;
+  return (url === null ? { ...(input as object) } : { ...urlToHttpOptions(url), ...(options as object) }) as HttpOptions;
+}
+
+/** The URL `node:http` connects to. A host that only reads as a peer's once parsed (`peer/x`, `x@peer`) gives one that's invalid, so no node's. */
+export function httpAddress(o: HttpOptions, protocol = "http:"): string {
+  if (o.socketPath) return `unix:${o.socketPath as string}`;
+  const host = encodeURIComponent(String(o.hostname || o.host || "localhost")).replaceAll("%3A", ":");
+  const path = String(o.path || "/");
+  const url = `${(o.protocol || protocol) as string}//${host.includes(":") ? `[${host}]` : host}:${Number(o.port || o.defaultPort || o.agent?.defaultPort || (protocol === "https:" ? 443 : 80))}${path.startsWith("/") ? "" : "/"}${path}`;
+  return URL.canParse(url) ? new URL(url).href : url;
+}
+
 /** Where a `node:http`-style call was going, for the error. */
 export function httpDestination(args: unknown[], protocol = "http:"): string {
-  const [a, b] = args;
-  if (typeof a === "string") return a;
-  if (a instanceof URL) return a.href;
-  const o = (a ?? b) as { protocol?: string; host?: string; hostname?: string; port?: number | string; path?: string } | undefined;
-  if (o === undefined || typeof o !== "object") return "(no destination)";
-  const host = o.hostname ?? o.host ?? "localhost";
-  return `${o.protocol ?? protocol}//${host}${o.port === undefined ? "" : `:${o.port}`}${o.path ?? "/"}`;
+  try {
+    return httpAddress(httpOptions(args), protocol);
+  } catch {
+    return typeof args[0] === "string" ? args[0] : "(no destination)";
+  }
 }
 
 function socketDestination(args: unknown[]): string {

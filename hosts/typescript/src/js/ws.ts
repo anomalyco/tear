@@ -102,7 +102,8 @@ function wsUrl(engine: "bun" | "node" | undefined, address: string | URL): strin
   return url.href;
 }
 
-const basic = (login: Buffer): string => `Basic ${login.toString("base64")}`;
+/** The `authorization` header for `login`. */
+export const basic = (login: Buffer): string => `Basic ${login.toString("base64")}`;
 
 const isObject = (value: unknown): value is object => Object(value) === value;
 
