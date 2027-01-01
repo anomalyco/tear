@@ -66,6 +66,7 @@ describe("node:http clients through the switch", () => {
             if (a.kind === "options") {
               http.get({ host: "::1", path: "/a", method: "DELETE" });
               http.get({ host: "server.tear.test", defaultPort: 8081 });
+              http.get("http://server.tear.test:8081/b", Object.assign(() => {}, { method: "PUT", hostname: "other.test" }));
             }
             if (a.kind === "abort") {
               const req = http.request("http://server.tear.test/slow", { method: "GET" });
@@ -125,12 +126,13 @@ describe("node:http clients through the switch", () => {
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["chunk", "data: 1\n\n"], ["chunk", "data: 2\n\n"], ["end"]]);
   });
 
-  test("http.get takes an IPv6 host, a method and a default port", async () => {
+  test("http.get takes an IPv6 host, a method and a default port, but no options from its callback", async () => {
     const h = client();
     ok(await h.open({ urls: { server: "http://server.tear.test:8081", v6: "http://[::1]" } }));
     expect(json(ok(await h.act({ kind: "options" })).out)).toMatchObject([
       { to: "v6", method: "DELETE", url: "http://[::1]/a", headers: {} },
       { to: "server", method: "GET", url: "http://server.tear.test:8081/", headers: {} },
+      { to: "server", method: "GET", url: "http://server.tear.test:8081/b", headers: {} },
     ]);
   });
 

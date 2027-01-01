@@ -14,6 +14,7 @@ export const ESCAPES: Record<string, () => Promise<unknown> | unknown> = {
   "node:http get": async () => (await import("node:http")).get({ hostname: "db.internal", port: 5432, path: "/" }),
   "node:http request over a peer's URL": async () => (await import("node:http")).request("http://u:p@server.tear.test/x", { hostname: "db.internal", port: "5432" }),
   "node:http request to a host that parses as a peer's": async () => (await import("node:http")).request({ hostname: "server.tear.test/x" }),
+  "node:http request to an https URL": async () => (await import("node:http")).request("https://example.com/a"),
   "node:http request to a socket": async () => (await import("node:http")).request("http://server.tear.test/x", { socketPath: "/run/db.sock" }),
   "node:https request": async () => (await import("node:https")).request("https://api.example.com/v1"),
   "node:dgram createSocket": async () => (await import("node:dgram")).createSocket("udp4"),
@@ -41,6 +42,7 @@ const DESTINATIONS: Record<string, string> = {
   "node:http get": "http://db.internal:5432/",
   "node:http request over a peer's URL": "http://db.internal:5432/x",
   "node:http request to a host that parses as a peer's": "http://server.tear.test%2Fx:80/",
+  "node:http request to an https URL": "https://example.com/a",
   "node:http request to a socket": "unix:/run/db.sock",
   "node:https request": "https://api.example.com/v1",
   "node:net connect": "redis.internal:6379",
@@ -58,6 +60,7 @@ const NAMED: Record<string, string> = {
   XMLHttpRequest: "fetch",
   "node:http request over a peer's URL": "node:http request",
   "node:http request to a host that parses as a peer's": "node:http request",
+  "node:http request to an https URL": "node:http request",
   "node:http request to a socket": "node:http request",
 };
 

@@ -2645,7 +2645,7 @@ export interface HttpOptions {
 
 /** The options of a `node:http` call, over its URL's, as the engine merges them. */
 export function httpOptions(args: unknown[]): HttpOptions {
-  const [input, options] = args;
+  const [input, options] = args.map((a) => (typeof a === "function" ? undefined : a)); // a callback's properties aren't options
   const like = input as (URL & { auth?: unknown; path?: unknown }) | null | undefined;
   const url = typeof input === "string" ? new URL(input) : like?.href && like.protocol && like.auth === undefined && like.path === undefined ? like : null;
   return (url === null ? { ...(input as object) } : { ...urlToHttpOptions(url), ...(options as object) }) as HttpOptions;
@@ -2656,7 +2656,8 @@ export function httpAddress(o: HttpOptions, protocol = "http:"): string {
   if (o.socketPath) return `unix:${o.socketPath as string}`;
   const host = encodeURIComponent(String(o.hostname || o.host || "localhost")).replaceAll("%3A", ":");
   const path = String(o.path || "/");
-  const url = `${(o.protocol || protocol) as string}//${host.includes(":") ? `[${host}]` : host}:${Number(o.port || o.defaultPort || o.agent?.defaultPort || (protocol === "https:" ? 443 : 80))}${path.startsWith("/") ? "" : "/"}${path}`;
+  const scheme = (o.protocol || protocol) as string;
+  const url = `${scheme}//${host.includes(":") ? `[${host}]` : host}:${Number(o.port || o.defaultPort || o.agent?.defaultPort || (scheme === "https:" ? 443 : 80))}${path.startsWith("/") ? "" : "/"}${path}`;
   return URL.canParse(url) ? new URL(url).href : url;
 }
 
