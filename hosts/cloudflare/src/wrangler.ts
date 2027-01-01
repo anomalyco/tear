@@ -269,15 +269,21 @@ const COMPATIBILITY = {
   autoReplyToClose: { since: "2026-04-07", on: "web_socket_auto_reply_to_close", off: "web_socket_manual_reply_to_close" },
 } as const;
 
+/** A date as workerd reads one: from 2000, and any day up to 31 in any month. */
+const DATE = /^[2-9]\d{3}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/;
+
 /**
  * Whether the Worker gets a behaviour: one of its flags says, or else its date does. Without a date
- * it gets the newest, as with `wrangler dev` (`wrangler deploy` needs a date).
+ * it gets the newest, as with `wrangler dev` (`wrangler deploy` needs a date). A date in the future
+ * is fine, so a trial doesn't depend on the day it runs.
  */
 export function compatible(config: Pick<WranglerConfig, "compatibilityDate" | "compatibilityFlags">, behaviour: keyof typeof COMPATIBILITY): boolean {
   const { since, on, off } = COMPATIBILITY[behaviour];
   const flags = config.compatibilityFlags;
+  const date = config.compatibilityDate ?? since;
+  if (!DATE.test(date)) throw new Error(`Invalid compatibility date: ${date}`);
   if (flags.includes(on) && flags.includes(off)) throw new Error(`Compatibility flags are mutually contradictory: ${on} vs ${off}`);
-  return flags.includes(on) || (!flags.includes(off) && (config.compatibilityDate ?? since) >= since);
+  return flags.includes(on) || (!flags.includes(off) && date >= since);
 }
 
 /**

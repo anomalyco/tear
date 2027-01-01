@@ -10,6 +10,7 @@ import { builtins } from "@tear/host/builtins";
 import { effect } from "@tear/host/effect";
 import type { WireMessage } from "@tear/host/system";
 import { cloudflare } from "../src/index.ts";
+import { TearWebSocket } from "../src/websocket.ts";
 import { compatible } from "../src/wrangler.ts";
 import { MS, Rig, T0 } from "./helpers.ts";
 
@@ -24,6 +25,9 @@ test.each([
   expect([has(before), has(since), has(null)]).toEqual([false, true, true]);
   expect([has(before, on), has(since, off), has(null, off)]).toEqual([true, false, false]);
   expect(() => has(since, on, off)).toThrow(`Compatibility flags are mutually contradictory: ${on} vs ${off}`);
+  // As on workerd, a day up to 31 is fine in any month.
+  expect(has("2027-02-30")).toBe(true);
+  for (const date of ["", "2026-3-17", "2026-13-01", "1999-01-01"]) expect(() => has(date)).toThrow(`Invalid compatibility date: ${date}`);
 });
 
 const dir = mkdtempSync(join(tmpdir(), "tear-cf-ws-compat-"));
@@ -43,6 +47,7 @@ writeFileSync(
     ws.addEventListener("close", (e) => {
       log.push("close:" + e.code + ":" + e.reason + ":" + ws.readyState);
       if (e.reason === "answer") (ws.send("late"), ws.close(4100, "mine"), log.push("answered:" + ws.readyState));
+      if (e.reason === "lost") setTimeout(() => { log.push("lost:" + ws.readyState); try { ws.send("late"); } catch {} }, 1000);
       if (e.reason === "answer later") setTimeout(() => ws.close(4100, "later"), 1000);
       if (e.reason === "throw") throw new Error("planned");
     });
@@ -89,8 +94,9 @@ writeFileSync(
         for (const [name, from, to] of [["client", server, webSocket], ["object", webSocket, server]]) {
           from.accept();
           from.addEventListener("message", (e) => {
-            if (name === "object" && e.data === "throw") throw new Error("planned");
-            if (name === "object" && e.data === "reject") return Promise.reject(new Error("planned"));
+            const err = e.data.endsWith("undefined") ? undefined : new Error("planned");
+            if (name === "object" && e.data.startsWith("throw")) throw err;
+            if (name === "object" && e.data.startsWith("reject")) return Promise.reject(err);
             to.send(e.data);
           });
           from.addEventListener("close", (e) => {
@@ -184,26 +190,29 @@ test("webSocketMessage always gets an ArrayBuffer", async () => {
 
 test.each(owners)("with a manual reply, a client waits for the app's own close, in its listener or later (%s)", async (owner) => {
   await boot(REPLY[1]);
-  const [never, now, later] = [await open(`/${owner}`), await open(`/${owner}`), await open(`/${owner}`)];
+  const [never, now, later, lost] = [await open(`/${owner}`), await open(`/${owner}`), await open(`/${owner}`), await open(`/${owner}`)];
   rig.wsClose(never, 4002, "never");
   rig.wsClose(now, 4002, "answer");
   rig.wsClose(later, 4002, "answer later");
+  rig.wsClose(lost, 4002, "lost");
+  // A connection lost after its close gives no second event, and the app can't send on it.
+  rig.wsReset(lost);
+  rig.sendFrom({ conn: never, from: "client", to: "worker", kind: "ws-ping" });
   await settled();
   expect([never, now, later].map((ws) => rig.frames(ws).slice(1))).toEqual([[], ["late", "close:4100:mine"], []]);
   await rig.timers(owner === "worker" ? "worker" : "do:Room/a", T0 + 1000n * MS);
-  // A connection lost after its close gives no second event.
-  rig.wsReset(never);
   await settled();
-  expect([never, later].map((ws) => rig.frames(ws).slice(1))).toEqual([[], ["close:4100:later"]]);
-  expect(await log(owner)).toEqual(["close:4002:never:2", "close:4002:answer:2", "answered:3", "close:4002:answer later:2"]);
+  expect([never, later, lost].map((ws) => rig.frames(ws).slice(1))).toEqual([[], ["close:4100:later"], []]);
+  expect(await log(owner)).toEqual(["close:4002:never:2", "close:4002:answer:2", "answered:3", "close:4002:answer later:2", "close:4002:lost:2", "lost:3"]);
 });
 
-test("with a manual reply, what a Worker's socket left runs until the app answers", async () => {
+test("with a manual reply, what a Worker's socket left runs until the app answers, or the connection is lost", async () => {
   await boot(REPLY[1]);
-  for (const [reason, left] of [["never", ["timer"]], ["answer later", []]] as const) {
+  for (const [reason, left] of [["never", ["timer"]], ["answer later", []], ["reset", []]] as const) {
     const ws = await open("/worker");
     rig.wsSend(ws, "timer");
     rig.wsClose(ws, 4002, reason);
+    if (reason === "reset") rig.wsReset(ws);
     await settled();
     await rig.timers("worker", T0 + 1000n * MS);
     await rig.timers("worker", T0 + 2000n * MS);
@@ -259,16 +268,52 @@ test.each([
   expect(await log("worker")).toEqual([...worker]);
 });
 
-test.each(["throw", "reject"])("a listener of a stub's socket that fails (%s) fails the turn", async (how) => {
+test.each([
+  ["throw", "planned"],
+  ["reject", "planned"],
+  ["throw undefined", "undefined"],
+  ["reject undefined", "undefined"],
+])("a listener of a stub's socket that fails (%s) fails the turn", async (how, message) => {
   for (const chosen of [builtins(), effect({ patchBuiltins: true })]) {
     runtime = chosen;
     await boot();
     const ws = await open("/relay");
     rig.wsSend(ws, how);
-    expect((await rig.run()).at(-1)).toMatchObject({ ok: false, error: { message: "planned" } });
+    expect((await rig.run()).at(-1)).toMatchObject({ ok: false, error: { message } });
     await rig.close();
   }
   await boot();
+});
+
+test.each(owners)("with a manual reply, a late answer doesn't reach the connection a restarted client opens by the same name (%s)", async (owner) => {
+  await boot(REPLY[1]);
+  const ws = await open(`/${owner}`);
+  rig.wsClose(ws, 4002, "answer later");
+  rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-open", url: `http://worker.tear.test/${owner}`, protocols: [] });
+  await settled();
+  await rig.timers(owner === "worker" ? "worker" : "do:Room/a", T0 + 1000n * MS);
+  rig.wsSend(ws, "hi");
+  await settled();
+  expect(rig.frames(ws)).toEqual(["ws-accept", "ws-accept", "hi"]);
+});
+
+test("with a manual reply, a lost connection isn't a close to answer", async () => {
+  await boot(REPLY[1]);
+  await open("/relay");
+  await rig.evict("worker");
+  await settled();
+  expect(await log("object")).toEqual(["close:1006:evicted:3"]);
+});
+
+test("a trial's socket defaults end with it, and contradictory flags leave another trial's globals alone", async () => {
+  await boot(BLOB[1], REPLY[1]);
+  const first = rig;
+  runtime = effect();
+  await expect(boot(...REPLY)).rejects.toThrow("Compatibility flags are mutually contradictory");
+  expect(globalThis).toHaveProperty("WebSocketPair");
+  await first.close();
+  const { binaryType, halfOpen } = new TearWebSocket("pair");
+  expect([binaryType, halfOpen]).toEqual(["blob", false]);
 });
 
 test("a relay that passes on a message after its client left, and throws, fails nothing", async () => {

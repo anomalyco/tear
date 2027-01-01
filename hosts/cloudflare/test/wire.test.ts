@@ -29,6 +29,7 @@ test("an outbound WebSocket's close is sent and heard once, and a lost connectio
     for (const m of peer) wire.deliver({ ...from, ...m });
     wire.close(true);
     expect(codes).toEqual([...seen]);
+    if (!app) expect(end.readyState).toBe(3);
     expect(sent.map((m) => m.kind)).toEqual([...kinds]);
   }
 });

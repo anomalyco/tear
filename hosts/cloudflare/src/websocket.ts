@@ -657,4 +657,5 @@ export function uninstallPlatformGlobals(): void {
     else g[k] = v;
   }
   saved = null;
+  defaults = NEWEST;
 }
