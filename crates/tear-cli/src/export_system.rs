@@ -7,9 +7,7 @@ use crate::export_cmd::{
     token_prefix, write_stdout, ExportGenerated, ExportOpts, Runner,
 };
 use crate::file_safety::atomic_write;
-use crate::output::{
-    shell_flag_word, shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict,
-};
+use crate::output::{shell_word_posix, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::system_cmd::{SystemExportReplayRequest, SystemFile};
 use crate::ts_worker::MbtCliResolver;
 use serde_json::{json, Value};
@@ -232,10 +230,17 @@ pub(crate) struct SystemRenderInput<'a> {
 }
 
 fn build_system_export_comment(opts: &ExportOpts, file: &str) -> String {
-    let mut parts = vec!["tear".to_owned(), "export".to_owned(), shell_word(file)];
+    // Generated test comments are checked into git and compared byte-for-byte by
+    // `tear export --pins --check`, so they always use POSIX quoting regardless of host OS.
+    let mut parts = vec![
+        "tear".to_owned(),
+        "export".to_owned(),
+        shell_word_posix(file),
+    ];
     if opts.plant_bug {
         if let Some(ref bn) = opts.bug_name {
-            parts.push(shell_flag_word("--bug-name", bn));
+            parts.push("--bug-name".to_owned());
+            parts.push(shell_word_posix(bn));
         } else {
             parts.push("--plant-bug".to_owned());
         }
@@ -243,29 +248,35 @@ fn build_system_export_comment(opts: &ExportOpts, file: &str) -> String {
     if opts.include_bug {
         parts.push("--include-bug".to_owned());
     }
-    parts.push(shell_flag_word("--replay", &opts.token));
+    parts.push("--replay".to_owned());
+    parts.push(shell_word_posix(&opts.token));
     if opts.runner != Runner::Vitest {
         parts.push("--runner".to_owned());
         parts.push(opts.runner.as_str().to_owned());
     }
     for c in &opts.conditions {
-        parts.push(shell_flag_word("--conditions", c));
+        parts.push("--conditions".to_owned());
+        parts.push(shell_word_posix(c));
     }
     parts.join(" ")
 }
 
 fn build_system_debug_comment(opts: &ExportOpts, file: &str) -> String {
-    let mut parts = vec!["tear".to_owned(), "test".to_owned(), shell_word(file)];
+    // Generated test comments must stay byte-identical across operating systems.
+    let mut parts = vec!["tear".to_owned(), "test".to_owned(), shell_word_posix(file)];
     if opts.plant_bug {
         if let Some(ref bn) = opts.bug_name {
-            parts.push(shell_flag_word("--bug-name", bn));
+            parts.push("--bug-name".to_owned());
+            parts.push(shell_word_posix(bn));
         } else {
             parts.push("--plant-bug".to_owned());
         }
     }
-    parts.push(shell_flag_word("--replay", &opts.token));
+    parts.push("--replay".to_owned());
+    parts.push(shell_word_posix(&opts.token));
     for c in &opts.conditions {
-        parts.push(shell_flag_word("--conditions", c));
+        parts.push("--conditions".to_owned());
+        parts.push(shell_word_posix(c));
     }
     parts.join(" ")
 }
@@ -1049,6 +1060,50 @@ mod tests {
         assert!(
             format_wire_frame(&frame).is_err(),
             "format_wire_frame must reject respond"
+        );
+    }
+
+    #[test]
+    fn system_export_and_debug_comments_always_use_posix_quoting() {
+        let opts = ExportOpts {
+            file: std::path::PathBuf::from("dir/it's.system.ts"),
+            display_file: None,
+            test: None,
+            token: "tpbt1_tok".to_owned(),
+            runner: Runner::Vitest,
+            name: None,
+            plant_bug: true,
+            bug_name: Some("it's \u{2019}bad".to_owned()),
+            bug_flags_from_cli: true,
+            include_bug: false,
+            rounds: false,
+            round_max_len: None,
+            conditions: vec!["@org/source".to_owned(), "a,b".to_owned()],
+            no_build: false,
+            prepare_component: false,
+            recording: None,
+        };
+        assert_eq!(
+            build_system_export_comment(&opts, "dir/it's.system.ts"),
+            "tear export 'dir/it'\\''s.system.ts' --bug-name 'it'\\''s \u{2019}bad' --replay tpbt1_tok --conditions @org/source --conditions a,b"
+        );
+        assert_eq!(
+            build_system_debug_comment(&opts, "dir/it's.system.ts"),
+            "tear test 'dir/it'\\''s.system.ts' --bug-name 'it'\\''s \u{2019}bad' --replay tpbt1_tok --conditions @org/source --conditions a,b"
+        );
+
+        let stop_opts = ExportOpts {
+            bug_name: Some("--%".to_owned()),
+            conditions: vec![],
+            ..opts
+        };
+        assert_eq!(
+            build_system_export_comment(&stop_opts, "chat.system.ts"),
+            "tear export chat.system.ts --bug-name --% --replay tpbt1_tok"
+        );
+        assert_eq!(
+            build_system_debug_comment(&stop_opts, "chat.system.ts"),
+            "tear test chat.system.ts --bug-name --% --replay tpbt1_tok"
         );
     }
 }

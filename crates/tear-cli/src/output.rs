@@ -138,10 +138,10 @@ pub enum Outcome {
 ///
 /// On Unix this formats a POSIX sh word (`'\''` for embedded single quotes). On Windows it
 /// formats a PowerShell single-quoted literal (`''` for embedded single quotes, plus doubling
-/// U+2018..=U+201B) and quotes characters or prefixes that PowerShell treats specially (`,`,
-/// leading `@`, leading `-`). For `--flag <value>` pairs, prefer [`shell_flag_word`] so an
-/// exact `--%` value is emitted inline (`--flag=--%`) and not eaten by PowerShell's native
-/// stop-parsing binder.
+/// U+2018..=U+201B), emits `@('--%')` for an exact positional `--%`, and quotes characters or
+/// prefixes that PowerShell treats specially (`,`, leading `@`, leading `-`). For
+/// `--flag <value>` pairs, prefer [`shell_flag_word`] so `--%` is emitted inline as
+/// `--flag=--%`.
 pub fn shell_word(s: &str) -> String {
     #[cfg(windows)]
     {
@@ -171,8 +171,9 @@ pub fn shell_flag_word(flag: &str, value: &str) -> String {
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-fn shell_word_posix(s: &str) -> String {
+/// `s` as one POSIX sh word, used on Unix and for checked-in generated file comments that must
+/// stay byte-identical across operating systems.
+pub(crate) fn shell_word_posix(s: &str) -> String {
     let plain = !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c));
@@ -190,15 +191,20 @@ fn shell_flag_word_posix(flag: &str, value: &str) -> String {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn shell_word_powershell(s: &str) -> String {
+    // PowerShell's native argument binder strips a standalone `--%` even when single-quoted
+    // (`'--%'`) and stops parsing the remainder of the line. Splatting a single-element array
+    // `@('--%')` passes `--%` intact as a positional argument while keeping following
+    // arguments parsed normally (flag-value pairs use `shell_flag_word` to emit `{flag}=--%`).
+    if s == "--%" {
+        return "@('--%')".to_owned();
+    }
     // PowerShell parses `,` as the array operator (parse error on `,` / `a,` / `a,,b`,
     // unary array on `,a`, and splits `a,b` when invoked through `.ps1` shims or functions),
     // leading `@` as splatting (`@foo` expands to empty; `@` and `@foo.bar` fail to parse),
     // and leading `-` as a parameter token (`-a.b` splits into `-a` and `.b`; `--` is
-    // consumed by shims). Note: PowerShell's native argument binder strips a standalone `--%`
-    // even when single-quoted (`'--%'`), so flag-value pairs must go through
-    // `shell_flag_word` (which emits `{flag}=--%`). Backslash is literal in PowerShell
-    // (backtick `` ` `` is the escape character), so unquoted Windows paths like
-    // `examples\counter` and `C:\work\app.ts` stay readable.
+    // consumed by shims). Backslash is literal in PowerShell (backtick `` ` `` is the escape
+    // character), so unquoted Windows paths like `examples\counter` and `C:\work\app.ts`
+    // stay readable.
     //
     // Inside a single-quoted literal, PowerShell treats ASCII `'` and the four Unicode curly
     // single quotes (U+2018..=U+201B) as string delimiters, so each must be doubled.
@@ -451,9 +457,10 @@ mod tests {
             ("@foo.bar", "'@foo.bar'"),
             ("@org/source", "'@org/source'"),
             // Leading `-` starts a parameter token (`-a.b` splits; `--` is consumed by shims).
-            // Standalone `--%` is handled inline by `shell_flag_word` (`--flag=--%`).
+            // Standalone `--%` uses `@('--%')` to bypass PowerShell's native stop-parsing check.
             ("-a.b", "'-a.b'"),
             ("--", "'--'"),
+            ("--%", "@('--%')"),
             ("-foo", "'-foo'"),
             // Spaces, quotes, and other PowerShell metacharacters.
             (
@@ -521,6 +528,7 @@ mod tests {
             assert_eq!(shell_word("a,b"), "'a,b'");
             assert_eq!(shell_word("@org/source"), "'@org/source'");
             assert_eq!(shell_word("-a.b"), "'-a.b'");
+            assert_eq!(shell_word("--%"), "@('--%')");
             assert_eq!(shell_word(r"C:\work\app.ts"), r"C:\work\app.ts");
         }
         #[cfg(not(windows))]
@@ -529,6 +537,7 @@ mod tests {
             assert_eq!(shell_word("a,b"), "a,b");
             assert_eq!(shell_word("@org/source"), "@org/source");
             assert_eq!(shell_word("-a.b"), "-a.b");
+            assert_eq!(shell_word("--%"), "--%");
             assert_eq!(shell_word(r"C:\work\app.ts"), r"'C:\work\app.ts'");
         }
     }
@@ -538,22 +547,28 @@ mod tests {
     fn shell_word_round_trips_through_pwsh_and_split_shell_words() {
         use std::path::PathBuf;
         use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         // Write a tiny `.ps1` probe in Cargo's target directory (never `%TEMP%`) so outer
         // `pwsh` invokes inner `pwsh.exe` across a real Windows native-process `CreateProcess`
         // argv boundary (`[Environment]::GetCommandLineArgs()`), exercising PowerShell's real
         // native command argument binder (`PSNativeCommandArgumentPassing`).
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
         struct ProbeFile(PathBuf);
         impl Drop for ProbeFile {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
             }
         }
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
         let probe_path = std::env::current_exe()
             .expect("current test exe")
             .parent()
             .expect("target dir")
-            .join(format!("tear-shell-word-probe-{}.ps1", std::process::id()));
+            .join(format!(
+                "tear-shell-word-probe-{}-{seq}.ps1",
+                std::process::id()
+            ));
         std::fs::write(
             &probe_path,
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n\
@@ -599,6 +614,7 @@ mod tests {
             "@org/source",
             "-a.b",
             "--",
+            "--%",
             "$env:PATH",
             "a`nb",
             "a;b",
@@ -636,6 +652,18 @@ mod tests {
             assert_eq!(got, raw, "round-trip mismatch for {raw:?}");
         }
 
+        // Verify positional `shell_word("--%")` (`@('--%')`) preserves `--%` AND leaves a
+        // following quoted argument (`'a b'`) intact across the native argv boundary.
+        let positional_stop = [shell_word("--%"), shell_word("a b")].join(" ");
+        let pos_out = run_native_pwsh(&positional_stop).expect("pwsh ran above");
+        assert!(
+            pos_out.status.success(),
+            "pwsh failed for {positional_stop}: {}",
+            String::from_utf8_lossy(&pos_out.stderr)
+        );
+        let pos_argv: Vec<String> = serde_json::from_slice(&pos_out.stdout).expect("valid json");
+        assert_eq!(pos_argv, ["--%", "a b"]);
+
         // Verify `shell_flag_word` preserves `--%` inline AND leaves subsequent quoted
         // arguments (like `--test 'a b'`) intact across the native argv boundary.
         let flag_line = [
@@ -670,12 +698,17 @@ mod tests {
         // Negative checks (planted bugs): confirm the native probe catches standalone `'--%'`
         // being eaten and splitting `'a b'`, old POSIX `'\''`, and undoubled curly quotes.
         let broken_stop = run_native_pwsh("--host '--%' --test 'a b'").expect("pwsh ran above");
+        assert!(
+            broken_stop.status.success(),
+            "expected pwsh to run probe with mangled args, stderr: {}",
+            String::from_utf8_lossy(&broken_stop.stderr)
+        );
         let broken_stop_argv: Vec<String> =
-            serde_json::from_slice(&broken_stop.stdout).unwrap_or_default();
-        assert_ne!(
+            serde_json::from_slice(&broken_stop.stdout).expect("valid json from probe");
+        assert_eq!(
             broken_stop_argv,
-            ["--host", "--%", "--test", "a b"],
-            "expected standalone '--%' to be mangled by PowerShell's native binder"
+            ["--host", "--test", "a", "b"],
+            "expected standalone '--%' to be stripped and split following quoted args"
         );
         for (label, broken, expected) in [
             ("POSIX quoting", shell_word_posix("it's"), vec!["it's"]),
@@ -686,11 +719,20 @@ mod tests {
             ),
         ] {
             let bad = run_native_pwsh(&broken).expect("pwsh ran above");
-            let bad_argv: Vec<String> = serde_json::from_slice(&bad.stdout).unwrap_or_default();
-            assert!(
-                !bad.status.success() || bad_argv != expected,
-                "expected {label} ({broken}) to fail in pwsh, got {bad_argv:?}"
-            );
+            if bad.status.success() {
+                let bad_argv: Vec<String> =
+                    serde_json::from_slice(&bad.stdout).expect("valid json from probe");
+                assert_ne!(
+                    bad_argv, expected,
+                    "expected {label} ({broken}) to fail in pwsh, got {bad_argv:?}"
+                );
+            } else {
+                assert!(
+                    bad.stdout.is_empty(),
+                    "expected {label} ({broken}) to fail before running the probe, got stdout {:?}",
+                    String::from_utf8_lossy(&bad.stdout)
+                );
+            }
         }
 
         // End-to-end check: a `--host` command formatted by `shell_flag_word`, parsed back by
