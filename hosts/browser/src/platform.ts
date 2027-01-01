@@ -260,7 +260,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private lastFrame: Promise<unknown> = Promise.resolve();
   /** The running hook's wheel and touch events that wait for a displayed frame. */
   private waitingInputs = new Set<Promise<unknown>>();
-  /** Waits for a popup's first frame. */
+  /** Waits for the first frame of a popup's document. */
   private firstFrames = new WeakMap<Page, () => Promise<void>>();
   private app: App | undefined;
   private started = false;
@@ -777,8 +777,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   }
 
   /**
-   * Chromium drops input to a new window until its first frame. A locator's click waits for frames by itself, but a key
-   * press, `page.mouse` and input over CDP don't, so the popup's first action or input waits here for one.
+   * Chromium drops input to a new document in a popup until its first frame. A locator's click waits for frames by itself,
+   * but a key press, `page.mouse` and input over CDP don't, so a popup's actions and input wait here for that frame.
    */
   private drawBeforeInput(popup: Page): void {
     let drawn: Promise<void> | null = null;
@@ -786,8 +786,9 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const cdp = this.popupCdps.get(popup);
       if (cdp !== undefined) await this.plainFrame(cdp);
     }));
+    popup.on("framenavigated", (frame) => { if (frame === popup.mainFrame()) drawn = null; });
     this.firstFrames.set(popup, draw);
-    void popup.addLocatorHandler(popup.locator(":root"), draw, { times: 1, noWaitAfter: true }).catch(() => {});
+    void popup.addLocatorHandler(popup.locator(":root"), draw, { noWaitAfter: true }).catch(() => {});
     for (const [device, names] of [[popup.keyboard, ["down", "up", "press", "type"]], [popup.mouse, ["move", "down", "up", "click", "wheel"]]] as const) {
       const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<void>>;
       for (const name of names) {

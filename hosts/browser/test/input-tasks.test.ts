@@ -349,6 +349,27 @@ for (const [device, event] of [["keyboard", "keyup"], ["mouse", "mouseup"]] as c
   }, 60_000);
 }
 
+describe.skipIf(process.platform === "darwin")("input to a popup that loads a new document after its first input", () => {
+  for (const [name, press] of [
+    ["page.keyboard", (popup) => popup.keyboard.press("Enter")],
+    ["a locator", (popup) => popup.locator("#post").press("Enter")],
+    ["CDP", async (popup) => {
+      const cdp = await popup.context().newCDPSession(popup);
+      await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+    }],
+  ] as [string, (popup: Page) => Promise<void>][]) test(name, async () => {
+    const run = async (page: Page) => {
+      await openPopup(page);
+      const popup = popupOf(page);
+      await popup.press("#post", "a");
+      await popup.reload();
+      await popup.evaluate("document.getElementById('post').focus()");
+      await press(popup);
+    };
+    expect(await fastAndSlow(run)).toEqual([["message"], ["message"]]);
+  }, 60_000);
+});
+
 // Overlapping frames make Chromium's GPU process exit.
 test.skipIf(process.platform === "darwin")("a popup's first frame waits for the one being drawn", async () => {
   const h = harness(host);
