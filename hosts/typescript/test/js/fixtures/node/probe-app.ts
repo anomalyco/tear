@@ -184,7 +184,7 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
       try {
         g.send("early");
       } catch (err) {
-        earlyError = `${err instanceof DOMException}:${(err as DOMException).name}`;
+        earlyError = `${err instanceof DOMException}:${(err as DOMException).name}:${(err as DOMException).message}`;
       }
       g.addEventListener("message", async (ev) => {
         const data = ev.data as unknown;

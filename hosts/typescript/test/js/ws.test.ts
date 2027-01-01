@@ -60,6 +60,14 @@ const detached = [new ArrayBuffer(4), runInNewContext("new ArrayBuffer(4)") as A
   return all;
 });
 
+/** Views on a buffer that has shrunk past them. */
+const shrunk = (() => {
+  const buffer = new ArrayBuffer(4, { maxByteLength: 4 });
+  const views = [new Uint8Array(buffer, 2, 2), new DataView(buffer, 2, 2)];
+  buffer.resize(1);
+  return views;
+})();
+
 /** Text cut halfway through an emoji, whole text, and bytes that aren't UTF-8: half an emoji, encoded. */
 const HALVES = ["hi 👋".slice(0, 4), "👋 hi".slice(1), "👋 é", new Uint8Array([0xed, 0xa0, 0xbd])];
 /** What a message carries: its text, its bytes, or a close's code and reason. */
@@ -1657,8 +1665,8 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
               return String((socket[name] as BunSocket["ping"])(...data));
             } catch (err) {
               const { name: type, code, message } = err as Error & { code?: unknown };
-              // tear words these two its own way.
-              return [type, code, ...(type === "InvalidStateError" || message.startsWith("Cannot convert") ? [] : [message])].join(" ");
+              // tear words this one its own way.
+              return [type, code, ...(message.startsWith("Cannot convert") ? [] : [message])].join(" ");
             }
           }),
         );
@@ -2164,7 +2172,7 @@ describe("Bun.serve's websocket handlers", () => {
   });
 
   // What Bun 1.4.4, 1.4.5 and 1.5.0 do over a real connection.
-  test("Bun.serve's sockets send the bytes of a Blob, or another realm's or a detached buffer, in the order of the calls, or throw for what a call doesn't take, as Bun does", async () => {
+  test("Bun.serve's sockets send the bytes of a Blob, or another realm's, a detached or a shrunk buffer, in the order of the calls, or throw for what a call doesn't take, as Bun does", async () => {
     type Send = "ping" | "pong" | "send" | "sendText" | "sendBinary";
     type Socket = Record<Send, (data: unknown) => number> & Record<"publish" | "publishText" | "publishBinary", (topic: string, data: unknown) => number> & { close(): void };
     let sock: Socket | null = null;
@@ -2228,7 +2236,7 @@ describe("Bun.serve's websocket handlers", () => {
       expect(await attempt(() => sock!.ping(data))).toEqual([2, ["a/0", "ws-ping", "ab"]]);
       expect(await attempt(() => sock!.send(data))).toEqual([2, ["a/0", "ws-message", "ab"]]);
     }
-    for (const data of detached) {
+    for (const data of [...detached, ...shrunk]) {
       for (const name of ["ping", "pong"] as const) expect(await attempt(() => sock![name](data))).toEqual([0, ["a/0", `ws-${name}`, ""]]);
       for (const name of ["send", "sendBinary"] as const) expect((await attempt(() => sock![name](data))).slice(1)).toEqual([["a/0", "ws-message", ""]]);
       for (const name of ["publish", "publishBinary"] as const) expect((await attempt(() => sock![name]("room", data))).slice(1)).toEqual([["b/0", "ws-message", ""]]);
@@ -2276,7 +2284,7 @@ describe("Bun.serve's websocket handlers", () => {
     // A closed socket's sends don't look at the data, and its publishes do.
     for (const [name, data] of [...mistyped, ["sendBinary", Symbol("s")] as const]) expect(await attempt(() => sock![name](data))).toEqual([0]);
     await publishes();
-    for (const data of [parts(), file, new Blob(["x".repeat(126)]), ...detached]) {
+    for (const data of [parts(), file, new Blob(["x".repeat(126)]), ...detached, ...shrunk]) {
       for (const name of ["ping", "pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](data))).toEqual([0]);
     }
   });
@@ -2433,6 +2441,51 @@ describe("the ws package, shimmed", () => {
     ok(await h.deliver(ws.text("client/0", "server", "client", "x")));
     ok(await h.deliver(ws.reset("client/0", "server", "client")));
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["open"], ["message", "x", false], ["close", 1006]]);
+  });
+
+  // What a real ws does, on Node and on Bun.
+  test("a detached Buffer goes out empty, and another view on a detached buffer throws", async () => {
+    let [client, server]: (WsSocket | null)[] = [null, null];
+    let data: unknown;
+    const h = track(
+      drive(
+        js<null, null>({
+          runtime: builtins(),
+          start: () => {
+            new WsServer({ port: 8080 }).on("connection", (socket: WsSocket) => void (server = socket));
+            client = new WsSocket("ws://server.tear.test/");
+            return null;
+          },
+          act: () =>
+            [client!, server!].flatMap((socket) =>
+              (["send", "ping", "pong"] as const).map((name) => {
+                try {
+                  return (socket[name] as (data: unknown) => void)(data);
+                } catch (err) {
+                  return (err as Error).name;
+                }
+              }),
+            ),
+        }),
+        "client",
+      ),
+    );
+    ok(await h.open());
+    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.open("c/0", "c", "client", "ws://client.tear.test/")));
+    const buffer = new ArrayBuffer(4);
+    const views = [new Uint8Array(buffer, 1, 2), new DataView(buffer, 1, 2)];
+    data = Buffer.from(buffer, 1, 2);
+    structuredClone(buffer, { transfer: [buffer] });
+    const sent = ok(await h.act(null));
+    expect(sent.result).toEqual(Array(6).fill(null));
+    expect(json(sent.out).map((m: { conn: string; kind: string; body: unknown }) => [m.conn, m.kind, m.body])).toEqual(
+      ["client/0", "c/0"].flatMap((conn) => ["ws-message", "ws-ping", "ws-pong"].map((kind) => [conn, kind, { bytes: "" }])),
+    );
+    for (data of [buffer, ...views]) {
+      const { result, out } = ok(await h.act(null));
+      expect([result, out]).toEqual([Array(6).fill("TypeError"), []]);
+    }
   });
 
   test("Bun's built-in ws module is the shim while a node runs, and itself otherwise", async () => {

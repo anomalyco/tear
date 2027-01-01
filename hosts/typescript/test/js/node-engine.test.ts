@@ -234,7 +234,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
           '  const ws = new WebSocket("ws://127.0.0.1:" + srv.address().port + "/bin");',
           "  const initialBinaryType = ws.binaryType;",
           '  let earlyError = "";',
-          '  try { ws.send("early"); } catch (err) { earlyError = `${err instanceof DOMException}:${err.name}`; }',
+          '  try { ws.send("early"); } catch (err) { earlyError = `${err instanceof DOMException}:${err.name}:${err.message}`; }',
           '  ws.addEventListener("message", async (ev) => {',
           "    const isBlob = ev.data instanceof Blob;",
           "    const bytes = isBlob ? [...new Uint8Array(await ev.data.arrayBuffer())] : [];",
@@ -256,7 +256,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
 
     expect(realNode).toEqual({
       initialBinaryType: "blob",
-      earlyError: "true:InvalidStateError",
+      earlyError: "true:InvalidStateError:Sent before connected.",
       isBlob: true,
       bytes: [7, 8],
     });
