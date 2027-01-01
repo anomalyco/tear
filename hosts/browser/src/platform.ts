@@ -610,7 +610,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     let stillSince = started;
     try {
       while (!box.done) {
-        await this.pulsePinned(this.now()).catch(() => {});
+        await Promise.race([this.pulsePinned(this.now()).catch(() => {}), timeout]);
         if (box.done) break;
         if (beginFrameControlEnabled()) await Promise.race([this.plainFrames(), timeout]);
         await Promise.race([p, realDelay(ACT_POLL_MS)]);
@@ -686,7 +686,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private async releaseHeldTasks(timeout: Promise<never>): Promise<void> {
     this.hookRunning = false;
     if (beginFrameControlEnabled()) {
-      await this.pulsePinned(this.now()).catch(() => {});
+      await Promise.race([this.pulsePinned(this.now()).catch(() => {}), timeout]);
       await Promise.race([this.plainFrames(), timeout]);
     } else {
       await this.popupsReady();
@@ -804,7 +804,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const draw = () => (drawn ??= first().catch((err) => { drawn = null; throw err; }));
     popup.on("framenavigated", (frame) => { if (frame === popup.mainFrame()) drawn = null; });
     this.firstFrames.set(popup, draw);
-    void popup.addLocatorHandler(popup.locator(":root"), () => draw().catch(() => {}), { noWaitAfter: true }).catch(() => {});
+    // Playwright goes on with the action once this settles, so it doesn't after a timeout.
+    void popup.addLocatorHandler(popup.locator(":root"), () => draw().catch(() => new Promise(() => {})), { noWaitAfter: true }).catch(() => {});
     for (const [device, names] of [[popup.keyboard, ["down", "up", "press", "type"]], [popup.mouse, ["move", "down", "up", "click", "wheel"]]] as const) {
       const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<void>>;
       for (const name of names) {

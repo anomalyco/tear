@@ -403,6 +403,7 @@ describe.skipIf(process.platform === "darwin")("an act that times out while it w
   for (const [name, run] of [
     ["during the act", async (_page, hold) => { hold(); await Bun.sleep(300); }],
     ["at its end", async (_page, hold) => { await Bun.sleep(300); hold(); }],
+    ["of a popup that is opening", async (page, hold) => { await page.evaluate("void open('/')"); hold(); }],
     ["for a scroll", async (page) => {
       await page.evaluate("addEventListener('wheel', () => void document.startViewTransition(() => new Promise(() => {})), { once: true })");
       await page.mouse.wheel(0, 40);
@@ -443,7 +444,7 @@ describe.skipIf(process.platform === "darwin")("an act that times out while it w
   }, 90_000);
 });
 
-test.skipIf(process.platform === "darwin")("a key press whose popup frame stays unanswered isn't sent after its act, and the next act's arrives", async () => {
+test.skipIf(process.platform === "darwin")("key presses whose popup frame stays unanswered aren't sent after their act, and the next act's arrives", async () => {
   const h = harness(host);
   await h.open();
   let restore = () => {};
@@ -464,7 +465,7 @@ test.skipIf(process.platform === "darwin")("a key press whose popup frame stays 
         return send();
       });
       held = true;
-      await press(page);
+      await Promise.all([press(page), popupOf(page).press("#post", "Enter", { timeout: 60_000 })]);
     });
     expect(r.ok ? "ok" : r.error.message).toContain("act on web didn't finish in 30000 ms");
     held = false;
