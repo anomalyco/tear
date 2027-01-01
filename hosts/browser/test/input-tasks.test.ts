@@ -209,6 +209,21 @@ test("the mouse wheel", async () => {
   expect(await fastAndSlow(wheel)).toEqual(Array(2).fill(["message", "task", "timer"]));
 }, 60_000);
 
+test.skipIf(process.platform === "darwin")("one turn of the wheel scrolls the page right after it navigates", async () => {
+  const h = harness(browser<void, null, number>({ files, observe: (page) => page.evaluate("scrollY"), act: async (page) => {
+    await page.goto(new URL("/?next", page.url()).href);
+    await page.evaluate(tall);
+    await page.mouse.wheel(0, 40);
+  } }));
+  await h.open();
+  try {
+    ok(await h.act(null));
+    expect(await h.observe<number>()).toBe(40);
+  } finally {
+    await h.close();
+  }
+}, 60_000);
+
 test("one turn of the wheel scrolls once in a fast and a slow act", async () => {
   const scrolled: unknown[] = [];
   for (const ms of [0, 400]) {
@@ -252,7 +267,8 @@ test.skipIf(process.platform === "darwin")("a touch that scrolls the page scroll
   expect(scrolled).toEqual([45, 45]);
 }, 90_000);
 
-test("a key that scrolls the page scrolls as far in a fast and a slow act", async () => {
+// On macOS the distance depends on how long the act takes.
+test.skipIf(process.platform === "darwin")("a key that scrolls the page scrolls as far in a fast and a slow act", async () => {
   const seen: number[][] = [];
   for (const ms of [0, 400]) {
     const h = harness(browser<void, null, number[]>({ files, observe: (page) => page.evaluate("tops"), act: async (page) => {
@@ -327,19 +343,26 @@ test.skipIf(process.platform === "darwin")("a popup's key press posts its tasks 
   expect(await fastAndSlow(run, openPopup)).toEqual(Array(2).fill(["message", "task", "scroll", "timer"]));
 }, 60_000);
 
-test.skipIf(process.platform === "darwin")("a main-page click leaves the popup's timer ahead of animationstart", async () => {
-  const run = async (page: Page) => {
-    await popupOf(page).evaluate(`
-      document.head.insertAdjacentHTML("beforeend", "<style>@keyframes fade { to { opacity: .5 } }</style>");
-      document.body.onanimationstart = () => log.push("animationstart");
-      opener.document.getElementById("plain").onclick = () => {
-        document.body.style.animation = "fade 1s";
-        setTimeout(() => log.push("timer"), 0);
-      }`);
-    await page.click("#plain");
-  };
-  expect(await fastAndSlow(run, openPopup)).toEqual(Array(2).fill(["timer", "animationstart"]));
-}, 60_000);
+describe.skipIf(process.platform === "darwin")("a popup's 0 ms timer comes before its animationstart", () => {
+  for (const [name, then] of [
+    ["after a click in the page", async () => {}],
+    ["and a lookup in the popup", (popup) => popup.$("body")],
+    ["and a key press in the popup", (popup) => popup.keyboard.press("a")],
+  ] as [string, (popup: Page) => Promise<unknown>][]) test(name, async () => {
+    const run = async (page: Page) => {
+      await popupOf(page).evaluate(`
+        document.head.insertAdjacentHTML("beforeend", "<style>@keyframes fade { to { opacity: .5 } }</style>");
+        document.body.onanimationstart = () => log.push("animationstart");
+        opener.document.getElementById("plain").onclick = () => {
+          document.body.style.animation = "fade 1s";
+          setTimeout(() => log.push("timer"), 0);
+        }`);
+      await page.click("#plain");
+      await then(popupOf(page));
+    };
+    expect(await fastAndSlow(run, openPopup)).toEqual(Array(2).fill(["timer", "animationstart"]));
+  }, 60_000);
+});
 
 test.skipIf(process.platform === "darwin")("a touch in a popup doesn't display a frame in its opener", async () => {
   const run = async (page: Page) => {
@@ -452,6 +475,7 @@ describe.skipIf(process.platform === "darwin")("input to a popup in the act that
       await popup.press("#plain", "Enter");
     }],
     ["a forced click", (popup) => popup.click("#plain", { force: true })],
+    ["a locator's forced click", (popup) => popup.locator("#plain").click({ force: true })],
     ["clearing a field, which presses Delete", async (popup) => {
       await popup.evaluate("document.body.innerHTML += '<input id=field value=old oninput=log.push(&quot;click&quot;)>'");
       await popup.locator("#field").clear();
@@ -574,6 +598,7 @@ test.skipIf(process.platform === "darwin")("key presses whose popup frame stays 
       await popupOf(page).keyboard.press("Enter");
     };
     const r = await h.act(async (page: Page) => {
+      await popupOf(page).reload();
       restore = await intercept(page, async (method, send) => {
         if (method !== "HeadlessExperimental.beginFrame") return send();
         frames += 1;
@@ -662,6 +687,7 @@ test.skipIf(process.platform === "darwin")("a popup that closes while its frame 
     const drew = new Set<Session>();
     ok(await h.act(openPopup));
     ok(await h.act(async (page: Page) => {
+      await popupOf(page).reload();
       const proto = Object.getPrototypeOf(await page.context().newCDPSession(page)) as Session;
       const { send } = proto;
       restore = () => { proto.send = send; };

@@ -267,8 +267,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private frames = frameQueue();
   /** What the running hook waits for that needs frames in a window, and whether they have to be displayed. */
   private waiting = new Set<{ page: Page; displayed: boolean }>();
-  /** Waits for the first frame of a popup's document. */
-  private firstFrames = new WeakMap<Page, () => Promise<void>>();
+  /** Each window's document, and whether it has had a frame. Chromium drops input to it before that. */
+  private documents = new WeakMap<Page, { drawn: boolean; drawing?: Promise<void> }>();
   private app: App | undefined;
   private started = false;
   private nextTimer: bigint | null = null;
@@ -484,7 +484,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
 
     if (beginFrameControlEnabled()) this.watchTouch(context);
     const page = await context.newPage();
-    if (beginFrameControlEnabled()) this.watchWheel(page);
+    if (beginFrameControlEnabled()) this.watchWindow(page);
     this.pageRef = page;
     const cdp = await context.newCDPSession(page);
     this.cdp = cdp;
@@ -494,7 +494,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     context.on("page", (popup) => {
       if (this.context !== context || popup === this.pageRef) return;
       if (beginFrameControlEnabled()) {
-        this.watchWheel(popup);
+        this.watchWindow(popup);
         this.drawBeforeInput(popup);
       }
       const init = this.configurePopupPage(context, popup).finally(() => {
@@ -729,8 +729,13 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const frames = this.frames;
     const frame = frames.last.then(() => {
       if (frames !== this.frames) return frames.ended;
-      if (cdp !== this.cdp && ![...this.popupCdps.values()].includes(cdp)) throw new Error("the window is closed");
-      return cdp.send("HeadlessExperimental.beginFrame", options);
+      const page = cdp === this.cdp ? this.pageRef : [...this.popupCdps].find(([, session]) => session === cdp)?.[0];
+      if (!page) throw new Error("the window is closed");
+      const document = this.documents.get(page);
+      return cdp.send("HeadlessExperimental.beginFrame", options).then((drawn) => {
+        if (document !== undefined) document.drawn = true;
+        return drawn;
+      });
     });
     frames.last = frame.catch(() => {});
     return Promise.race([frame, frames.ended]);
@@ -739,6 +744,18 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private endFrames(reason: Error): void {
     this.frames.end(reason);
     this.frames = frameQueue();
+  }
+
+  private async firstFrame(page: Page): Promise<void> {
+    const document = this.documents.get(page);
+    if (document === undefined || document.drawn) return;
+    const first = async () => {
+      const { ended } = this.frames;
+      await Promise.race([this.popupsReady(), ended]);
+      const cdp = page === this.pageRef ? this.cdp : this.popupCdps.get(page);
+      if (cdp) await Promise.race([this.plainFrame(page, cdp), ended]);
+    };
+    await (document.drawing ??= first().finally(() => { delete document.drawing; }));
   }
 
   /**
@@ -760,11 +777,13 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     return [...this.waiting].some((wait) => wait.page === page && (wait.displayed || !displayed));
   }
 
-  private watchWheel(page: Page): void {
+  private watchWindow(page: Page): void {
+    this.documents.set(page, { drawn: false });
+    page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) this.documents.set(page, { drawn: false }); });
     const wheel = page.mouse.wheel.bind(page.mouse);
     page.mouse.wheel = (deltaX, deltaY) => {
       const { waiting } = this;
-      return this.whileWaiting(page, true, wheel(deltaX, deltaY).then(() => this.commitScroll(page, waiting)));
+      return this.whileWaiting(page, true, this.firstFrame(page).then(() => wheel(deltaX, deltaY)).then(() => this.commitScroll(page, waiting)));
     };
   }
 
@@ -796,59 +815,42 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         return this.whileWaiting(page, true, moved ? sent.then((r) => this.commitScroll(page, waiting).then(() => r)) : sent);
       };
       session.send = (method: string, params?: object, options?: object) => {
-        const draw = method.startsWith("Input.") ? this.firstFrames.get(page) : undefined;
-        return draw === undefined ? send(method, params, options) : draw().then(() => send(method, params, options));
+        const lost = page === this.pageRef ? /^Input\.dispatchTouchEvent$/ : /^Input\.dispatch(Key|Mouse|Touch)Event$/;
+        return lost.test(method) ? this.firstFrame(page).then(() => send(method, params, options)) : send(method, params, options);
       };
       return session;
     };
   }
 
   /**
-   * Chromium drops input to a new document in a popup until its first frame. A locator's click waits for frames by itself,
-   * but a key press, `page.mouse` and input over CDP don't, so a popup's actions and input wait here for that frame.
-   * Playwright runs no locator handler for a forced click, an element handle or a page without height.
+   * Chromium drops a popup's keys and clicks until the first frame of its document, so these wait for one. Calls that
+   * arrive without it don't, as a frame changes the order of the popup's tasks.
    */
   private drawBeforeInput(popup: Page): void {
-    let drawn: Promise<void> | null = null;
-    const first = async () => {
-      const { ended } = this.frames;
-      await Promise.race([this.popupsReady(), ended]);
-      const cdp = this.popupCdps.get(popup);
-      if (cdp !== undefined) await Promise.race([this.plainFrame(popup, cdp), ended]);
-    };
-    const draw = () => (drawn ??= first().catch((err) => { drawn = null; throw err; }));
-    popup.on("framenavigated", (frame) => { if (frame === popup.mainFrame()) drawn = null; });
-    this.firstFrames.set(popup, draw);
-    // Playwright's pointer actions wait until the element has stayed in place for two frames.
-    const watch = (target: object) => {
+    const wrap = (target: object, names: string[], around: (send: () => Promise<unknown>, args: unknown[]) => Promise<unknown>) => {
       const methods = target as Record<string, (...args: unknown[]) => Promise<unknown>>;
-      for (const name of ["click", "dblclick", "hover", "check", "uncheck", "tap", "dragAndDrop", "scrollIntoViewIfNeeded", "waitForElementState"]) {
+      for (const name of names) {
         const send = methods[name]?.bind(target);
-        if (send) methods[name] = (...args) => this.whileWaiting(popup, false, send(...args));
+        if (send !== undefined) methods[name] = (...args) => around(() => send(...args), args);
       }
-      for (const name of ["$", "$$", "waitForSelector"]) {
-        const find = methods[name]!.bind(target);
-        methods[name] = async (...args) => {
-          const result = await find(...args);
-          for (const handle of Array.isArray(result) ? result : [result]) if (handle) watch(handle);
-          return result;
-        };
-      }
+    };
+    const afterFrame = (send: () => Promise<unknown>) => this.firstFrame(popup).then(send);
+    const watch = (target: object) => {
+      // These wait until the element has stayed in place for two frames.
+      wrap(target, ["click", "dblclick", "hover", "check", "uncheck", "tap", "dragAndDrop", "scrollIntoViewIfNeeded", "waitForElementState"], (send) => this.whileWaiting(popup, false, afterFrame(send)));
+      wrap(target, ["press", "type"], afterFrame);
+      // Playwright empties a field with the Delete key.
+      wrap(target, ["fill"], (send, args) => (args.includes("") ? afterFrame(send) : send()));
+      wrap(target, ["$", "$$", "waitForSelector"], async (send) => {
+        const found = await send();
+        for (const handle of Array.isArray(found) ? found : [found]) if (handle) watch(handle);
+        return found;
+      });
     };
     popup.frames().forEach(watch);
     popup.on("frameattached", watch);
-    // Playwright goes on with the action once this settles, so it doesn't after a timeout.
-    void popup.addLocatorHandler(popup.locator(":root"), () => draw().catch(() => new Promise(() => {})), { noWaitAfter: true }).catch(() => {});
-    for (const [device, names] of [[popup.keyboard, ["down", "up", "press", "type"]], [popup.mouse, ["move", "down", "up", "click", "wheel"]], [popup, ["click", "press", "$"]]] as const) {
-      const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
-      for (const name of names) {
-        const send = methods[name]!.bind(device);
-        methods[name] = async (...args) => {
-          await draw();
-          return send(...args);
-        };
-      }
-    }
+    wrap(popup.keyboard, ["down", "up", "press", "type"], afterFrame);
+    wrap(popup.mouse, ["move", "down", "up", "click"], afterFrame);
   }
 
   async deliver(node: string, item: WireMessage | "timers", _schedule: Schedule | undefined): Promise<void> {
