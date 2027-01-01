@@ -942,6 +942,108 @@
       ],
       "outbound": [],
       "notes": {}
+    },
+    "workers-module": {
+      "probe": "workers-module",
+      "steps": [
+        {
+          "step": "names",
+          "status": 200,
+          "body": {
+            "DurableObject": "function",
+            "RpcPromise": "function",
+            "RpcProperty": "function",
+            "RpcStub": "function",
+            "RpcTarget": "function",
+            "ServiceStub": "function",
+            "WorkerEntrypoint": "function",
+            "WorkflowEntrypoint": "function",
+            "abortIsolate": "function",
+            "cache": "object",
+            "env": "object",
+            "exports": "object",
+            "restore": "symbol",
+            "tracing": "object",
+            "waitUntil": "function",
+            "withEnv": "function",
+            "withEnvAndExports": "function",
+            "withExports": "function"
+          }
+        },
+        {
+          "step": "join",
+          "status": 200,
+          "body": {
+            "members": [
+              "ann"
+            ],
+            "room": "lobby",
+            "kv": "function"
+          }
+        },
+        {
+          "step": "construct",
+          "status": 200,
+          "body": {
+            "none": {
+              "error": "Failed to construct 'DurableObjectBase': constructor parameter 1 is not of type 'DurableObjectState'."
+            },
+            "ctx only": {
+              "error": "Failed to construct 'DurableObjectBase': constructor parameter 2 is not of type 'Object'."
+            },
+            "null env": {
+              "error": "Failed to construct 'DurableObjectBase': constructor parameter 2 is not of type 'Object'."
+            },
+            "null ctx": {
+              "error": "Failed to construct 'DurableObjectBase': constructor parameter 1 is not of type 'DurableObjectState'."
+            },
+            "copied ctx": {
+              "error": "Failed to construct 'DurableObjectBase': constructor parameter 1 is not of type 'DurableObjectState'."
+            },
+            "derived ctx": [
+              "ctx",
+              "env"
+            ],
+            "function env": [
+              "ctx",
+              "env"
+            ],
+            "both": [
+              "ctx",
+              "env"
+            ]
+          }
+        },
+        {
+          "step": "env-write",
+          "status": 200,
+          "body": {
+            "handler": "imported",
+            "same": false,
+            "keys": [
+              "DB",
+              "JOBS",
+              "KV",
+              "PROBE",
+              "ROOM",
+              "note"
+            ]
+          }
+        },
+        {
+          "step": "env-read",
+          "status": 200,
+          "body": {
+            "note": "imported",
+            "refusedAtTop": {
+              "error": "Disallowed operation called within global scope. Asynchronous I/O (ex: fetch() or connect()), setting a timeout, and generating random values are not allowed within global scope. To fix this error, perform this operation within a handler. https://developers.cloudflare.com/workers/runtime-apis/handlers/"
+            },
+            "kv": null
+          }
+        }
+      ],
+      "outbound": [],
+      "notes": {}
     }
   }
 }

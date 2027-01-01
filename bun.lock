@@ -21,6 +21,18 @@
         "typescript": "7.1.2",
       },
     },
+    "examples/chat-room": {
+      "name": "tear-example-chat-room",
+      "dependencies": {
+        "@anomaly/tear": "workspace:*",
+        "@anomaly/tear-cloudflare": "workspace:*",
+      },
+      "devDependencies": {
+        "@cloudflare/workers-types": "5.20261217.1",
+        "@types/bun": "1.5.0",
+        "typescript": "7.1.2",
+      },
+    },
     "examples/cloudflare-probes": {
       "name": "tear-example-cloudflare-probes",
       "version": "0.1.0",
@@ -1181,6 +1193,8 @@
     "synckit": ["synckit@0.11.13", "", { "dependencies": { "@pkgr/core": "^0.3.6" } }, "sha512-eNRKgb3z66Yp3D2CixVujOUvXLFUTij/zVnV8KRyvFdQwpz7I5DS8UfRkTeLzb64u+dkzDSdelE24izu+zSSUg=="],
 
     "tear-example-browser-chat": ["tear-example-browser-chat@workspace:examples/browser-chat"],
+
+    "tear-example-chat-room": ["tear-example-chat-room@workspace:examples/chat-room"],
 
     "tear-example-cloudflare-probes": ["tear-example-cloudflare-probes@workspace:examples/cloudflare-probes"],
 

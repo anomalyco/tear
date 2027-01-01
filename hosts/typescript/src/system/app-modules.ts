@@ -14,8 +14,8 @@ const moduleCache = createRequire(import.meta.url).cache as Record<string, unkno
 const HOST_SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 /** Whether a module loaded during a trial belongs to the app, and is reset with it. */
-function appModule(path: string): boolean {
-  return !path.endsWith(".node") && !path.includes("/node_modules/") && !path.startsWith(HOST_SRC);
+function appModule(path: string, packages: boolean): boolean {
+  return !path.endsWith(".node") && (packages || !path.includes("/node_modules/")) && !path.startsWith(HOST_SRC);
 }
 
 /** The modules that are loaded now: taken before a trial, for `forgetAppModules` after it. */
@@ -25,8 +25,8 @@ export function loadedModules(): Set<string> {
 
 /**
  * Forgets every app module loaded since `before`, so the next trial evaluates them afresh. tear's
- * own modules, `node_modules` and native addons stay.
+ * own modules, native addons and, unless `packages` is set, `node_modules` stay.
  */
-export function forgetAppModules(before: Set<string>): void {
-  for (const key of Object.keys(moduleCache)) if (!before.has(key) && appModule(key)) delete moduleCache[key];
+export function forgetAppModules(before: Set<string>, packages = false): void {
+  for (const key of Object.keys(moduleCache)) if (!before.has(key) && appModule(key, packages)) delete moduleCache[key];
 }

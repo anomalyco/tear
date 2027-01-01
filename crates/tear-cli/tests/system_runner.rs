@@ -2994,6 +2994,34 @@ fn the_seat_booking_example_finds_a_charge_off_its_hold_and_passes_fixed() {
 }
 
 #[test]
+fn the_chat_room_example_finds_a_room_over_its_limit_and_passes_fixed() {
+    let file = "examples/chat-room/room.system.ts";
+    let bug = "check-before-fetch";
+    let (code, r) = example(&[
+        "test",
+        file,
+        "--bug-name",
+        bug,
+        "--runs",
+        "50",
+        "--seed",
+        "1",
+    ]);
+    assert_eq!(code, 1, "{r}");
+    let f = &r["failure"];
+    assert_eq!(f["origin"]["operator"], "assert:over-limit", "{f}");
+    let token = f["replayToken"].as_str().unwrap();
+    replays_example(file, bug, token, &f["origin"]);
+
+    let (code, fixed) = example(&["test", file, "--runs", "50", "--schedule", "random"]);
+    assert_eq!(
+        (code, fixed["status"].as_str()),
+        (0, Some("pass")),
+        "{fixed}"
+    );
+}
+
+#[test]
 fn the_browser_chat_example_finds_a_duplicate_message_and_passes_fixed() {
     let file = "examples/browser-chat/chat.system.ts";
     let bug = "sse-duplicate";

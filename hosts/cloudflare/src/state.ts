@@ -627,12 +627,20 @@ export interface StateHooks {
   getWebSocketAutoResponse(): WebSocketRequestResponsePair | null;
 }
 
+const states = new WeakSet<object>();
+
+/** Whether `v` is an object's `state`, or was made from one with `Object.create`. */
+export function isState(v: unknown): boolean {
+  for (let o = v; typeof o === "object" && o !== null; o = Object.getPrototypeOf(o)) if (states.has(o)) return true;
+  return false;
+}
+
 /** The object's `state`. */
 export function makeState(o: GatedObject, id: DurableObjectId, hooks: StateHooks): DurableObjectState {
   const gen = o.generation;
   const abort = (reason: string) => hooks.abort(reason);
   const waitUntil = (p: Promise<unknown>) => hooks.waitUntil(p);
-  return {
+  const state: DurableObjectState = {
     id,
     acceptWebSocket: (ws, tags) => {
       if (o.generation !== gen) throw new Evicted();
@@ -668,4 +676,6 @@ export function makeState(o: GatedObject, id: DurableObjectId, hooks: StateHooks
     },
     waitUntil,
   };
+  states.add(state);
+  return state;
 }

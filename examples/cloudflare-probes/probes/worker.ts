@@ -1,11 +1,13 @@
+import * as workers from "cloudflare:workers"
 import type { ObjectOp, WorkerOp } from "../src/ops.ts"
 
-// The probe app: one Worker routing to one Durable Object class, written only
+// The probe app: one Worker routing to two Durable Object classes, written only
 // against the Cloudflare Workers API (no tear imports). Every response body is
 // deterministic: times are reported relative to the Date.now() the request read.
 
 export interface Env {
   PROBE: DurableObjectNamespace
+  ROOM: DurableObjectNamespace<Room>
   KV: KVNamespace
   DB: D1Database
   JOBS: Queue
@@ -93,6 +95,47 @@ export default {
 // What the Worker's own WebSockets saw (probe 11).
 const socketLog: string[] = []
 
+// Probe 12: read at the top of the file, where env can be read and its bindings can't be called.
+const imported = workers.env as unknown as Env & { note?: string }
+const kv = imported.KV
+let refusedAtTop: unknown = null
+try {
+  await kv.get("x")
+} catch (error) {
+  refusedAtTop = errorOf(error)
+}
+
+export class Room extends workers.DurableObject<Env> {
+  async join(name: string): Promise<unknown> {
+    await this.ctx.storage.put(name, true)
+    return { members: [...(await this.ctx.storage.list()).keys()], room: this.ctx.id.name, kv: typeof this.env.KV.get }
+  }
+
+  // What `super(...)` does with each of these arguments.
+  construct(): Record<string, unknown> {
+    const { ctx, env } = this
+    const cases: Record<string, unknown[]> = {
+      none: [],
+      "ctx only": [ctx],
+      "null env": [ctx, null],
+      "null ctx": [null, env],
+      "copied ctx": [{ ...ctx }, env],
+      "derived ctx": [Object.create(ctx), env],
+      "function env": [ctx, () => {}],
+      both: [ctx, env],
+    }
+    const Base = workers.DurableObject as unknown as new (...args: unknown[]) => object
+    const outcome = (args: unknown[]) => {
+      try {
+        return Object.keys(new (class extends Base {})(...args))
+      } catch (error) {
+        return errorOf(error)
+      }
+    }
+    return Object.fromEntries(Object.entries(cases).map(([name, args]) => [name, outcome(args)]))
+  }
+}
+
 async function worker(path: string, request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   switch (path) {
     case "op":
@@ -106,6 +149,17 @@ async function worker(path: string, request: Request, env: Env, ctx: ExecutionCo
       const entries = await Promise.all(keys.map(async (k) => JSON.parse((await env.KV.get(k))!)))
       return json({ count: keys.length, entries })
     }
+    case "module/names":
+      return json(Object.fromEntries(Object.entries(workers as Record<string, unknown>).map(([name, value]) => [name, typeof value]).sort()))
+    case "module/join":
+      return json(await env.ROOM.getByName("lobby").join("ann"))
+    case "module/construct":
+      return json(await env.ROOM.getByName("lobby").construct())
+    case "module/env-write":
+      imported.note = "imported"
+      return json({ handler: (env as typeof imported).note, same: imported === env, keys: Object.keys(imported).sort() })
+    case "module/env-read":
+      return json({ note: (env as typeof imported).note, refusedAtTop, kv: await kv.get("missing") })
     case "wu": {
       // Probe 10: the response returns at once; waitUntil finishes the writes after it.
       const stub = env.PROBE.get(env.PROBE.idFromName("wu10"))

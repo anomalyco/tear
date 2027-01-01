@@ -70,7 +70,6 @@ import {
   type VirtualClock,
   type WireMessage,
   emptyLog,
-  forgetAppModules,
   loadedModules,
   raw,
   rawMacrotask,
@@ -79,7 +78,8 @@ import {
 } from "@tear/host/system";
 import { deserializeStructured, serializeStructured } from "./codec.ts";
 import { D1Store } from "./d1.ts";
-import { type BindingContext, KvStore } from "./kv.ts";
+import { type BindingContext, type KVNamespace, KvStore } from "./kv.ts";
+import { forgetApp, registerModule, serveModule, workersModule } from "./modules.ts";
 import { partialBinding } from "./partial.ts";
 import { type Envelope, makeBatch, producer } from "./queues.ts";
 import { encodeStructured } from "./codec.ts";
@@ -98,7 +98,7 @@ import {
 } from "./state.ts";
 import { DoStore, StorageFile, storageDir, storagePath } from "./storage.ts";
 import { TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
-import { Wire, bytesOf, errorMessage } from "./wire.ts";
+import { Wire, bytesOf, errorMessage, globalScopeError, refusedAtTop } from "./wire.ts";
 import { type WranglerConfig, duplicateBindingName, loadWrangler } from "./wrangler.ts";
 
 /** tear's layers for one Durable Object node. */
@@ -328,12 +328,14 @@ interface Trial {
   readonly no: number;
   /** The modules that were loaded before it. */
   readonly loadedBefore: Set<string>;
+  /** Makes an isolate's copy of `cloudflare:workers`. */
+  readonly workers: () => Record<string, unknown>;
   /** One copy of the Worker's module per isolate (`worker`, or a Durable Object class). */
   readonly isolates: Map<string, Record<string, unknown>>;
   /** Each class's `env`, shared by its objects as their module is. */
   readonly isolateEnvs: Map<string, Record<string, unknown>>;
   readonly isolateGen: Map<string, number>;
-  /** An isolate's copy of the Worker's module is loading. */
+  /** An isolate's module is loading: its top level may read `env`, but not call its bindings. */
   loading: boolean;
   worker: Wire;
   workerEnv: Record<string, unknown>;
@@ -559,6 +561,7 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   private async openTrial(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void> {
     const cfg = this.wrangler;
+    await registerModule(cfg.main);
     for (const cls of Object.keys(this.opts.durableObjects ?? {})) {
       if (!(runtime instanceof EffectRuntimeAdapter)) throw new SystemFailure("defect", `class ${cls} is wired as Effect, which needs the effect() runtime`);
       if (!cfg.durableObjects.some((b) => b.className === cls)) throw new SystemFailure("defect", `class ${cls} is wired as Effect but has no binding`);
@@ -596,6 +599,11 @@ export class CloudflarePlatform implements PlatformAdapter {
       extraEnv: {},
       no: ++trials,
       loadedBefore: loadedModules(),
+      workers: workersModule({
+        // The `env` of the node whose code is running, in the trial that's open: a package that was loaded before the first trial can keep this one's.
+        env: () => this.trial?.isolateEnvs.get(this.trial.dos.get(this.running())?.className ?? "") ?? this.trial?.workerEnv ?? {},
+        unsupported: (what) => this.unsupported(what),
+      }),
       isolates: new Map(),
       isolateEnvs: new Map(),
       isolateGen: new Map(),
@@ -644,20 +652,21 @@ export class CloudflarePlatform implements PlatformAdapter {
         t.extraEnv = envRan.done ? envRan.value : await envRan.result;
       }
     }
-    const mod = await this.isolate(t, "worker");
-    // Traffic the module's top level started (refused: workerd allows no I/O in global scope).
-    this.raiseFailures(t);
-    for (const b of cfg.durableObjects) {
-      if (typeof mod[b.className] !== "function") throw new SystemFailure("defect", `binding ${b.name}: ${cfg.main} exports no class ${b.className}`);
-    }
+    // Before the module loads: its top level can read `env` from `cloudflare:workers`, and make ids with it.
+    if (req.restart) this.restoreUniqueCounter(t);
     for (const b of cfg.kvNamespaces) t.kv.set(b.binding, new KvStore(b.binding, join(req.dataDir, "kv", `${encodeURIComponent(b.binding)}.sqlite`), this.opts.fsync === true));
     for (const b of cfg.d1Databases) {
       const path = join(req.dataDir, "d1", `${encodeURIComponent(b.binding)}.sqlite`);
       t.d1.set(b.binding, new D1Store(b.binding, path, this.sqlEnv(t, `d1:${b.binding}`), this.opts.fsync === true));
     }
     t.workerEnv = this.makeEnv(t);
+    const mod = await this.isolate(t, "worker");
+    // Traffic the module's top level started (refused: workerd allows no I/O in global scope).
+    this.raiseFailures(t);
+    for (const b of cfg.durableObjects) {
+      if (typeof mod[b.className] !== "function") throw new SystemFailure("defect", `binding ${b.name}: ${cfg.main} exports no class ${b.className}`);
+    }
     if (req.restart) {
-      this.restoreUniqueCounter(t);
       this.loadDelayed(t);
       this.rescan(t);
     }
@@ -718,7 +727,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         await this.isolate(t, "worker");
         const handler = this.handlers(t);
         if (typeof handler.scheduled !== "function") {
-          throw new SystemFailure("defect", `${this.wrangler.main} has no default export with scheduled()`);
+          throw this.noHandler(t, `${this.wrangler.main} has no default export with scheduled()`);
         }
         const event = {
           cron: a.cron ?? "* * * * *",
@@ -1106,7 +1115,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     t.shm?.close();
     uninstallPlatformGlobals();
     (t.runtime as { uninstall?: () => void }).uninstall?.();
-    forgetAppModules(t.loadedBefore);
+    forgetApp(t.loadedBefore);
   }
 
   drainOut(): Message[] {
@@ -1178,8 +1187,10 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   // -------------------------------------------------------------------------------------------
 
+  /** The open trial. Everything that runs the app's code starts here, so what it imports late is this trial's, not another open one's. */
   private live(): Trial {
     if (this.trial === null) throw new SystemFailure("not-open", "the cloudflare() platform has no open trial");
+    serveModule(this.trial.workers, true);
     return this.trial;
   }
 
@@ -1201,6 +1212,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const spec = `${this.wrangler.main}?tear-isolate=${t.no}.${encodeURIComponent(key)}.${t.isolateGen.get(key) ?? 0}`;
     const load = async () => {
       try {
+        serveModule(t.workers);
         return (await import(spec)) as Record<string, unknown>;
       } finally {
         // An async function that the file calls without waiting for it can still get to a fetch. And
@@ -1285,17 +1297,20 @@ export class CloudflarePlatform implements PlatformAdapter {
     return runningNode.getStore() ?? currentTimeHandler()?.node ?? this.workerNode;
   }
 
+  /** Fails the trial as well as throwing, so the reason is shown even when the app catches the error. */
+  private unsupported(what: string): never {
+    const message = `tear doesn't support ${what} yet`;
+    this.trial?.worker.failures.push(new SystemFailure("defect", message));
+    throw new Error(message);
+  }
+
   /** The env a Worker or object sees: namespaces, KV, D1, queues, vars, extras. */
   private makeEnv(t: Trial): Record<string, unknown> {
     const cfg = this.wrangler;
     const wire = () => t.dos.get(this.running())?.wire ?? t.worker;
-    // A failure of the trial as well as an error, so the reason is shown even when the app catches it.
-    const unsupported = (what: string) => (use: string): never => {
-      const message = `tear doesn't support ${what} (${use}) yet`;
-      t.worker.failures.push(new SystemFailure("defect", message));
-      throw new Error(message);
-    };
-    const env: Record<string, unknown> = { ...cfg.vars };
+    const unsupported = (what: string) => (use: string) => this.unsupported(`${what} (${use})`);
+    // A copy: the app can change what's inside a var, and the next trial starts from the file's.
+    const env: Record<string, unknown> = { ...structuredClone(cfg.vars) };
     for (const binding of cfg.workflows) env[binding] = partialBinding(binding, {}, unsupported("Workflows"));
     for (const s of cfg.services) {
       const supported = {
@@ -1307,7 +1322,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     Object.assign(env, t.extraEnv);
     for (const b of cfg.durableObjects) env[b.name] = this.namespace(t, b.className, wire);
     const ctx = this.bindingContext(t);
-    for (const [binding, store] of t.kv) env[binding] = store.namespace(ctx);
+    for (const [binding, store] of t.kv) env[binding] = this.kvNamespace(t, store.namespace(ctx));
     for (const [binding, store] of t.d1) env[binding] = store.database(ctx);
     for (const p of cfg.queueProducers) {
       env[p.binding] = producer(p.queue, {
@@ -1323,6 +1338,20 @@ export class CloudflarePlatform implements PlatformAdapter {
     return env;
   }
 
+  /** Refuses calls at the top of the Worker's file: as in workerd, the two reads throw, and the other methods reject. */
+  private kvNamespace(t: Trial, kv: KVNamespace): KVNamespace {
+    const checkTop = () => {
+      if (t.loading) throw globalScopeError();
+    };
+    return {
+      ...kv,
+      get: (...args) => (checkTop(), kv.get(...args)),
+      getWithMetadata: (...args) => (checkTop(), kv.getWithMetadata(...args)),
+      // `put` is async, so what `io` rejects would reach the Worker as another promise, which `bun test` counts as an error.
+      put: (...args) => (t.loading ? refusedAtTop() : kv.put(...args)),
+    };
+  }
+
   /** What KV, D1 and Queues need from the platform for the node running. */
   private bindingContext(t: Trial): BindingContext {
     const self = this;
@@ -1332,6 +1361,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       },
       nowNs: () => t.clock.nowNs(),
       io<T>(label: string, fn: () => T | Promise<T>): Promise<T> {
+        if (t.loading) return refusedAtTop();
         return new Promise<T>((resolve, reject) => {
           const run = () => {
             try {
@@ -1417,6 +1447,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       return new DoId(className, canonical, undefined, scopedJurisdiction);
     };
     const get = (id: DurableObjectId): DurableObjectStub => {
+      if (t.loading) throw globalScopeError();
       if (!(id instanceof DoId) || id.className !== className) {
         throw new TypeError(`DurableObjectNamespace(${className}).get() requires an ID created for class ${className}`);
       }
@@ -2210,6 +2241,13 @@ export class CloudflarePlatform implements PlatformAdapter {
     );
   }
 
+  /** Why the default export can't be called: it's a class (`WorkerEntrypoint`), or `missing`. */
+  private noHandler(t: Trial, missing: string): SystemFailure {
+    const main = t.isolates.get("worker")?.["default"];
+    const isClass = typeof main === "function" && /^class\b/.test(Function.prototype.toString.call(main));
+    return new SystemFailure("defect", isClass ? `tear doesn't support a class as the default export of ${this.wrangler.main} yet` : missing);
+  }
+
   private handlers(t: Trial): {
     fetch?: (r: Request, env: unknown, ctx: unknown) => Promise<Response> | Response;
     queue?: (batch: unknown, env: unknown, ctx: unknown) => unknown;
@@ -2243,7 +2281,7 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   private workerFetch(t: Trial, request: Request): Promise<Response> | Response {
     const handler = this.handlers(t);
-    if (typeof handler.fetch !== "function") throw new SystemFailure("defect", `${this.wrangler.main} has no default export with fetch`);
+    if (typeof handler.fetch !== "function") throw this.noHandler(t, `${this.wrangler.main} has no default export with fetch`);
     let passThrough = false;
     const ctx = this.executionContext(t, () => {
       passThrough = true;
@@ -2419,7 +2457,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (c === null) throw new SystemFailure("defect", `${this.workerNode} got a batch of queue ${msg.queue}, which it doesn't consume`);
     await this.isolate(t, "worker");
     const handler = this.handlers(t);
-    if (typeof handler.queue !== "function") throw new SystemFailure("defect", `${this.wrangler.main} consumes ${msg.queue} but its default export has no queue()`);
+    if (typeof handler.queue !== "function") throw this.noHandler(t, `${this.wrangler.main} consumes ${msg.queue} but its default export has no queue()`);
     const { messages } = JSON.parse("text" in msg.body ? msg.body.text : "") as { messages: Envelope[] };
     const { batch, outcome } = makeBatch(msg.queue, messages, c.retryDelay);
     t.events.push({ node: this.workerNode, name: "queue.delivered", tNs: t.clock.nowNs(), data: { queue: msg.queue, ids: messages.map((m) => m.id), attempts: messages.map((m) => m.attempts) } });

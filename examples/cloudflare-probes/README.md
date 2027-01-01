@@ -1,10 +1,10 @@
 # Cloudflare verification probes and platform model
 
-The evidence that `@anomaly/tear-cloudflare` behaves as Cloudflare does (plan §15): eleven probes of
+The evidence that `@anomaly/tear-cloudflare` behaves as Cloudflare does (plan §15): twelve probes of
 Cloudflare semantics and a platform model of seeded random traces, each run against real
 `workerd` through Miniflare and against `@anomaly/tear-cloudflare`, with the probes' outcomes recorded
 from `workerd` in `golden/workerd.json`. The unmodified app and `wrangler.toml` under
-`@anomaly/tear-cloudflare` match the golden traces and a live workerd run 11/11, the 20 model traces agree
+`@anomaly/tear-cloudflare` match the golden traces and a live workerd run 12/12, the 20 model traces agree
 step for step, and the planted bugs fail on both sides.
 
 | Probe | What it checks |
@@ -20,6 +20,7 @@ step for step, and the planted bugs fail on both sides.
 | `hibernating-websockets` | `ctx.acceptWebSocket` with tags, `webSocketMessage`, `serializeAttachment`; after hibernation a new instance gets the same socket and attachment; client and server closes |
 | `wait-until` | Work passed to `ctx.waitUntil` (a stub request, a D1-then-KV chain) completes after the response |
 | `worker-websockets` | A Worker serving its own `WebSocketPair`: text and binary echo, a frame sent before the `101`, a close from either side with its code and reason, a listener that throws; a listener's timer runs while the socket is open, and work left is dropped once every socket closed (workerd drops each socket's as it closes) |
+| `workers-module` | The names `cloudflare:workers` exports; a method of a class that extends `DurableObject`; the arguments its constructor takes and refuses; the imported `env`, changed in one request and read in the next, and its KV refused at the top of the file |
 
 The concurrent probes force their order through the app's own I/O, never a sleep: request B is
 sent from inside the outbound handler while A is known to be suspended, and in
@@ -44,7 +45,7 @@ run `bun install` at the repository root first).
 ```sh
 bun install
 bun run typecheck
-bun test            # 11/11 probes vs golden on both sides, 20 model traces, planted-bug controls
+bun test            # 12/12 probes vs golden on both sides, 20 model traces, planted-bug controls
 bun run record      # re-record golden/workerd.json (3 runs must agree)
 ```
 

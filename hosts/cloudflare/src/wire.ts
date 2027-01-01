@@ -117,19 +117,24 @@ const onUnhandled = (reason: unknown): void => {
   void Promise.reject(reason);
 };
 
-/** Stops listening for refused `fetch`es, once no trial is open. */
+/** Stops listening for refused calls, once no trial is open. */
 export function forgetRefusals(): void {
   process.off("unhandledRejection", onUnhandled);
 }
 
-/** What I/O at the top of a Worker's file gets, in workerd's words. The Worker runs if it doesn't wait for it. */
-function refusedAtTop(): Promise<never> {
+/** What I/O at the top of a Worker's file gets, in workerd's words. The Worker runs if it leaves this unhandled. */
+export function globalScopeError(): Error {
   const err = new Error(
     "Disallowed operation called within global scope. Asynchronous I/O (ex: fetch() or connect()), setting a timeout, and generating random values are not allowed within global scope. To fix this error, perform this operation within a handler. https://developers.cloudflare.com/workers/runtime-apis/handlers/",
   );
   harmlessRejections.add(err);
   if (!process.listeners("unhandledRejection").includes(onUnhandled)) process.on("unhandledRejection", onUnhandled);
-  const refused = Promise.reject(err);
+  return err;
+}
+
+/** A call at the top of a Worker's file that rejects, rather than throws. The Worker runs if it doesn't wait for it. */
+export function refusedAtTop(): Promise<never> {
+  const refused = Promise.reject(globalScopeError());
   refused.catch(() => {});
   return refused;
 }
@@ -303,13 +308,13 @@ export class Wire {
       this.failures.push(failure);
       return Promise.reject(failure);
     }
-    if (loading) return refusedAtTop();
     return this.request(to, input, init);
   }) as typeof globalThis.fetch;
 
   /** A request to node `to` (a Durable Object stub's `fetch`, or `fetch` to a known address). */
   request(to: string, input: string | URL | Request, init?: RequestInit): Promise<Response> {
     if (this.dead) return Promise.reject(new Error(`${this.node}'s connections are closed (it was evicted or the trial ended)`));
+    if (this.opts.loading?.() === true) return refusedAtTop();
     const request = input instanceof Request ? input : null;
     const cf = request !== null && this.inboundRequests.has(request);
     const url = request !== null ? request.url : input instanceof URL ? input.href : String(input);

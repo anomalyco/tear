@@ -24,6 +24,17 @@ test("checks catch ctx.abort() not failing the request in progress", () => {
   expect(checkProbe(trace)).toContain("ctx.abort() fails the request in progress")
 })
 
+test("checks catch cloudflare:workers behaving otherwise", () => {
+  const broken = (step: string, change: (s: { status: number; body: any }) => void) => checkProbe(edit(traces["workers-module"], step, change))
+  expect(broken("names", (s) => delete s.body.DurableObject)).toContain("the module exports DurableObject")
+  expect(broken("join", (s) => (s.body.room = null))).toContain("a method of a DurableObject has its ctx and env")
+  expect(broken("construct", (s) => (s.body.both = ["ctx"]))).toContain("DurableObject keeps ctx and env")
+  expect(broken("construct", (s) => (s.body["ctx only"] = ["ctx", "env"]))).toContain("DurableObject refuses a missing env")
+  expect(broken("env-write", (s) => delete s.body.handler)).toContain("a change to the imported env is seen in the handler's")
+  expect(broken("env-read", (s) => delete s.body.note)).toContain("the change is still there in the next request")
+  expect(broken("env-read", (s) => (s.body.refusedAtTop = null))).toContain("a KV call at the top of the file is refused")
+})
+
 test("checks catch deleteAlarm leaving the alarm pending", () => {
   const trace = edit(traces["eviction-keeps-storage"], "cleanup", (s) => (s.body.alarmPending = true))
   expect(checkProbe(trace)).toContain("deleteAlarm clears the pending alarm")

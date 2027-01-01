@@ -85,6 +85,7 @@ Systems run several real process hosts on one clock, one seed and one switch. A 
 | `examples/ws-race` | `ws-room` | A WebSocket chat room with presence and a lobby bot. The buggy client applies whichever presence arrives last, so an older join response can hide the bot (`ws-stale-presence`). |
 | `examples/shell-runner` | `shell-runner` | `js({ spawn: "shell" })`: `Bun.spawn` and `node:child_process` become requests to a fake `shell` service, so the test answers each process's stdout and exit by call id. The planted `leaked-timeout` lets a finished job's 30 s timeout mark it timed out. |
 | `examples/seat-booking` | `seat-booking` | A Cloudflare Worker, a Durable Object per concert, D1 and a queue, on `cloudflare()` with fake `payments` and `email` services. Sends finish in later steps and `reply` sees them then; `check` holds the hold, gate, expiry and double-sell rules. |
+| `examples/chat-room` | `chat-room` | A Cloudflare Worker and a `Room` Durable Object that import `DurableObject` and `env` from `cloudflare:workers`, called by its methods. The planted bug looks for a free place before a `fetch` and not after it, so the room overfills (`check-before-fetch`). |
 
 ```sh
 tear test examples/two-host-race/chat.system.ts --plant-bug --schedule pct --runs 20
@@ -95,6 +96,7 @@ tear test examples/node-http-race/orders.system.ts --plant-bug --schedule pct
 tear test examples/ws-race/room.system.ts --plant-bug --schedule pct
 tear test examples/shell-runner/runner.system.ts --plant-bug --seed 2
 tear test examples/seat-booking/booking.system.ts --runs 300 --schedule random --twice
+tear test examples/chat-room/room.system.ts --plant-bug
 ```
 
 ## Components

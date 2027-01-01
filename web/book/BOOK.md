@@ -103,7 +103,7 @@ End-to-end tutorials, each solving one realistic problem from scratch, with all 
 
 ## Sources of truth
 
-The code (`crates/`, `pbt/`, `hosts/`, `examples/`), `PRINCIPLES.md`, `AGENTS.md`, the internal docs in `docs/` (`docs/architecture/overview.md`, `docs/plans/`). The book is the only user documentation. Walkthroughs should use the kept examples: `counter`, `git-index`, `stream-race`, `ledger`, `llm-chat`, `retry-backoff`, `fiber-race`, `rare-path-ts`, `query-cache-ts`, `replica-push-ts`, `two-host-race`, `two-host-race-effect`, `browser-chat`, `node-http-race`, `ws-race`, `seat-booking`, `shell-runner` and `component-app`.
+The code (`crates/`, `pbt/`, `hosts/`, `examples/`), `PRINCIPLES.md`, `AGENTS.md`, the internal docs in `docs/` (`docs/architecture/overview.md`, `docs/plans/`). The book is the only user documentation. Walkthroughs should use the kept examples: `counter`, `git-index`, `stream-race`, `ledger`, `llm-chat`, `retry-backoff`, `fiber-race`, `rare-path-ts`, `query-cache-ts`, `replica-push-ts`, `two-host-race`, `two-host-race-effect`, `browser-chat`, `node-http-race`, `ws-race`, `seat-booking`, `chat-room`, `shell-runner` and `component-app`.
 
 Build the CLI with `cargo build -p tear-cli` and run `target/debug/tear --help` or any command's `--help` for the exact flags.
 

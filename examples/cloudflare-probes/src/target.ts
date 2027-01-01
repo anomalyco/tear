@@ -1,6 +1,6 @@
 // The plug-in point for adapter verification (plan §15, spike S4).
 //
-// Eleven probes drive the probe app in probes/worker.ts and record a normalized
+// Twelve probes drive the probe app in probes/worker.ts and record a normalized
 // trace: each request's status and JSON body, plus every outbound fetch the app
 // made. A target is anything that can run a probe: real workerd through
 // Miniflare (src/workerd.ts), or an emulating adapter such as @anomaly/tear-cloudflare.
@@ -53,6 +53,7 @@ export type ProbeId =
   | "hibernating-websockets"
   | "wait-until"
   | "worker-websockets"
+  | "workers-module"
 
 export const probeIds: ProbeId[] = [
   "storage-transaction",
@@ -66,6 +67,7 @@ export const probeIds: ProbeId[] = [
   "hibernating-websockets",
   "wait-until",
   "worker-websockets",
+  "workers-module",
 ]
 
 export interface StepRecord {
@@ -641,6 +643,26 @@ export const probes: Record<ProbeId, Probe> = {
       assert(same(body(t, "log-worker-close"), ["close:4001:worker bye:true"]), "the client's answer reaches the close listener")
       assert(body(t, "client-close") === "close:4002:client bye", "a client's close is answered with its own code and reason")
       assert(same(body(t, "log-end")?.slice(1), ["error:Uncaught Error: planned listener failure", "close:4002:client bye:true"]), "a throw gives the socket an error event, and work left once the sockets closed is dropped")
+    },
+  },
+  "workers-module": {
+    async run(d) {
+      const r = new Recorder("workers-module", d)
+      await r.request("names", "/_w/module/names")
+      await r.request("join", "/_w/module/join", post)
+      await r.request("construct", "/_w/module/construct")
+      await r.request("env-write", "/_w/module/env-write", post)
+      await r.request("env-read", "/_w/module/env-read")
+      return r.trace(["names", "join", "construct", "env-write", "env-read"])
+    },
+    check(t, assert) {
+      assert(body(t, "names")?.DurableObject === "function", "the module exports DurableObject")
+      assert(same(body(t, "join"), { members: ["ann"], room: "lobby", kv: "function" }), "a method of a DurableObject has its ctx and env")
+      assert(same(body(t, "construct")?.both, ["ctx", "env"]), "DurableObject keeps ctx and env")
+      assert(body(t, "construct")?.["ctx only"]?.error !== undefined, "DurableObject refuses a missing env")
+      assert(body(t, "env-write")?.handler === "imported", "a change to the imported env is seen in the handler's")
+      assert(body(t, "env-read")?.note === "imported", "the change is still there in the next request")
+      assert(body(t, "env-read")?.refusedAtTop?.error?.startsWith("Disallowed operation"), "a KV call at the top of the file is refused")
     },
   },
 }

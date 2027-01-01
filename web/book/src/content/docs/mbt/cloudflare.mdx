@@ -141,7 +141,8 @@ Each replays from its token, identically with `--twice`, and the fixed app passe
 
 - The Worker is the static node `worker`.
 - A Durable Object is the **dynamic** node `do:<Class>/<name>`, created the first time a namespace's `get(id)` makes its stub: `<name>` is the name given to `idFromName` (`do:Inventory/concert-42`), or the object's id. It's reported in the reply's `nodes`, and instantiated lazily, when its first event is delivered. Links and actions use the full name or a pattern (`do:Inventory/*`).
-- **Isolates.** The Worker and each Durable Object class run in an isolate of their own: one copy of the Worker's module per isolate per trial, so module globals and `env` are shared by every object of a class (as in workerd) and are reset only by an isolate reset, never by eviction. The app's other files are loaded once per trial, so its isolates share them and an isolate reset keeps them. Packages in `node_modules`, and files that your test or host file imports too (as for `durableObjects`), are loaded once per host process: their state carries over from trial to trial. If that breaks a test, or the app can't load twice in one process (a file registers itself with a package, say), start a new process for every trial with [`maxTrials`](/tear-docs/mbt/adapters/): `{ ...cloudflare({ … }), maxTrials: 1 }`.
+- **Isolates.** The Worker and each Durable Object class run in an isolate of their own: one copy of the Worker's module per isolate per trial, so module globals and `env` are shared by every object of a class (as in workerd) and are reset only by an isolate reset, never by eviction. The app's other files are loaded once per trial, so its isolates share them and an isolate reset keeps them. Packages in `node_modules`, and files that your test or host file imports too (as for `durableObjects`), are loaded once per host process: their state carries over from trial to trial. The exception is a Worker with a package that imports `cloudflare:workers`, such as `partyserver`: after each trial in which one does, tear loads all of its packages again, which takes longer. If carried-over state breaks a test, or the app or a package that's loaded again can't load twice in one process (a file registers itself with a package, say), start a new process for every trial with [`maxTrials`](/tear-docs/mbt/adapters/): `{ ...cloudflare({ … }), maxTrials: 1 }`.
+- **`import()` timing.** On Bun 1.4, a Worker's `import()` of a file finishes before `crypto.subtle.digest()` and before a chain of 20 `await`s. In workerd it finishes after them.
 
 **Worker actions.** An action routed to `worker` is one request through its `fetch` (`{ method?, path, headers?, body? }`, whose result is `{ status, body }`), or one of three platform events:
 
@@ -176,6 +177,31 @@ Work passed to `ctx.waitUntil` runs to completion after the Worker responded. Ot
 
 A WebSocket the Worker accepted with `ws.accept()` keeps its request running while it's open, so its listeners' timers and fetches need no `waitUntil`. workerd drops what a socket's request left as soon as that socket ends, even while others are open. tear waits for the Worker's last one: once it ends and no invocation is running, what's left is always cut, with no choice point. Until then, a timer an already closed socket left still fires. While one is open there's no choice point either, so a test for work a plain request left behind shouldn't keep a Worker socket open.
 
+## `cloudflare:workers`
+
+A Worker can import from `cloudflare:workers`. Its types come from `wrangler types` or `@cloudflare/workers-types`.
+
+```ts
+import { DurableObject, env } from "cloudflare:workers";
+
+export class Room extends DurableObject {
+  async join(name: string) {
+    await this.ctx.storage.put(`member:${name}`, true);
+    return `${name} joined ${env.ROOM_NAME}`;
+  }
+}
+```
+
+- **`DurableObject`** gives the class `this.ctx` and `this.env`. As in workerd, its constructor throws unless it gets an object's `ctx` and an `env`. The isolates share the class, so a change to it (`DurableObject.prototype.log = …`) is seen in all of them, and lasts until the trial ends.
+- **`env`** is the running node's `env`, also at the top of the file. As in workerd, code there can read a var or keep a binding (`const db = env.DB`), but calling one (`await env.KV.get(…)`, `env.ROOM.getByName(…)`) or `fetch` throws `Disallowed operation called within global scope`, which fails the trial unless the Worker catches it. As in workerd, a call that returns a promise nobody waits for (`env.KV.put(…)`, `fetch(…)`) is dropped, and the Worker runs. `env` can be changed, and the change lasts as long as the isolate: every object of a class sees it, eviction keeps it, and `reset-isolate` undoes it. The Worker and each class have an isolate, and so an `env`, of their own, where workerd may run them in one.
+- **Every other name** (`WorkerEntrypoint`, `WorkflowEntrypoint`, `RpcTarget`, `waitUntil`, `withEnv`, `exports`, …) can be imported, and its class extended, so a file that mentions one still loads. Using it fails the trial with `tear doesn't support <name> from cloudflare:workers yet`, even if the app catches the error. The same goes for a class as the default export.
+
+The module exists only for the Worker itself. A test file that imports a value from the Worker's file fails with `Cannot find package 'cloudflare:workers'`, so use `import type`. A class wired as Effect (`durableObjects`) has to be imported there: keep it in a file that doesn't import from `cloudflare:workers`.
+
+If your project already maps `cloudflare:workers` to a file of its own, with a `paths` entry in `tsconfig.json` or a Bun plugin, tear uses that instead.
+
+`examples/chat-room` is a Worker written this way.
+
 ## Bindings
 
 | Binding | Emulation |
@@ -188,7 +214,7 @@ A WebSocket the Worker accepted with `ws.accept()` keeps its request running whi
 | Queues (`queues.producers`, `queues.consumers`) | `send` and `sendBatch` are `enqueue` messages to the consuming Worker, whose `queue(batch, env, ctx)` gets one `enqueue` as a batch. A retried message (`msg.retry()`, `batch.retryAll()`, or a throwing handler) comes back with `attempts + 1`, up to `max_retries`; redelivery of an acknowledged batch is the `redeliver` action |
 | Outbound `fetch` | A `request` to a peer or fake service; a `data:` URL is read locally, outside the switch; a `blob:` URL rejects with workerd's `TypeError: Fetch API cannot load: <url>`; anything else fails as `unhooked-traffic`. At the top of the Worker's file, a peer, fake service, `data:` or `blob:` URL rejects with workerd's `Disallowed operation called within global scope` |
 | Service bindings (`services`) | `fetch()` is a `request` to the peer or fake service named `service`, whatever the `entrypoint`. Its other methods aren't supported yet: calling one (`env.API.getUser()`) fails the trial, unless the `env` option gives a fake binding with the same name |
-| Workflows (`workflows`) | Not supported yet. A Worker that defines a Workflow class can't load, because it imports `cloudflare:workers`. For a Workflow in another Worker (`script_name`), using one (`env.SIGNUP.create()`) fails the trial, unless the `env` option gives a fake binding with the same name |
+| Workflows (`workflows`) | Not supported yet. A Worker that defines a Workflow class loads, but using the binding (`env.SIGNUP.create()`) fails the trial, unless the `env` option gives a fake binding with the same name |
 | `vars` | Plain `env` entries |
 
 `request.cf` is present on a `Request` a node received on its inbound connection (with deterministic `colo: "SJC"` and the other default properties), and follows that same `Request` when a Worker forwards it to a Durable Object stub. A `Request` the app builds itself, such as with `new Request(...)` or `stub.fetch(url, { method, ... })`, has `cf` null.
@@ -205,7 +231,7 @@ When the host runs under Ring 1 (`libtear_det` / `TEAR_SHM`, see [Determinism](/
 
 An emulator that's wrong produces false bugs or hides real ones, so `@anomaly/tear-cloudflare` is checked against real `workerd`, through Miniflare, in `examples/cloudflare-probes`:
 
-- **Eleven probes** of Cloudflare semantics, each run against both `@anomaly/tear-cloudflare` and workerd, with workerd's outcomes recorded in `golden/workerd.json`: `storage-transaction`, `alarm-fires`, `eviction-keeps-storage`, `input-gate-holds`, `outbound-fetch`, `d1`, `kv`, `queues`, `hibernating-websockets`, `wait-until` and `worker-websockets`. The unmodified probe app and its `wrangler.toml` run on both sides.
+- **Twelve probes** of Cloudflare semantics, each run against both `@anomaly/tear-cloudflare` and workerd, with workerd's outcomes recorded in `golden/workerd.json`: `storage-transaction`, `alarm-fires`, `eviction-keeps-storage`, `input-gate-holds`, `outbound-fetch`, `d1`, `kv`, `queues`, `hibernating-websockets`, `wait-until`, `worker-websockets` and `workers-module`. The unmodified probe app and its `wrangler.toml` run on both sides.
 - **A platform trace model** (`src/platform-model.ts`) generates seeded traces over storage (`get`, `put`, `delete` and their batch forms, `list`, `deleteAll`), transactions that commit or throw (`transaction` and `transactionSync`), `sql.exec`, alarms, eviction (a restart, `ctx.abort`), D1 and KV, and runs each serially on both targets; 20 traces must agree step for step.
 - **Planted bugs** in the probes fail on both sides, so the probes can't pass by checking nothing.
 
@@ -215,21 +241,21 @@ A real runtime can only be driven one thing at a time, so the probes that need a
 cd examples/cloudflare-probes
 bun install          # Miniflare and workerd's binary; the example has its own bun.lock
 bun run typecheck
-bun test             # 11/11 probes against the golden file on both sides, 20 model traces, planted-bug controls
+bun test             # 12/12 probes against the golden file on both sides, 20 model traces, planted-bug controls
 bun run record       # re-record golden/workerd.json (three runs must agree)
 ```
 
 ```text
 platform model: 20/20 traces agree between @anomaly/tear-cloudflare and workerd
 
- 64 pass
+ 69 pass
  0 fail
 ```
 
-The test also prints each probe's time on both sides: the emulator runs the eleven probes in about 0.2 s, workerd in about 14 s (most of it the hibernation probe's ten idle seconds).
+The test also prints each probe's time on both sides: the emulator runs the twelve probes in about 0.2 s, workerd in about 14 s (most of it the hibernation probe's ten idle seconds).
 
 ## Next
 
 - [Deterministic systems](/tear-docs/mbt/systems/): the test, the switch, time, `env` actions and shrinking.
 - [Platform and runtime adapters](/tear-docs/mbt/adapters/): `effect()`, `patchBuiltins`, and the contract a platform adapter implements.
-- [Examples](/tear-docs/reference/examples/#systems): `seat-booking` and `cloudflare-probes`.
+- [Examples](/tear-docs/reference/examples/#systems): `seat-booking`, `chat-room` and `cloudflare-probes`.
