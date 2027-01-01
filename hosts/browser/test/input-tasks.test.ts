@@ -316,6 +316,50 @@ test("a click in a popup", async () => {
   expect(await fastAndSlow((page) => popupOf(page).click("#all"), openPopup)).toEqual(Array(2).fill(["message", "task", "timer"]));
 }, 60_000);
 
+test.skipIf(process.platform === "darwin")("a popup's key press posts its tasks before the scroll event", async () => {
+  const run = async (page: Page) => {
+    const popup = popupOf(page);
+    await popup.evaluate(`${tall};
+      onscroll = () => log.push("scroll");
+      document.getElementById("all").addEventListener("click", () => scrollTo(0, 200))`);
+    await popup.press("#all", "Enter");
+  };
+  expect(await fastAndSlow(run, openPopup)).toEqual(Array(2).fill(["message", "task", "scroll", "timer"]));
+}, 60_000);
+
+test.skipIf(process.platform === "darwin")("a main-page click leaves the popup's timer ahead of animationstart", async () => {
+  const run = async (page: Page) => {
+    await popupOf(page).evaluate(`
+      document.head.insertAdjacentHTML("beforeend", "<style>@keyframes fade { to { opacity: .5 } }</style>");
+      document.body.onanimationstart = () => log.push("animationstart");
+      opener.document.getElementById("plain").onclick = () => {
+        document.body.style.animation = "fade 1s";
+        setTimeout(() => log.push("timer"), 0);
+      }`);
+    await page.click("#plain");
+  };
+  expect(await fastAndSlow(run, openPopup)).toEqual(Array(2).fill(["timer", "animationstart"]));
+}, 60_000);
+
+test.skipIf(process.platform === "darwin")("a touch in a popup doesn't display a frame in its opener", async () => {
+  const run = async (page: Page) => {
+    const popup = popupOf(page);
+    await popup.evaluate(`
+      document.body.innerHTML = "<button id=touch>tap</button>";
+      document.getElementById("touch").addEventListener("touchend", () => {
+        opener.setTimeout(() => log.push("timer"), 0);
+        opener.document.startViewTransition(() => log.push("transition"));
+      })`);
+    const restore = await intercept(page, async (method, send, params) => {
+      const result = await send();
+      if (method === "Input.dispatchTouchEvent" && (params as { type: string }).type === "touchEnd") await Bun.sleep(250);
+      return result;
+    });
+    await touch(popup).finally(restore);
+  };
+  expect(await fastAndSlow(run, openPopup)).toEqual(Array(2).fill(["timer", "transition"]));
+}, 60_000);
+
 // On macOS the popup draws by itself, so there a slow act's key press can arrive and a fast one's be lost.
 test.skipIf(process.platform === "darwin")("a key press in a popup in the act that opens it does the same in a fast and a slow act", async () => {
   const seen: string[][] = [];
