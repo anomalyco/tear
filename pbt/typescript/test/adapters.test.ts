@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { createBunPropTest, propTest as bunPropTest } from "@tear/pbt/bun";
 import { createJestPropTest, type PropTestFn as JestPropTestFn } from "@tear/pbt/jest";
 import { createNodePropTest } from "@tear/pbt/node";
@@ -11,6 +12,7 @@ import {
   shellQuote,
   testNameFilteredCommand,
 } from "../src/adapters/shared.ts";
+import { loadVitestModule } from "../src/adapters/vitest/resolve.ts";
 
 const LINE_TERMINATORS = ["\n", "\r", "\r\n", "\u2028", "\u2029"];
 
@@ -477,5 +479,277 @@ describe("Replay commands name the file and flags the runner needs", () => {
       "named",
     );
     expect(command).toBe("npx vitest run -t='named$'");
+  });
+});
+
+describe("Vitest ESM module resolution (#583)", () => {
+  test("on Linux and macOS, uses bare import('vitest') directly without touching resolve or entryPath", async () => {
+    for (const platform of ["linux", "darwin"] as const) {
+      const bareTest = () => {};
+      const bareExpect = () => {};
+      const attempted: string[] = [];
+      let resolveCalled = false;
+      let entryPathCalled = false;
+      let cwdCalled = false;
+
+      const mod = await loadVitestModule({
+        platform,
+        entryPath: () => {
+          entryPathCalled = true;
+          return "/opt/vitest/dist/workers/forks.js";
+        },
+        cwd: () => {
+          cwdCalled = true;
+          return "/work/project";
+        },
+        resolve: () => {
+          resolveCalled = true;
+          return "file:///other/vitest/dist/index.js";
+        },
+        importModule: async (specifier) => {
+          attempted.push(specifier);
+          if (specifier === "vitest") {
+            return { test: bareTest, expect: bareExpect };
+          }
+          return { test: () => {}, expect: () => {} };
+        },
+      });
+
+      expect(attempted).toEqual(["vitest"]);
+      expect(resolveCalled).toBe(false);
+      expect(entryPathCalled).toBe(false);
+      expect(cwdCalled).toBe(false);
+      expect(mod?.test).toBe(bareTest);
+      expect(mod?.expect).toBe(bareExpect);
+    }
+  });
+
+  test("on Windows, imports the resolved file:// URL first so Vitest 5 bare-specifier failures are avoided", async () => {
+    const vitestUrl = "file:///C:/project/node_modules/vitest/dist/index.js";
+    const fakeTest = () => {};
+    const fakeExpect = () => {};
+    const attempted: string[] = [];
+
+    const mod = await loadVitestModule({
+      platform: "win32",
+      entryPath: undefined,
+      resolve: (specifier) => {
+        expect(specifier).toBe("vitest");
+        return vitestUrl;
+      },
+      importModule: async (specifier) => {
+        attempted.push(specifier);
+        if (specifier === "vitest") {
+          throw new Error("ERR_MODULE_NOT_FOUND: bare specifier fails on Windows Vitest 5");
+        }
+        return { test: fakeTest, expect: fakeExpect };
+      },
+    });
+
+    expect(attempted).toEqual([vitestUrl]);
+    expect(mod?.test).toBe(fakeTest);
+    expect(mod?.expect).toBe(fakeExpect);
+  });
+
+  test("on Windows, prefers resolving relative to the running Vitest worker entry when two Vitest installs exist", async () => {
+    const entry = path.resolve("npx-cache", "node_modules", "vitest", "dist", "workers", "forks.js");
+    const expectedParent = pathToFileURL(entry).href;
+    const activeUrl = "file:///C:/npx-cache/node_modules/vitest/dist/index.js";
+    const localUrl = "file:///C:/project/node_modules/vitest/dist/index.js";
+    const activeTest = () => {};
+    const localTest = () => {};
+    const resolveCalls: Array<[string, string | undefined]> = [];
+    const attempted: string[] = [];
+
+    const mod = await loadVitestModule({
+      platform: "win32",
+      entryPath: () => entry,
+      resolve: (specifier, parent) => {
+        resolveCalls.push([specifier, parent]);
+        return parent === expectedParent ? activeUrl : localUrl;
+      },
+      importModule: async (specifier) => {
+        attempted.push(specifier);
+        return specifier === activeUrl ? { test: activeTest } : { test: localTest };
+      },
+    });
+
+    expect(resolveCalls).toEqual([["vitest", expectedParent]]);
+    expect(attempted).toEqual([activeUrl]);
+    expect(mod?.test).toBe(activeTest);
+  });
+
+  test("on Windows, lazily continues to cwd resolution when earlier file:// URL import fails or lacks test", async () => {
+    const cwdDir = path.resolve("workspace");
+    const expectedCwdParent = pathToFileURL(path.join(cwdDir, "package.json")).href;
+    const moduleUrl = "file:///C:/broken/node_modules/vitest/dist/index.js";
+    const cwdUrl = "file:///C:/workspace/node_modules/vitest/dist/index.js";
+    const cwdTest = () => {};
+    const cwdExpect = () => {};
+
+    // Case A: module-relative URL import throws -> falls through to cwd URL
+    const attemptedOnThrow: string[] = [];
+    const modAfterThrow = await loadVitestModule({
+      platform: "win32",
+      entryPath: undefined,
+      cwd: () => cwdDir,
+      resolve: (_specifier, parent) => (parent === expectedCwdParent ? cwdUrl : moduleUrl),
+      importModule: async (specifier) => {
+        attemptedOnThrow.push(specifier);
+        if (specifier === moduleUrl) throw new Error("broken module");
+        if (specifier === cwdUrl) return { test: cwdTest, expect: cwdExpect };
+        throw new Error("unexpected bare import");
+      },
+    });
+    expect(attemptedOnThrow).toEqual([moduleUrl, cwdUrl]);
+    expect(modAfterThrow?.test).toBe(cwdTest);
+    expect(modAfterThrow?.expect).toBe(cwdExpect);
+
+    // Case B: module-relative URL loads without test() -> still tries cwd URL
+    const attemptedOnMissingTest: string[] = [];
+    const modAfterMissingTest = await loadVitestModule({
+      platform: "win32",
+      entryPath: undefined,
+      cwd: () => cwdDir,
+      resolve: (_specifier, parent) => (parent === expectedCwdParent ? cwdUrl : moduleUrl),
+      importModule: async (specifier) => {
+        attemptedOnMissingTest.push(specifier);
+        if (specifier === moduleUrl) return { expect: () => {} };
+        if (specifier === cwdUrl) return { test: cwdTest, expect: cwdExpect };
+        throw new Error("unexpected bare import");
+      },
+    });
+    expect(attemptedOnMissingTest).toEqual([moduleUrl, cwdUrl]);
+    expect(modAfterMissingTest?.test).toBe(cwdTest);
+    expect(modAfterMissingTest?.expect).toBe(cwdExpect);
+  });
+
+  test("on Windows, never rejects when entryPath() or cwd() throws (e.g. ENOENT) and falls back cleanly", async () => {
+    const bareTest = () => {};
+    const attempted: string[] = [];
+
+    const mod = await loadVitestModule({
+      platform: "win32",
+      entryPath: () => {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      cwd: () => {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      },
+      resolve: () => {
+        throw new Error("ERR_MODULE_NOT_FOUND");
+      },
+      importModule: async (specifier) => {
+        attempted.push(specifier);
+        return { test: bareTest };
+      },
+    });
+
+    expect(attempted).toEqual(["vitest"]);
+    expect(mod?.test).toBe(bareTest);
+  });
+
+  test("on Windows, skips resolved .cjs URLs (including percent-encoded ones) so vitest/index.cjs is never imported", async () => {
+    const entry = path.resolve("npx-cache", "node_modules", "vitest", "dist", "workers", "forks.js");
+    const entryParent = pathToFileURL(entry).href;
+    const bareTest = () => {};
+    const attempted: string[] = [];
+
+    const mod = await loadVitestModule({
+      platform: "win32",
+      entryPath: () => entry,
+      cwd: () => path.resolve("workspace"),
+      resolve: (_specifier, parent) => {
+        if (parent === entryParent) {
+          return "file:///C:/project/node_modules/vitest/index%2Ecjs";
+        }
+        if (parent === undefined) {
+          return "file:///C:/project/node_modules/vitest/index.cjs";
+        }
+        return "file:///C:/project/node_modules/vitest/index.cjs?v=1";
+      },
+      importModule: async (specifier) => {
+        attempted.push(specifier);
+        return { test: bareTest };
+      },
+    });
+
+    expect(attempted).toEqual(["vitest"]);
+    expect(mod?.test).toBe(bareTest);
+  });
+
+  test("on Windows, falls back to bare import('vitest') when file:// resolution or URL import fails", async () => {
+    const fakeTest = () => {};
+
+    // Case 1: import.meta.resolve unavailable
+    const noResolveAttempted: string[] = [];
+    const modNoResolve = await loadVitestModule({
+      platform: "win32",
+      entryPath: undefined,
+      resolve: undefined,
+      importModule: async (specifier) => {
+        noResolveAttempted.push(specifier);
+        return { test: fakeTest };
+      },
+    });
+    expect(noResolveAttempted).toEqual(["vitest"]);
+    expect(modNoResolve?.test).toBe(fakeTest);
+
+    // Case 2: import(file://...) throws, falls back to bare "vitest"
+    const urlFailAttempted: string[] = [];
+    const modUrlFail = await loadVitestModule({
+      platform: "win32",
+      entryPath: undefined,
+      cwd: undefined,
+      resolve: () => "file:///nonexistent/vitest/dist/index.js",
+      importModule: async (specifier) => {
+        urlFailAttempted.push(specifier);
+        if (specifier.startsWith("file:")) {
+          throw new Error("cannot import file URL");
+        }
+        return { test: fakeTest };
+      },
+    });
+    expect(urlFailAttempted).toEqual(["file:///nonexistent/vitest/dist/index.js", "vitest"]);
+    expect(modUrlFail?.test).toBe(fakeTest);
+
+    // Case 3: resolve returns non-file specifier, skips directly to bare "vitest"
+    const nonFileAttempted: string[] = [];
+    const modNonFile = await loadVitestModule({
+      platform: "win32",
+      entryPath: undefined,
+      resolve: () => "vitest",
+      cwd: undefined,
+      importModule: async (specifier) => {
+        nonFileAttempted.push(specifier);
+        return { test: fakeTest };
+      },
+    });
+    expect(nonFileAttempted).toEqual(["vitest"]);
+    expect(modNonFile?.test).toBe(fakeTest);
+
+    // Case 4: everything fails, returns null cleanly
+    const modMissing = await loadVitestModule({
+      platform: "win32",
+      entryPath: undefined,
+      cwd: undefined,
+      resolve: () => {
+        throw new Error("ERR_MODULE_NOT_FOUND");
+      },
+      importModule: async () => {
+        throw new Error("ERR_MODULE_NOT_FOUND");
+      },
+    });
+    expect(modMissing).toBeNull();
+  });
+
+  test("resolves Vitest's real ESM entry (not index.cjs) and loads test and expect", async () => {
+    const resolved = import.meta.resolve("vitest");
+    expect(resolved.startsWith("file:")).toBe(true);
+    expect(resolved.endsWith(".cjs")).toBe(false);
+
+    const mod = await loadVitestModule();
+    expect(typeof mod?.test).toBe("function");
+    expect(typeof mod?.expect).toBe("function");
   });
 });

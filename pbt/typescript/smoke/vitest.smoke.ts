@@ -1,6 +1,12 @@
-import { expect } from "vitest";
-import { gen, property } from "@tear/pbt";
-import { propTest } from "@tear/pbt/vitest";
+import { describe, expect } from "vitest";
+import { PropertyFailureError, decodeToken, gen, property } from "@tear/pbt";
+import { createVitestPropTest, propTest } from "@tear/pbt/vitest";
+
+const globalsAtLoad = {
+  test: (globalThis as Record<string, unknown>).test,
+  it: (globalThis as Record<string, unknown>).it,
+  expect: (globalThis as Record<string, unknown>).expect,
+};
 
 propTest(
   "vitest adapter runs a real plain property with examples, collect, and target",
@@ -25,3 +31,45 @@ propTest(
     cx.collect(text.length === 0 ? "empty" : "non-empty");
   }),
 );
+
+describe("vitest adapter without globals", () => {
+  propTest(
+    "resolves Vitest's ESM test and expect without globals: true",
+    { seed: 7n, maxRuns: 1, failureDir: "none" },
+    property(gen.constant(1), async () => {
+      // Confirm globals: true is off before and during execution so registration and test-file
+      // state both come from the ESM import.
+      expect(globalsAtLoad.test).toBeUndefined();
+      expect(globalsAtLoad.it).toBeUndefined();
+      expect(globalsAtLoad.expect).toBeUndefined();
+      expect((globalThis as Record<string, unknown>).test).toBeUndefined();
+      expect((globalThis as Record<string, unknown>).it).toBeUndefined();
+      expect((globalThis as Record<string, unknown>).expect).toBeUndefined();
+
+      let run: (() => Promise<void>) | undefined;
+      const host = Object.assign(
+        (_name: string, fn: () => Promise<void>) => {
+          run = fn;
+        },
+        { skip: () => {}, only: () => {}, todo: () => {} },
+      );
+      createVitestPropTest(host)(
+        "inner",
+        { seed: 1n, maxRuns: 1, failureDir: "none" },
+        property(gen.constant(1), () => {
+          throw new Error("expected probe failure");
+        }),
+      );
+      let caught: unknown;
+      try {
+        await run!();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(PropertyFailureError);
+      const fail = caught as PropertyFailureError;
+      expect(fail.details.testCommand).toContain("smoke/vitest.smoke.ts");
+      expect(decodeToken(fail.token!).identity?.file).toContain("smoke/vitest.smoke.ts");
+    }),
+  );
+});

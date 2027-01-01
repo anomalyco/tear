@@ -13,18 +13,18 @@ import {
   replayCommandPath,
   testNameFilteredCommand,
 } from "../shared.ts";
+import { loadVitestModule } from "./resolve.ts";
 
 let importedVitestTest: HostTestFn | null = null;
 let importedVitestExpect: unknown = null;
-try {
-  const vitestModuleName: string = "vitest";
-  const mod = (await import(vitestModuleName)) as { test?: unknown; expect?: unknown };
-  if (typeof mod?.test === "function") {
-    importedVitestTest = mod.test as HostTestFn;
+const vitestMod = await loadVitestModule({
+  importModule: (specifier) => import(specifier),
+});
+if (vitestMod !== null) {
+  if (typeof vitestMod.test === "function") {
+    importedVitestTest = vitestMod.test as HostTestFn;
   }
-  importedVitestExpect = mod?.expect ?? null;
-} catch {
-  // vitest package not active in this process; falls back to global test/it or createVitestPropTest
+  importedVitestExpect = vitestMod.expect ?? null;
 }
 
 function resolveDefaultVitestTest(): HostTestFn {
