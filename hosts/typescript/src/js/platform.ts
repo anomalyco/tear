@@ -970,13 +970,25 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     });
   }
 
-  /** What `Bun.serve(next)` sets, or `reload(next)`, which keeps the `old` routes and `fetch` it doesn't replace. */
-  private bunHandler(next: ServeOptions, server: object, old?: BunHandler): BunHandler {
-    const options = old === undefined ? next : { ...old.options, ...next, fetch: next.fetch ?? old.options.fetch };
+  /** What `Bun.serve(next)` sets, or `reload(next)`, which keeps the `old` options it doesn't replace. */
+  private bunHandler(next: unknown, server: object, old?: BunHandler): BunHandler {
+    if (typeof next !== "object" || next === null) {
+      throw Object.assign(new TypeError("Bun.serve expects an object"), { code: "ERR_INVALID_ARG_TYPE" });
+    }
+    const { fetch, error, websocket, routes: nextRoutes } = next as ServeOptions;
+    const options: ServeOptions =
+      old === undefined
+        ? { fetch, error, websocket, routes: nextRoutes }
+        : {
+            fetch: fetch ?? old.options.fetch,
+            error: error ?? old.options.error,
+            websocket: websocket ?? old.options.websocket,
+            routes: nextRoutes ?? old.options.routes,
+          };
     const routes =
-      old !== undefined && next.routes === undefined
+      old !== undefined && nextRoutes == null
         ? old.routes
-        : bunRoutes(next.routes ?? {}, (path) =>
+        : bunRoutes(nextRoutes ?? {}, (path) =>
             this.escape("Bun.serve routes", `${this.nodeName()}'s ${path} (only a Response, a handler or false is hooked: handle this path in fetch instead)`),
           );
     if (typeof options.fetch !== "function" && routes.every((r) => r.answer === false)) throw new TypeError("Bun.serve() needs either routes or a fetch handler");
@@ -991,7 +1003,6 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   captureServe(options: unknown): unknown {
     const node = this.nodeName();
-    const o = (options ?? {}) as ServeOptions;
     if (this.handler !== null) throw new Error(`js(): node ${node} called Bun.serve twice`);
     const base = new URL(this.opened?.urls[node] ?? `http://${node}.tear.test`);
     const self = this;
@@ -1033,7 +1044,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         pending.upgraded = { data: opts.data, protocol: chosen ?? (pending.protocols.length > 0 ? pending.protocols[0]! : null) };
         return true;
       },
-      publish: (...args: unknown[]) => self.topics.publishAll(...args),
+      publish: (...args: unknown[]) => self.topics.publishAll(args, current.options.websocket),
       subscriberCount: (topic: unknown) => self.topics.count(topic),
       ref() {},
       unref() {},
@@ -1046,7 +1057,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         void server.stop();
       },
     };
-    let current = this.bunHandler(o, server);
+    let current = this.bunHandler(options, server);
     this.handler = current;
     return server;
   }

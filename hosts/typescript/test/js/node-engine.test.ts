@@ -455,6 +455,26 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(await h.stderr).toBe("");
   });
 
+  // What ws 8.23.1 does over a real connection, on Node 22, 24 and 26.
+  test("ws sends a detached Buffer as an empty frame, and throws for any other detached view or buffer", async () => {
+    const h = probes();
+    okay(await h.open());
+    const { conn } = okay(await h.act({ probe: "ws buffers" })).out[0]!;
+    const replies = [
+      await h.deliver({ conn, from: "server", to: "solo", kind: "ws-accept", protocol: null }),
+      await h.deliver({ conn: "c/0", from: "c", to: "solo", kind: "ws-open", url: "ws://solo.tear.test/buffers", protocols: [] }),
+    ];
+    for (const r of replies) {
+      const sent = okay(r).out.filter((m) => m.kind !== "ws-accept").map((m) => [m.kind, (m as { body?: unknown }).body]);
+      expect(sent).toEqual([["ws-message", { bytes: "" }], ["ws-message", { text: "" }], ["ws-ping", { bytes: "" }], ["ws-pong", { bytes: "" }]]);
+    }
+    const each = [...Array(4).fill("sent"), ...Array(12).fill("TypeError")];
+    expect(okay(await h.settle()).result).toEqual([...each, ...each]);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   // What ws 8.23.4 and Node 22, 24 and 26 do over a real connection.
   test("a Blob goes out in its place, and what follows it waits until it's read, as in ws and Node", async () => {
     const h = probes();

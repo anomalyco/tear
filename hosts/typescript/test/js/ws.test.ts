@@ -6,8 +6,8 @@ import http from "node:http";
 import { type AddressInfo, createServer } from "node:net";
 import { constants } from "node:os";
 import { Readable } from "node:stream";
-import { getSystemErrorMap } from "node:util";
-import { runInNewContext } from "node:vm";
+import { getSystemErrorMap, types } from "node:util";
+import { runInNewContext, runInThisContext } from "node:vm";
 import { js } from "../../src/js/index.ts";
 import { CLOSED, CLOSING, CONNECTING, OPEN, SocketArguments, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
@@ -67,6 +67,39 @@ const shrunk = (() => {
   buffer.resize(1);
   return views;
 })();
+
+/** A Buffer whose memory is gone. */
+const detachedBuffer = Buffer.from(new ArrayBuffer(4), 1, 2);
+structuredClone(detachedBuffer.buffer, { transfer: [detachedBuffer.buffer as ArrayBuffer] });
+
+/** Views on 12 bytes that were cut to 4, of this realm and another: past the end, too long to fit, at the end, and still in bounds. */
+const resized = [runInThisContext, runInNewContext].flatMap(
+  (run) =>
+    run(`[[8, 4], [8], [0, 12], [4], [0], [0, 4]].flatMap(([at, size]) => [Uint8Array, Int32Array, DataView].map((View) => {
+      const buffer = new ArrayBuffer(12, { maxByteLength: 12 });
+      new Uint8Array(buffer).set([97, 98, 99, 100]);
+      const view = new View(buffer, at, size && size / (View.BYTES_PER_ELEMENT ?? 1));
+      buffer.resize(4);
+      return view;
+    }))`) as (ArrayBufferView & { buffer: ArrayBuffer })[],
+);
+
+/** A Buffer that a resize left past the end. */
+const shrunkBuffer = (() => {
+  const memory = new ArrayBuffer(12, { maxByteLength: 12 });
+  const buffer = Buffer.from(memory, 8, 4);
+  memory.resize(4);
+  return buffer;
+})();
+
+/** Buffers and views of "ab" with properties of their own, which lie or throw. */
+const overridden = [(b: ArrayBuffer) => b, (b: ArrayBuffer) => new Uint8Array(b), (b: ArrayBuffer) => new DataView(b), (b: ArrayBuffer) => Buffer.from(b)].map((make) =>
+  Object.defineProperties(make(Uint8Array.of(0x61, 0x62).buffer), {
+    byteLength: { value: 1 },
+    byteOffset: { value: 1 },
+    buffer: { get: () => { throw new Error("overridden buffer"); } },
+  }),
+);
 
 /** Text cut halfway through an emoji, whole text, and bytes that aren't UTF-8: half an emoji, encoded. */
 const HALVES = ["hi 👋".slice(0, 4), "👋 hi".slice(1), "👋 é", new Uint8Array([0xed, 0xa0, 0xbd])];
@@ -1640,19 +1673,12 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
         ];
       };
       const payloads = (): unknown[][] => {
-        const overridden = Uint8Array.of(0x61, 0x62);
-        Object.defineProperty(overridden, "byteLength", { value: 1 });
-        Object.defineProperty(overridden, "buffer", {
-          get() {
-            throw new Error("overridden buffer");
-          },
-        });
         return [
           [], [undefined], [null], [""], ["h\u00e9"], ["\ud800"], [0], [false], [5n], [{}], [[1, 2]], [new String("s")], [Symbol("s")], ["data", "more"],
           [{ toString: () => "own" }],
           [{ toString: () => { throw new RangeError("the app's own"); } }],
-          [new Uint8Array([9, 1, 255, 9]).subarray(1, 3)], [new DataView(new ArrayBuffer(2))], [new Uint8Array([1, 2]).buffer], [foreignBuffer], [new Uint8Array(0)], [overridden],
-          ...refused(), ...detached.map((data) => [data]),
+          [new Uint8Array([9, 1, 255, 9]).subarray(1, 3)], [new DataView(new ArrayBuffer(2))], [new Uint8Array([1, 2]).buffer], [foreignBuffer], [new Uint8Array(0)],
+          ...refused(), ...[...detached, ...overridden].map((data) => [data]),
           [new Blob(["a", new Uint8Array([0, 255])])], [new Blob([])], [new File(["f"], "f")],
           ["x".repeat(125)], ["x".repeat(126)], ["\u00e9".repeat(63)], [new Uint8Array(126)], [new Blob(["x".repeat(126)])],
         ];
@@ -1660,7 +1686,7 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
       /** What each call returns or throws. */
       const calls = (socket: BunSocket) =>
         (["ping", "pong", "send"] as const).flatMap((name) =>
-          (name === "send" ? [...refused(), ...detached.map((data) => [data])] : payloads()).map((data) => {
+          (name === "send" ? [...refused(), ...[...detached, ...overridden].map((data) => [data])] : payloads()).map((data) => {
             try {
               return String((socket[name] as BunSocket["ping"])(...data));
             } catch (err) {
@@ -1707,7 +1733,7 @@ describe("ping() and pong() on Bun's global WebSocket", () => {
       expect(closed.out).toEqual([]);
       const frames = out.map((m) => [m.kind, ((m as { body?: { bytes: string } }).body ?? { bytes: "" }).bytes]);
       expect(frames).toEqual(realFrames.filter(([, data]) => data !== Buffer.from("done").toString("base64")));
-      expect(frames).toHaveLength(2 * 30 + 6); // the other 14 of the 44 pings and pongs throw, and 8 of the 14 sends
+      expect(frames).toHaveLength(2 * 33 + 10); // the other 14 of the 47 pings and pongs throw, and 8 of the 18 sends
       expect(new Set(real[1])).toEqual(
         new Set([
           "undefined",
@@ -2236,11 +2262,41 @@ describe("Bun.serve's websocket handlers", () => {
       expect(await attempt(() => sock!.ping(data))).toEqual([2, ["a/0", "ws-ping", "ab"]]);
       expect(await attempt(() => sock!.send(data))).toEqual([2, ["a/0", "ws-message", "ab"]]);
     }
-    for (const data of [...detached, ...shrunk]) {
+    for (const data of [...detached, ...shrunk, detachedBuffer, shrunkBuffer]) {
       for (const name of ["ping", "pong"] as const) expect(await attempt(() => sock![name](data))).toEqual([0, ["a/0", `ws-${name}`, ""]]);
-      for (const name of ["send", "sendBinary"] as const) expect((await attempt(() => sock![name](data))).slice(1)).toEqual([["a/0", "ws-message", ""]]);
-      for (const name of ["publish", "publishBinary"] as const) expect((await attempt(() => sock![name]("room", data))).slice(1)).toEqual([["b/0", "ws-message", ""]]);
-      expect((await attempt(() => server!.publish("room", data))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", ""]));
+      for (const name of ["send", "sendBinary"] as const) expect(await attempt(() => sock![name](data))).toEqual([0, ["a/0", "ws-message", ""]]);
+      for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("room", data))).toEqual([0, ["b/0", "ws-message", ""]]);
+      expect(await attempt(() => server!.publish("room", data))).toEqual([0, ...["a/0", "b/0"].map((conn) => [conn, "ws-message", ""])]);
+    }
+    for (const [i, data] of resized.entries()) {
+      const payload = i % 18 < 12 ? "" : "abcd";
+      const size = payload.length;
+      for (const name of ["ping", "pong"] as const) expect(await attempt(() => sock![name](data))).toEqual([size, ["a/0", `ws-${name}`, payload]]);
+      for (const name of ["send", "sendBinary"] as const) expect(await attempt(() => sock![name](data))).toEqual([size, ["a/0", "ws-message", payload]]);
+      for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("room", data))).toEqual([size, ["b/0", "ws-message", payload]]);
+      expect(await attempt(() => server!.publish("room", data))).toEqual([size, ...["a/0", "b/0"].map((conn) => [conn, "ws-message", payload])]);
+    }
+    // An in-bounds DataView on a shrunk buffer with overridden byteLength/byteOffset still sends its 4 real bytes.
+    const shrunkDvOverridden = (() => {
+      const rab = new ArrayBuffer(12, { maxByteLength: 12 });
+      new Uint8Array(rab).set([97, 98, 99, 100]);
+      const dv = new DataView(rab, 0, 4);
+      rab.resize(4);
+      return Object.defineProperties(dv, { byteLength: { value: 1 }, byteOffset: { value: 2 } });
+    })();
+    for (const name of ["ping", "pong"] as const) expect(await attempt(() => sock![name](shrunkDvOverridden))).toEqual([4, ["a/0", `ws-${name}`, "abcd"]]);
+    for (const name of ["send", "sendBinary"] as const) expect(await attempt(() => sock![name](shrunkDvOverridden))).toEqual([4, ["a/0", "ws-message", "abcd"]]);
+    for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("room", shrunkDvOverridden))).toEqual([4, ["b/0", "ws-message", "abcd"]]);
+    expect(await attempt(() => server!.publish("room", shrunkDvOverridden))).toEqual([4, ...["a/0", "b/0"].map((conn) => [conn, "ws-message", "abcd"])]);
+    for (const data of overridden) {
+      for (const name of ["ping", "pong"] as const) expect(await attempt(() => sock![name](data))).toEqual([2, ["a/0", `ws-${name}`, "ab"]]);
+      for (const name of ["send", "sendBinary"] as const) expect(await attempt(() => sock![name](data))).toEqual([2, ["a/0", "ws-message", "ab"]]);
+      for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("room", data))).toEqual([2, ["b/0", "ws-message", "ab"]]);
+      expect(await attempt(() => server!.publish("room", data))).toEqual([2, ...["a/0", "b/0"].map((conn) => [conn, "ws-message", "ab"])]);
+    }
+    for (const name of ["ping", "pong"] as const) {
+      expect(await attempt(() => sock![name](new String("hi")))).toEqual([2, ["a/0", `ws-${name}`, "hi"]]);
+      expect(await attempt(() => sock![name](new String("")))).toEqual([0, ["a/0", `ws-${name}`, ""]]);
     }
     expect(await attempt(() => [sock!.ping(new Blob(["1"])), sock!.sendBinary(Buffer.from("2")), sock!.pong(new Blob(["3"]))])).toEqual([
       [1, 1, 1],
@@ -2372,6 +2428,597 @@ describe("Bun.serve's websocket handlers", () => {
       if (old && reworded.has(message as string)) expect((log[i] as unknown[]).length).toBe(4);
       else expect(log[i]).toEqual(entry);
     }
+  });
+
+  test("a server without websocket handlers publishes to nobody, an empty topic included, as on real Bun", async () => {
+    const calls = (port: number) => {
+      const srv = Bun.serve({ port, fetch: () => new Response("no") });
+      const publish = srv.publish as (...args: unknown[]) => number;
+      const results = [["room", "x"], ["", "x"], [5, null], ["room"], [null, "x"]].map((args) => {
+        try {
+          return publish.apply(srv, args);
+        } catch (err) {
+          return (err as Error).name;
+        }
+      });
+      void srv.stop(true);
+      return results;
+    };
+    const real = calls(0);
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null, act: () => calls(3005) }), "server"));
+    ok(await h.open());
+    expect(ok(await h.act(null)).result).toEqual(real);
+    expect(real).toEqual([0, 0, 0, "TypeError", "TypeError"]);
+  });
+
+  test("server.reload({ fetch, websocket: undefined }) keeps websocket handlers, upgrades, and server.publish(), as on real Bun", async () => {
+    const errInfo = (fn: () => unknown) => {
+      try {
+        return ["ok", fn()];
+      } catch (err) {
+        return ["err", (err as Error).name, (err as { code?: string }).code ?? null, (err as Error).message];
+      }
+    };
+    let realOpened = 0;
+    const realMsgs: string[] = [];
+    const live = Bun.serve<undefined>({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("v1")),
+      error: () => new Response("err1", { status: 500 }),
+      websocket: {
+        open(s) {
+          s.subscribe("room");
+          realOpened++;
+        },
+        message() {},
+      },
+      get unrelated() {
+        throw new Error("unrelated getter read");
+      },
+    } as Parameters<typeof Bun.serve<undefined>>[0]);
+    let realOut: unknown;
+    try {
+      const c1 = new WebSocket(`ws://127.0.0.1:${live.port}/`);
+      c1.addEventListener("message", (e) => void realMsgs.push(String(e.data)));
+      await once(c1, "open");
+      while (realOpened < 1) await Bun.sleep(1);
+      const reloadNull = errInfo(() => live.reload(null as unknown as Parameters<typeof live.reload>[0]));
+      const reloadUndef = errInfo(() => live.reload(undefined as unknown as Parameters<typeof live.reload>[0]));
+      live.reload({
+        fetch: (req, srv) => {
+          if (new URL(req.url).pathname === "/boom") throw new Error("boom");
+          return srv.upgrade(req) ? undefined : new Response("v2");
+        },
+        error: undefined,
+        websocket: undefined,
+        get unrelated() {
+          throw new Error("reload unrelated getter read");
+        },
+      } as Parameters<typeof live.reload>[0]);
+      const pubOk = live.publish("room", "hello");
+      const pubEmpty = errInfo(() => live.publish("", "x"));
+      const errBody = await (await fetch(`http://127.0.0.1:${live.port}/boom`)).text();
+      const c2 = new WebSocket(`ws://127.0.0.1:${live.port}/`);
+      await once(c2, "open");
+      while (realOpened < 2) await Bun.sleep(1);
+      await Bun.sleep(20);
+      c1.close();
+      c2.close();
+
+      // Prototype methods on class instances and Object.create() work for Bun.serve() and server.reload().
+      class App1 {
+        fetch(_req: Request) {
+          return new Response("app1");
+        }
+      }
+      class App2 {
+        fetch(_req: Request) {
+          return new Response("app2");
+        }
+      }
+      const appSrv = Bun.serve(Object.assign(new App1(), { port: 0, hostname: "127.0.0.1" }) as Parameters<typeof Bun.serve>[0]);
+      let appBodies: string[];
+      try {
+        const b1 = await (await fetch(`http://127.0.0.1:${appSrv.port}/`)).text();
+        appSrv.reload(new App2() as Parameters<typeof appSrv.reload>[0]);
+        const b2 = await (await fetch(`http://127.0.0.1:${appSrv.port}/`)).text();
+        appBodies = [b1, b2];
+      } finally {
+        await appSrv.stop(true);
+      }
+
+      const protoSrv = Bun.serve(
+        Object.assign(
+          Object.create({
+            fetch: (req: Request, s: Bun.Server<undefined>) => (s.upgrade(req) ? undefined : new Response("proto")),
+            websocket: { message() {} },
+          }),
+          { port: 0, hostname: "127.0.0.1" },
+        ) as Parameters<typeof Bun.serve<undefined>>[0],
+      );
+      let protoBody: string;
+      try {
+        protoBody = await (await fetch(`http://127.0.0.1:${protoSrv.port}/`)).text();
+      } finally {
+        await protoSrv.stop(true);
+      }
+
+      realOut = { reloadNull, reloadUndef, pubOk, pubEmpty, errBody, opened: realOpened, msgs: realMsgs, appBodies, protoBody };
+    } finally {
+      await live.stop(true);
+    }
+
+    let tearOpened = 0;
+    let initWsReads = 0;
+    let reloadWsReads = 0;
+    let srv!: Bun.Server<undefined>;
+    const h = track(
+      drive(
+        js<null, string>({
+          runtime: builtins(),
+          start: () => {
+            const wsHandlers = {
+              open(s: Bun.ServerWebSocket<undefined>) {
+                s.subscribe("room");
+                tearOpened++;
+              },
+              message() {},
+            };
+            srv = Bun.serve<undefined>({
+              port: 3008,
+              fetch: (req, s) => (s.upgrade(req) ? undefined : new Response("v1")),
+              error: () => new Response("err1", { status: 500 }),
+              get websocket() {
+                if (++initWsReads > 1) throw new Error("initial websocket getter read twice");
+                return wsHandlers;
+              },
+              get unrelated() {
+                throw new Error("unrelated getter read");
+              },
+            } as Parameters<typeof Bun.serve<undefined>>[0]);
+            return null;
+          },
+          act: (_app, kind) => {
+            if (kind === "reload-and-publish") {
+              const reloadNull = errInfo(() => srv.reload(null as unknown as Parameters<typeof srv.reload>[0]));
+              const reloadUndef = errInfo(() => srv.reload(undefined as unknown as Parameters<typeof srv.reload>[0]));
+              srv.reload({
+                fetch: (req, s) => {
+                  if (new URL(req.url).pathname === "/boom") throw new Error("boom");
+                  return s.upgrade(req) ? undefined : new Response("v2");
+                },
+                error: undefined,
+                get websocket() {
+                  if (++reloadWsReads > 1) throw new Error("reload websocket getter read twice");
+                  return undefined;
+                },
+                get unrelated() {
+                  throw new Error("reload unrelated getter read");
+                },
+              } as Parameters<typeof srv.reload>[0]);
+              const pubOk = srv.publish("room", "hello");
+              const pubEmpty = errInfo(() => srv.publish("", "x"));
+              return { reloadNull, reloadUndef, pubOk, pubEmpty };
+            }
+            return tearOpened;
+          },
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test:3008/")));
+    const pub = ok(await h.act("reload-and-publish"));
+    const tearMsgs = pub.out.filter((m) => m.kind === "ws-message").map((m) => (m as { body: { text: string } }).body.text);
+    const errRes = ok(await h.deliver(msg.request("e/0", "a", "server", "GET", "http://server.tear.test:3008/boom")));
+    const errBody = ((errRes.out[0] as { body: { text: string } }).body).text;
+    const up2 = ok(await h.deliver(ws.open("b/0", "b", "server", "ws://server.tear.test:3008/")));
+    expect(json(up2.out)).toMatchObject([{ conn: "b/0", kind: "ws-accept" }]);
+    const opened = ok(await h.act("count")).result as number;
+
+    // Prototype methods on class instances and Object.create() work for Bun.serve() and server.reload() in Tear too.
+    let appSrvTear!: Bun.Server<undefined>;
+    const hApp = track(
+      drive(
+        js<null, string>({
+          runtime: builtins(),
+          start: () => {
+            class App1 {
+              fetch(_req: Request) {
+                return new Response("app1");
+              }
+            }
+            appSrvTear = Bun.serve<undefined>(new App1() as unknown as Parameters<typeof Bun.serve<undefined>>[0]);
+            return null;
+          },
+          act: () => {
+            class App2 {
+              fetch(_req: Request) {
+                return new Response("app2");
+              }
+            }
+            appSrvTear.reload(new App2() as unknown as Parameters<typeof appSrvTear.reload>[0]);
+            return null;
+          },
+        }),
+        "server",
+      ),
+    );
+    ok(await hApp.open());
+    const rApp1 = ok(await hApp.deliver(msg.request("r/1", "a", "server", "GET", "http://server.tear.test/")));
+    ok(await hApp.act("reload"));
+    const rApp2 = ok(await hApp.deliver(msg.request("r/2", "a", "server", "GET", "http://server.tear.test/")));
+    const appBodies = [rApp1, rApp2].map((r) => ((r.out[0] as { body: { text: string } }).body).text);
+
+    const hProto = track(
+      drive(
+        js<null, null>({
+          runtime: builtins(),
+          start: () => {
+            Bun.serve<undefined>(
+              Object.create({
+                fetch: (req: Request, s: Bun.Server<undefined>) => (s.upgrade(req) ? undefined : new Response("proto")),
+                websocket: { message() {} },
+              }) as Parameters<typeof Bun.serve<undefined>>[0],
+            );
+            return null;
+          },
+        }),
+        "server",
+      ),
+    );
+    ok(await hProto.open());
+    const rProto = ok(await hProto.deliver(msg.request("p/1", "a", "server", "GET", "http://server.tear.test/")));
+    const protoBody = ((rProto.out[0] as { body: { text: string } }).body).text;
+    const upProto = ok(await hProto.deliver(ws.open("p/2", "a", "server", "ws://server.tear.test/")));
+    expect(json(upProto.out)).toMatchObject([{ conn: "p/2", kind: "ws-accept" }]);
+
+    expect({ ...(pub.result as Record<string, unknown>), errBody, opened, msgs: tearMsgs, appBodies, protoBody } as unknown).toEqual(realOut);
+    expect([initWsReads, reloadWsReads]).toEqual([1, 1]);
+    expect(realOut).toEqual({
+      reloadNull: ["err", "TypeError", "ERR_INVALID_ARG_TYPE", "Bun.serve expects an object"],
+      reloadUndef: ["err", "TypeError", "ERR_INVALID_ARG_TYPE", "Bun.serve expects an object"],
+      pubOk: 5,
+      pubEmpty: ["err", "Error", null, "publish requires a topic string"],
+      errBody: "err1",
+      opened: 2,
+      msgs: ["hello"],
+      appBodies: ["app1", "app2"],
+      protoBody: "proto",
+    });
+  });
+
+  test("closing or terminating a socket during topic or message conversion does not subscribe or send a frame, and boxed topics convert once, as on real Bun", async () => {
+    type SrvSocket = {
+      subscribe(topic: unknown): boolean;
+      unsubscribe(topic: unknown): boolean;
+      isSubscribed(topic: unknown): boolean;
+      publish(topic: unknown, data: unknown): number;
+      publishText(topic: unknown, data: unknown): number;
+      publishBinary(topic: unknown, data: unknown): number;
+      send(data: unknown): number;
+      sendText(data: unknown): number;
+      ping(data: unknown): number;
+      pong(data: unknown): number;
+      close(): void;
+      terminate(): void;
+    };
+    type Srv = { subscriberCount(topic: unknown): number; publish(topic: unknown, data: unknown): number };
+    const closing = (ws: SrvSocket, how: "close" | "terminate", value: string) =>
+      Object.assign(new String(value), {
+        toString() {
+          ws[how]();
+          return value;
+        },
+      });
+    const counted = (fn: (topic: unknown) => unknown) => {
+      let calls = 0;
+      const topic = Object.assign(new String("room"), {
+        toString() {
+          calls++;
+          return "room";
+        },
+      });
+      fn(topic);
+      return calls;
+    };
+    const cases: [string, (ws: SrvSocket, srv: Srv) => unknown][] = [
+      ["subscribe-close", (s, srv) => [s.subscribe(closing(s, "close", "room")), srv.subscriberCount("room"), srv.publish("room", "ok")]],
+      ["subscribe-terminate", (s, srv) => [s.subscribe(closing(s, "terminate", "room")), srv.subscriberCount("room"), srv.publish("room", "ok")]],
+      ["unsubscribe-close", (s, srv) => (s.subscribe("room"), [s.unsubscribe(closing(s, "close", "room")), srv.subscriberCount("room")])],
+      ["isSubscribed-close", (s, srv) => (s.subscribe("room"), [s.isSubscribed(closing(s, "close", "room")), srv.subscriberCount("room")])],
+      ["ping-close", (s) => s.ping(closing(s, "close", "room"))],
+      ["ping-terminate", (s) => s.ping(closing(s, "terminate", "room"))],
+      ["pong-close", (s) => s.pong(closing(s, "close", "room"))],
+      ["pong-terminate", (s) => s.pong(closing(s, "terminate", "room"))],
+      [
+        "ping-close-126",
+        (s) => {
+          try {
+            return ["ok", s.ping(closing(s, "close", "x".repeat(126)))];
+          } catch (err) {
+            return ["err", (err as Error).name, (err as Error).message];
+          }
+        },
+      ],
+      ["send-close-boxed", (s) => s.send(closing(s, "close", "room"))],
+      ["send-terminate-boxed", (s) => s.send(closing(s, "terminate", "room"))],
+      ["send-close-obj", (s) => s.send({ toString: () => (s.close(), "room") })],
+      ["sendText-close-boxed", (s) => s.sendText(closing(s, "close", "room"))],
+      [
+        "topic-tostring-once",
+        (s) => {
+          const out = {
+            subscribe: counted((t) => s.subscribe(t)),
+            isSubscribed: counted((t) => s.isSubscribed(t)),
+            publish: counted((t) => s.publish(t, "x")),
+            publishText: counted((t) => s.publishText(t, "x")),
+            publishBinary: counted((t) => s.publishBinary(t, new Uint8Array([1]))),
+            unsubscribe: counted((t) => s.unsubscribe(t)),
+          };
+          s.close();
+          return out;
+        },
+      ],
+    ];
+    const serve = (port: number, onResult: (index: number, value: unknown) => void) =>
+      Bun.serve<number>({
+        port,
+        hostname: "127.0.0.1",
+        fetch: (req, s) => {
+          const index = Number(new URL(req.url).pathname.slice(1));
+          return s.upgrade(req, { data: index }) ? undefined : new Response("no", { status: 400 });
+        },
+        websocket: {
+          open(s) {
+            onResult(s.data, cases[s.data]![1](s as unknown as SrvSocket, srv as unknown as Srv));
+          },
+          message() {},
+        },
+      });
+    let srv!: ReturnType<typeof serve>;
+    const realOut: unknown[] = [];
+    const realFrames: string[][] = [];
+    srv = serve(0, (i, value) => {
+      realOut[i] = value;
+    });
+    try {
+      for (let i = 0; i < cases.length; i++) {
+        const frames: string[] = [];
+        const socket = new WebSocket(`ws://127.0.0.1:${srv.port}/${i}`);
+        for (const type of ["message", "ping", "pong"] as const) {
+          socket.addEventListener(type as "message", () => void frames.push(type));
+        }
+        await new Promise<void>((r) => socket.addEventListener("close", () => r(), { once: true }));
+        realFrames.push(frames);
+      }
+    } finally {
+      await srv.stop(true);
+    }
+
+    const tearOut: unknown[] = [];
+    const h = track(
+      drive(
+        js<null, null>({
+          runtime: builtins(),
+          start: () => {
+            srv = serve(3006, (i, value) => {
+              tearOut[i] = value;
+            });
+            return null;
+          },
+          act: () => tearOut,
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    const tearFrames: string[][] = [];
+    for (let i = 0; i < cases.length; i++) {
+      const opened = ok(await h.deliver(ws.open(`a/${i}`, "a", "server", `ws://server.tear.test:3006/${i}`)));
+      tearFrames.push(opened.out.filter((m) => m.kind === "ws-message" || m.kind === "ws-ping" || m.kind === "ws-pong").map((m) => m.kind.replace("ws-", "")));
+    }
+    const mine = ok(await h.act(null)).result as unknown[];
+    for (const [i, [label]] of cases.entries()) {
+      expect([label, mine[i], tearFrames[i]]).toEqual([label, realOut[i], realFrames[i]]);
+      expect([label, tearFrames[i]]).toEqual([label, []]);
+    }
+    expect(mine.at(-1)).toEqual({ subscribe: 1, isSubscribed: 1, publish: 1, publishText: 1, publishBinary: 1, unsubscribe: 1 });
+    // Topics.publish also skips a recipient whose readyState is no longer OPEN.
+    const sent: unknown[] = [];
+    const topics = new Topics();
+    const sock = new TearServerWebSocket({ node: () => "server", send: (m) => sent.push(m), fail: () => {} }, "c0", "a", null, {}, topics, null);
+    topics.subscribe("room", sock);
+    sock.readyState = CLOSING;
+    expect(topics.publish("room", { text: "ok" }, null)).toBe(0);
+    expect(sent).toEqual([]);
+  });
+
+  test("topic names with a lone surrogate are normalized to U+FFFD, as on real Bun", async () => {
+    type SrvSocket = {
+      subscribe(topic: unknown): boolean;
+      unsubscribe(topic: unknown): boolean;
+      isSubscribed(topic: unknown): boolean;
+      readonly subscriptions: string[];
+      close(): void;
+    };
+    type Srv = { subscriberCount(topic: unknown): number; publish(topic: unknown, data: unknown): number };
+    const script = (s: SrvSocket, srv: Srv) => {
+      const out = [
+        s.subscribe("\ud800"),
+        s.subscriptions,
+        s.isSubscribed("\ud800"),
+        s.isSubscribed("\ufffd"),
+        srv.subscriberCount("\ud800"),
+        srv.subscriberCount("\ufffd"),
+        srv.subscriberCount({ toString: () => "\ud800" }),
+        srv.publish("\ufffd", "ok"),
+        srv.publish("\ud800", "ok2"),
+        srv.publish({ toString: () => "\ud800" }, "ok3"),
+        s.unsubscribe("\ufffd"),
+        srv.subscriberCount("\ufffd"),
+      ];
+      s.close();
+      return out;
+    };
+    let resolveReal!: (v: unknown) => void;
+    const realDone = new Promise<unknown>((r) => (resolveReal = r));
+    const realFrames: string[] = [];
+    const srv = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, s) => (s.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+      websocket: {
+        open(s) {
+          resolveReal(script(s as unknown as SrvSocket, srv as unknown as Srv));
+        },
+        message() {},
+      },
+    });
+    let realOut: unknown;
+    try {
+      const socket = new WebSocket(`ws://127.0.0.1:${srv.port}/`);
+      socket.addEventListener("message", ({ data }) => void realFrames.push(String(data)));
+      const closed = new Promise<void>((r) => socket.addEventListener("close", () => r(), { once: true }));
+      realOut = await realDone;
+      await closed;
+    } finally {
+      await srv.stop(true);
+    }
+
+    let tearOut: unknown;
+    const h = track(
+      drive(
+        js<null, null>({
+          runtime: builtins(),
+          start: () => {
+            const s = Bun.serve({
+              port: 3007,
+              fetch: (req, server) => (server.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+              websocket: {
+                open(sock) {
+                  tearOut = script(sock as unknown as SrvSocket, s as unknown as Srv);
+                },
+                message() {},
+              },
+            });
+            return null;
+          },
+          act: () => tearOut,
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    const opened = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test:3007/")));
+    const tearFrames = opened.out.filter((m) => m.kind === "ws-message").map((m) => ((m as { body: { text: string } }).body.text));
+    expect(ok(await h.act(null)).result).toEqual(realOut);
+    expect(tearFrames).toEqual(realFrames);
+    expect(realOut).toEqual([true, ["\ufffd"], true, true, 1, 1, 1, 2, 3, 3, true, 0]);
+    expect(realFrames).toEqual(["ok", "ok2", "ok3"]);
+  });
+
+  test("replacing Function.prototype.call or TypedArray.prototype.byteLength does not break or truncate WebSocket binary sends", async () => {
+    let srvSock: Bun.ServerWebSocket<unknown> | null = null;
+    let clientSock: WebSocket | null = null;
+    let wsSock: WsSocket | null = null;
+    const h = track(
+      drive(
+        js<null, string>({
+          runtime: builtins(),
+          start: () => {
+            Bun.serve({
+              port: 3009,
+              fetch: (req, s) => (s.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+              websocket: {
+                open(s) {
+                  srvSock = s;
+                },
+                message() {},
+              },
+            });
+            return null;
+          },
+          act: (_app, kind) => {
+            if (kind === "connect") {
+              clientSock = new WebSocket("ws://client.tear.test/");
+              wsSock = new WsSocket("ws://client.tear.test/ws");
+              return null;
+            }
+            const u8 = new Uint8Array([97, 98, 99, 100]);
+            const dv = new DataView(u8.buffer, 0, 4);
+            const buf = Buffer.from("abcd");
+            if (kind === "override-call") {
+              const origCall = Function.prototype.call;
+              Function.prototype.call = function () {
+                throw new Error("boom-call");
+              };
+              try {
+                const sizes = [
+                  srvSock!.send(u8),
+                  srvSock!.send(dv),
+                  srvSock!.ping(buf),
+                  srvSock!.send(shrunk[1]!),
+                ];
+                clientSock!.send(u8);
+                wsSock!.send(buf);
+                wsSock!.send(detachedBuffer);
+                return sizes;
+              } finally {
+                Function.prototype.call = origCall;
+              }
+            }
+            if (kind === "override-proto-len") {
+              const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as object;
+              const origTa = Object.getOwnPropertyDescriptor(TypedArrayProto, "byteLength")!;
+              const origDv = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength")!;
+              Object.defineProperty(TypedArrayProto, "byteLength", { configurable: true, get: () => 1 });
+              Object.defineProperty(DataView.prototype, "byteLength", { configurable: true, get: () => 1 });
+              try {
+                const sizes = [srvSock!.send(u8), srvSock!.send(dv)];
+                clientSock!.send(u8);
+                clientSock!.send(dv);
+                wsSock!.send(u8);
+                wsSock!.send(dv);
+                return sizes;
+              } finally {
+                Object.defineProperty(TypedArrayProto, "byteLength", origTa);
+                Object.defineProperty(DataView.prototype, "byteLength", origDv);
+              }
+            }
+            return null;
+          },
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    ok(await h.deliver(ws.open("s/0", "a", "server", "ws://server.tear.test:3009/")));
+    const opened = ok(await h.act("connect"));
+    const [clientConn, wsConn] = opened.out.map((m) => m.conn);
+    ok(await h.deliver(ws.accept(clientConn!, "client", "server")));
+    ok(await h.deliver(ws.accept(wsConn!, "client", "server")));
+
+    const rCall = ok(await h.act("override-call"));
+    expect(rCall.result).toEqual([4, 4, 4, 0]);
+    expect(
+      rCall.out.map((m) => [m.kind, Buffer.from((m as { body: { bytes: string } }).body.bytes, "base64").toString()]),
+    ).toEqual([
+      ["ws-message", "abcd"],
+      ["ws-message", "abcd"],
+      ["ws-ping", "abcd"],
+      ["ws-message", ""],
+      ["ws-message", "abcd"],
+      ["ws-message", "abcd"],
+      ["ws-message", ""],
+    ]);
+
+    const rProto = ok(await h.act("override-proto-len"));
+    expect(rProto.result).toEqual([4, 4]);
+    expect(
+      rProto.out.map((m) => [m.kind, Buffer.from((m as { body: { bytes: string } }).body.bytes, "base64").toString()]),
+    ).toEqual(Array(6).fill(["ws-message", "abcd"]));
   });
 });
 
@@ -3037,6 +3684,17 @@ describe("the ws package, shimmed", () => {
       expect(await send([65, 66])).toEqual(bytes("AB"));
       expect(await send([65, 66], { binary: false })).toEqual([{ text: "AB" }]);
       expect(await send(new Uint8Array([67]).buffer)).toEqual(bytes("C"));
+      // ws sends a Buffer as it is, so one that's detached is empty. It makes one of any other buffer or view, which throws if that's detached.
+      expect(await send(detachedBuffer)).toEqual(bytes(""));
+      expect(await send(detachedBuffer, { binary: false })).toEqual([{ text: "" }]);
+      expect(await ping(detachedBuffer)).toEqual(bytes(""));
+      for (const data of detached) for (const call of [send, ping]) expect(await call(data)).toEqual(["TypeError", null]);
+      // A resize that leaves a DataView out of bounds makes it throw too. Other views are empty then.
+      for (const [i, data] of resized.entries()) {
+        const expected = i % 18 < 9 && types.isDataView(data) ? ["TypeError", null] : bytes(i % 18 < 12 ? "" : "abcd");
+        for (const call of [send, ping]) expect(await call(data)).toEqual(expected);
+      }
+      expect(await send(shrunkBuffer)).toEqual(bytes(""));
       // `binary` counts by its truthiness, once it's there.
       for (const binary of [undefined, null, 0]) expect(await send(Buffer.from("D"), { binary })).toEqual([{ text: "D" }]);
       expect(await send("E", { binary: 1 })).toEqual(bytes("E"));
@@ -3053,12 +3711,12 @@ describe("the ws package, shimmed", () => {
         expect(await ping(data)).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
       }
       expect(callbacks).toBe(0);
-      for (const data of ["late", undefined, false, new Blob(["x"])]) {
+      for (const data of ["late", undefined, false, new Blob(["x"]), detachedBuffer]) {
         expect(await send(data)).toEqual([]);
         expect(await ping(data)).toEqual([]);
       }
       expect(await ping(Buffer.alloc(126))).toEqual([]);
-      expect(callbacks).toBe(9);
+      expect(callbacks).toBe(11);
     });
   }
 

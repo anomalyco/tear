@@ -274,6 +274,30 @@ export function create(ctx: { dataDir: string; urls: Readonly<Record<string, str
         void shake(`${ctx.urls["server"]!.replace(/^http/, "ws")}/${i}`, i, own);
       }
     },
+    "ws buffers": () => {
+      const views = [(b: ArrayBuffer) => Buffer.from(b), (b: ArrayBuffer) => new Uint8Array(b), (b: ArrayBuffer) => new DataView(b), (b: ArrayBuffer) => b];
+      const detached = views.map((view) => {
+        const memory = new ArrayBuffer(4);
+        const data = view(memory);
+        structuredClone(memory, { transfer: [memory] });
+        return data;
+      });
+      const use = (s: WsWebSocket) => {
+        for (const data of detached) {
+          for (const call of [() => s.send(data), () => s.send(data, { binary: false }), () => s.ping(data), () => s.pong(data)]) {
+            try {
+              call();
+              log.push("sent");
+            } catch (err) {
+              log.push((err as Error).name);
+            }
+          }
+        }
+      };
+      new WebSocketServer({ path: "/buffers" }).on("connection", use);
+      const s = new WsWebSocket(`${ctx.urls["server"]!.replace(/^http/, "ws")}/buffers`);
+      s.on("open", () => use(s));
+    },
     "ws subclass": () => void logSubclass(`${ctx.urls["server"]!.replace(/^http/, "ws")}/`, log),
     "ws package subclass": () => void logWsSubclass(WebSocketDefault, `${ctx.urls["server"]!.replace(/^http/, "ws")}/`, log, true),
     "ws blobs": () => {

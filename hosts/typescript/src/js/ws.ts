@@ -28,6 +28,9 @@ export interface WsPort {
 }
 
 const onBun = process.versions["bun"] !== undefined;
+const bunInspect = onBun
+  ? (globalThis as unknown as { Bun: { inspect(value: unknown, options: { compact: boolean }): string } }).Bun.inspect
+  : undefined;
 
 export const CONNECTING = 0;
 export const OPEN = 1;
@@ -254,31 +257,64 @@ function isBufferSource(data: unknown): data is ArrayBufferLike | ArrayBufferVie
   return types.isAnyArrayBuffer(data) || ArrayBuffer.isView(data);
 }
 
+const EMPTY_BUFFER = Buffer.alloc(0);
+const origCall = Function.prototype.call;
+const uncurry = <T, R>(fn: (this: T) => R): ((target: T) => R) => {
+  const bound = origCall.bind(fn) as (target: T) => R;
+  return (target: T) => (Function.prototype.call === origCall ? fn.call(target) : bound(target));
+};
+const blobArrayBuffer = uncurry(Blob.prototype.arrayBuffer);
 const TypedArrayProto = Object.getPrototypeOf(Uint8Array.prototype) as {
   readonly buffer: ArrayBufferLike;
   readonly byteOffset: number;
   readonly byteLength: number;
 };
-const typedArrayBuffer = Object.getOwnPropertyDescriptor(TypedArrayProto, "buffer")!.get!;
-const typedArrayByteOffset = Object.getOwnPropertyDescriptor(TypedArrayProto, "byteOffset")!.get!;
-const typedArrayByteLength = Object.getOwnPropertyDescriptor(TypedArrayProto, "byteLength")!.get!;
-const dataViewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")!.get!;
-const dataViewByteOffset = Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset")!.get!;
-const dataViewByteLength = Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength")!.get!;
-const arrayBufferResizable = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable")?.get;
-const arrayBufferDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached")?.get;
+const typedArrayBuffer = uncurry(Object.getOwnPropertyDescriptor(TypedArrayProto, "buffer")!.get!);
+const typedArrayByteOffset = uncurry(Object.getOwnPropertyDescriptor(TypedArrayProto, "byteOffset")!.get!);
+const typedArrayByteLength = uncurry(Object.getOwnPropertyDescriptor(TypedArrayProto, "byteLength")!.get!);
+const dataViewBuffer = uncurry(Object.getOwnPropertyDescriptor(DataView.prototype, "buffer")!.get!);
+const dataViewByteOffset = uncurry(Object.getOwnPropertyDescriptor(DataView.prototype, "byteOffset")!.get!);
+const dataViewByteLength = uncurry(Object.getOwnPropertyDescriptor(DataView.prototype, "byteLength")!.get!);
+const arrayBufferResizableGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "resizable")?.get;
+const arrayBufferDetachedGet = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached")?.get;
+const arrayBufferResizable = arrayBufferResizableGet ? uncurry(arrayBufferResizableGet) : undefined;
+const arrayBufferDetached = arrayBufferDetachedGet ? uncurry(arrayBufferDetachedGet) : undefined;
 
 /** Reads a view's backing buffer without touching byteOffset/byteLength (which throw on out-of-bounds views). */
 function viewBuffer(view: ArrayBufferView): ArrayBufferLike {
-  return (types.isDataView(view) ? dataViewBuffer.call(view) : typedArrayBuffer.call(view)) as ArrayBufferLike;
+  return (types.isDataView(view) ? dataViewBuffer(view) : typedArrayBuffer(view)) as ArrayBufferLike;
 }
 
-/** Reads a view's internal buffer slots, ignoring overridden properties on the instance. */
+/** Reads a view's internal buffer slots, ignoring overridden properties on the instance or prototype. */
 export function viewParts(view: ArrayBufferView): [ArrayBufferLike, number, number] {
   if (types.isDataView(view)) {
-    return [dataViewBuffer.call(view) as ArrayBufferLike, dataViewByteOffset.call(view) as number, dataViewByteLength.call(view) as number];
+    return [dataViewBuffer(view) as ArrayBufferLike, dataViewByteOffset(view) as number, dataViewByteLength(view) as number];
   }
-  return [typedArrayBuffer.call(view) as ArrayBufferLike, typedArrayByteOffset.call(view) as number, typedArrayByteLength.call(view) as number];
+  return [typedArrayBuffer(view) as ArrayBufferLike, typedArrayByteOffset(view) as number, typedArrayByteLength(view) as number];
+}
+
+const isDetached = (buffer: unknown): boolean =>
+  types.isArrayBuffer(buffer) && arrayBufferDetached !== undefined && Boolean(arrayBufferDetached(buffer));
+
+/** A zero-copy `Buffer` view over `view`'s real backing slots; when `allowLost` is set, detached or out-of-bounds views yield an empty buffer. */
+function viewToBuffer(view: ArrayBufferView, allowLost = false): Buffer {
+  if (types.isDataView(view)) {
+    const buffer = dataViewBuffer(view) as ArrayBufferLike;
+    if (allowLost && isDetached(buffer)) return EMPTY_BUFFER;
+    let byteOffset: number;
+    let byteLength: number;
+    try {
+      byteOffset = dataViewByteOffset(view) as number;
+      byteLength = dataViewByteLength(view) as number;
+    } catch (err) {
+      if (allowLost && err instanceof TypeError) return EMPTY_BUFFER;
+      throw err;
+    }
+    return Buffer.from(buffer, byteOffset, byteLength);
+  }
+  const buffer = typedArrayBuffer(view) as ArrayBufferLike;
+  if (allowLost && isDetached(buffer)) return EMPTY_BUFFER;
+  return Buffer.from(buffer, typedArrayByteOffset(view) as number, typedArrayByteLength(view) as number);
 }
 
 /** A refused argument, as the runtime's own errors describe it. */
@@ -288,56 +324,38 @@ export function received(value: unknown): string {
   if (typeof value !== "object") return `type ${typeof value} (${inspect(value)})`;
   const name = value.constructor?.name;
   if (name) return `an instance of ${name}`;
-  const { Bun } = globalThis as unknown as { Bun?: { inspect(value: unknown, options: { compact: boolean }): string } };
-  return Bun ? Bun.inspect(value, { compact: true }) : inspect(value, { depth: -1 });
+  return bunInspect ? bunInspect(value, { compact: true }) : inspect(value, { depth: -1 });
 }
 
 /**
  * The bytes `ws` sends for `data`: `Buffer.from` throws a TypeError for an object, where the WebSocket API stringifies it.
  * It sends a `Buffer` as it is, so one that's detached goes out empty, where another view on that memory throws.
  */
-function wsBytes(data: unknown): Buffer {
+function wsBytes(data: unknown, allowLost = false): Buffer {
   if (typeof data === "number") data = String(data);
-  if (!data) return Buffer.alloc(0);
+  if (!data) return EMPTY_BUFFER;
   if (typeof data === "string") return Buffer.from(data, "utf8");
-  if (types.isArrayBuffer(data) || types.isSharedArrayBuffer(data)) return Buffer.from(data);
-  if (Buffer.isBuffer(data) && isDetached(viewBuffer(data))) return Buffer.alloc(0);
-  if (ArrayBuffer.isView(data)) {
-    const [buffer, byteOffset, byteLength] = viewParts(data);
-    return Buffer.from(buffer, byteOffset, byteLength);
-  }
+  if (ArrayBuffer.isView(data)) return viewToBuffer(data, allowLost || Buffer.isBuffer(data));
+  if (types.isAnyArrayBuffer(data)) return allowLost && isDetached(data) ? EMPTY_BUFFER : Buffer.from(data);
   return Buffer.from(data as number[]);
 }
 
 /** The body of a ping or pong with `data`: at most 125 bytes, which its caller checks. */
-function controlBody(data: unknown): Body | undefined {
-  return data === undefined || data === null ? undefined : { bytes: wsBytes(data).toString("base64") };
+function controlBody(data: unknown, allowLost = false): Body | undefined {
+  return data === undefined || data === null ? undefined : { bytes: wsBytes(data, allowLost).toString("base64") };
 }
+
+/** A `TypeError` for an argument of the wrong type. */
+const invalidArg = (message: string): TypeError => Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
 
 /** Throws as Bun's global `WebSocket` does for a shared or resizable buffer, or a view on one. */
 function refuseShared(data: unknown, call: string): void {
   const view = ArrayBuffer.isView(data);
   const backing = view ? viewBuffer(data) : data;
-  const resizable = types.isArrayBuffer(backing) && Boolean(arrayBufferResizable?.call(backing));
+  const resizable = types.isArrayBuffer(backing) && arrayBufferResizable !== undefined && Boolean(arrayBufferResizable(backing));
   if (types.isSharedArrayBuffer(backing) || resizable) {
-    const message = `Argument 1 ('data') to WebSocket.${call} must be an instance of ArrayBuffer${view ? "View" : ""}`;
-    throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+    throw invalidArg(`Argument 1 ('data') to WebSocket.${call} must be an instance of ArrayBuffer${view ? "View" : ""}`);
   }
-}
-
-const isDetached = (buffer: unknown): boolean => types.isArrayBuffer(buffer) && Boolean(arrayBufferDetached?.call(buffer));
-
-/** `data`, or no bytes if its buffer is detached, or shrunk past it: Bun sends an empty frame, where Node throws. */
-function emptyIfLost(data: unknown): unknown {
-  if (isDetached(ArrayBuffer.isView(data) ? viewBuffer(data) : data)) return new Uint8Array(0);
-  if (types.isDataView(data)) {
-    try {
-      dataViewByteLength.call(data);
-    } catch {
-      return new Uint8Array(0); // out of bounds, where a typed array only reads as empty
-    }
-  }
-  return data;
 }
 
 /** `body`, unless it's more than Bun lets a ping or pong carry. */
@@ -350,13 +368,18 @@ function bunControl(body: Body | undefined): Body | undefined {
 /** `value` as the text a frame carries: UTF-8 can't hold half a character (a lone surrogate), so each goes out as U+FFFD. */
 const frameText = (value: unknown): string => (String(value) as string & { toWellFormed(): string }).toWellFormed();
 
-/** A frame as a message body: text stays text, everything else is bytes. */
-export function frameBody(data: unknown): Body {
+function toFrameBody(data: unknown, allowLost: boolean): Body {
   if (typeof data === "string") return { text: frameText(data) };
-  if (types.isAnyArrayBuffer(data)) return { bytes: Buffer.from(data).toString("base64") };
-  if (ArrayBuffer.isView(data)) return { bytes: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64") };
-  return { text: frameText(data) };
+  if (ArrayBuffer.isView(data)) return { bytes: viewToBuffer(data, allowLost).toString("base64") };
+  if (types.isAnyArrayBuffer(data)) {
+    return allowLost && isDetached(data) ? { bytes: "" } : { bytes: Buffer.from(data).toString("base64") };
+  }
+  return { text: frameText(domString(data)) };
 }
+
+/** A frame as a message body: text stays text, everything else is bytes. */
+export const frameBody = (data: unknown): Body => toFrameBody(data, false);
+const lostFrameBody = (data: unknown): Body => toFrameBody(data, true);
 
 /** The body of the frame `ws` sends for `send(data, opts)`. */
 function wsBody(data: unknown, opts: object | null): Body {
@@ -373,35 +396,37 @@ function bunData(data: unknown, call: string): unknown {
   if (!(data instanceof Blob)) return data;
   const { Bun } = globalThis as unknown as { Bun: { peek<T>(promise: Promise<T>): T | Promise<T> } };
   // Not the hooked read of a `Bun.file`: nothing waits for one that's refused.
-  const bytes = Bun.peek(Blob.prototype.arrayBuffer.call(data));
+  const bytes = Bun.peek(blobArrayBuffer(data));
   if (!(bytes instanceof Promise)) return bytes;
   bytes.catch(() => {}); // the file may not exist
   throw new Error(`${call} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`);
 }
 
-/** What publishing `data` sends, read once for all subscribers, and even if there's none. */
-function publishData(data: unknown, call: string): Frame {
-  const sent = bunData(data, call);
-  return (isBufferSource(sent) ? sent : `${sent as string}`) as Frame; // throws for a symbol
+/** The body of the frame `call` on `Bun.serve`'s server, or one of its sockets, sends for `data`. */
+const serverBody = (data: unknown, call: string): Body => toFrameBody(bunData(data, call), true);
+
+/** The topic that `call` on one of `Bun.serve`'s sockets is given. Throws for one that isn't a string, or is empty. */
+function socketTopic(topic: unknown, call: string): string {
+  if (typeof topic !== "string" && !types.isStringObject(topic)) {
+    throw invalidArg(`The "topic" argument must be of type string. Received ${received(topic)}`);
+  }
+  const name = frameText(topic);
+  // `publishText` alone sends to nobody instead.
+  if (name === "" && call !== "publishText") throw new Error(`${call} requires a non-empty topic name`);
+  return name;
 }
 
-const invalidArg = (message: string) => Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+/** The topic that `Bun.serve`'s server is given: any value but null and undefined, as text. */
+function serverTopic(topic: unknown, refusal: string): string {
+  if (topic === undefined || topic === null) throw invalidArg(refusal);
+  return frameText(domString(topic));
+}
 
 /** Throws for `data` that `call` on one of `Bun.serve`'s sockets doesn't take. */
 function checkData(data: unknown, call: string): void {
   if (call.endsWith("Text") && typeof data !== "string" && !types.isStringObject(data)) throw new Error(`${call} expects a string`);
   if (call.endsWith("Binary") && !(data instanceof Blob) && !isBufferSource(data)) throw new Error(`${call} expects a Blob or BufferSource`);
   if (data === undefined || data === null) throw new Error(`${call} requires a non-empty message`);
-  if (typeof data === "symbol") throw new TypeError("Cannot convert a symbol to a string");
-}
-
-/** Throws for a `topic` that `call` on one of `Bun.serve`'s sockets doesn't take. */
-function checkTopic(topic: unknown, call: string): void {
-  if (typeof topic !== "string" && !types.isStringObject(topic)) {
-    throw Object.assign(new TypeError(`The "topic" argument must be of type string. Received ${received(topic)}`), { code: "ERR_INVALID_ARG_TYPE" });
-  }
-  // `publishText` alone sends to nobody instead.
-  if (String(topic) === "" && call !== "publishText") throw new Error(`${call} requires a non-empty topic name`);
 }
 
 /** `make` of `data`, or of a Blob's bytes: at once on Bun, and once they're read on Node. */
@@ -875,7 +900,7 @@ export class TearClientWebSocket extends EventTarget {
     // Node reads a Blob right away and reports a failed read once, even if the socket has closed since. What's
     // sent after it is dropped without an error.
     const outgoing = this[OUTGOING];
-    const body = withBytes(data, "send", frameBody, () => outgoing.active());
+    const body = withBytes(data, "send", this.makeBody, () => outgoing.active());
     if (body instanceof Promise) {
       body.catch((err: unknown) => {
         if (outgoing.active()) this.port.fail(err);
@@ -1035,6 +1060,9 @@ export class TearClientWebSocket extends EventTarget {
   /** Whether `close()` while connecting gives its events before it returns (Node does, Bun doesn't). */
   protected readonly failsInClose: boolean = true;
 
+  /** Turns a `send()` payload into a frame body (Bun sends empty for detached/out-of-bounds buffers; Node throws). */
+  protected readonly makeBody: (data: unknown) => Body = frameBody;
+
   /** The trial ended: no more events. */
   drop(): void {
     this.readyState = CLOSED;
@@ -1122,9 +1150,11 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
     return new ErrorEvent("error", { message, error });
   }
 
+  protected override readonly makeBody = lostFrameBody;
+
   override send(data: Frame): void {
     refuseShared(data, "send");
-    super.send(emptyIfLost(data) as Frame);
+    super.send(data);
   }
 
   ping(data?: unknown): void {
@@ -1171,8 +1201,8 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
   /** Bun converts the data before it looks at the socket's state, and checks its size after that. */
   #sendControl(name: "ping" | "pong", data: unknown): void {
     refuseShared(data, name);
-    const payload = bunData(emptyIfLost(data), name) ?? undefined;
-    const body = controlBody(payload === undefined || isBufferSource(payload) ? payload : domString(payload));
+    const payload = bunData(data, name) ?? undefined;
+    const body = controlBody(payload === undefined || isBufferSource(payload) ? payload : domString(payload), true);
     if (!canSend(this)) return;
     bunControl(body);
     this[OUTGOING].frame(`ws-${name}`, () => body);
@@ -1205,33 +1235,30 @@ export class Topics {
     for (const s of this.subs.values()) s.delete(ws);
   }
 
+  /** `server.subscriberCount()`. */
   count(topic: unknown): number {
-    if (topic === undefined || topic === null) throw invalidArg("subscriberCount requires a topic name as a string");
-    return this.subs.get(`${topic as string}`)?.size ?? 0; // throws for a symbol
+    return this.subs.get(serverTopic(topic, "subscriberCount requires a topic name as a string"))?.size ?? 0;
   }
 
-  /** Sends `data` to every subscriber of `topic` except `from`, in subscription order: the bytes each gets, or 0 if there's none. */
-  publish(topic: string, data: unknown, from: TearServerWebSocket, call: string): number {
-    checkTopic(topic, call);
-    checkData(data, call);
-    return this.send(String(topic), publishData(data, call), from);
+  /** Sends `body` to every open subscriber of `topic` except `except`, in subscription order. Its size, or 0 if nobody got it. */
+  publish(topic: string, body: Body, except: TearServerWebSocket | null): number {
+    let sent = 0;
+    for (const ws of this.subs.get(topic) ?? []) {
+      if (ws === except || ws.readyState !== OPEN) continue;
+      ws[OUTGOING].frame("ws-message", () => body);
+      sent = frameSize(body);
+    }
+    return sent;
   }
 
-  /** `server.publish(...args)`, which goes to every subscriber, and sends `null` and `undefined` as text. */
-  publishAll(...args: unknown[]): number {
-    const [topic, data] = args;
-    if (topic === undefined || topic === null) throw invalidArg("server.publish() expects a topic string as its first argument");
-    const name = `${topic as string}`; // throws for a symbol
+  /** `server.publish(...args)`, on a server with these `handlers`. It sends any message it's given as text, null and undefined included. */
+  publishAll(args: readonly unknown[], handlers: BunWebSocketHandlers | undefined): number {
+    const topic = serverTopic(args[0], "server.publish() expects a topic string as its first argument");
     if (args.length < 2) throw invalidArg("server.publish() expects a message as its second argument");
-    const frame = publishData(data, "publish");
-    if (name === "") throw new Error("publish requires a topic string");
-    return this.send(name, frame, null);
-  }
-
-  private send(topic: string, frame: Frame, except: TearServerWebSocket | null): number {
-    let size = 0;
-    for (const ws of this.subs.get(topic) ?? []) if (ws !== except) size = ws.send(frame);
-    return size;
+    const body = serverBody(args[1], "publish");
+    if (handlers === undefined) return 0;
+    if (topic === "") throw new Error("publish requires a topic string");
+    return this.publish(topic, body, null);
   }
 }
 
@@ -1294,7 +1321,8 @@ export class TearServerWebSocket<Data = unknown> {
   private sendData(call: string, data: Frame): number {
     if (this.readyState !== OPEN) return 0;
     checkData(data, call);
-    const body = frameBody(bunData(emptyIfLost(data), call));
+    const body = serverBody(data, call);
+    if (this.readyState !== OPEN) return 0;
     this[OUTGOING].frame("ws-message", () => body);
     return frameSize(body);
   }
@@ -1349,22 +1377,23 @@ export class TearServerWebSocket<Data = unknown> {
   /** Whether the socket is open, and so subscribed now. */
   subscribe(topic: string): boolean {
     if (this.readyState !== OPEN) return false;
-    checkTopic(topic, "subscribe");
-    this.topics.subscribe(String(topic), this);
+    const name = socketTopic(topic, "subscribe");
+    if (this.readyState !== OPEN) return false;
+    this.topics.subscribe(name, this);
     return true;
   }
 
   /** Whether it was subscribed. */
   unsubscribe(topic: string): boolean {
     if (this.readyState !== OPEN) return false;
-    checkTopic(topic, "unsubscribe");
-    return this.topics.unsubscribe(String(topic), this);
+    const name = socketTopic(topic, "unsubscribe");
+    return this.readyState === OPEN && this.topics.unsubscribe(name, this);
   }
 
   isSubscribed(topic: string): boolean {
     if (this.readyState !== OPEN) return false;
-    checkTopic(topic, "isSubscribed");
-    return this.topics.isSubscribed(String(topic), this);
+    const name = socketTopic(topic, "isSubscribed");
+    return this.readyState === OPEN && this.topics.isSubscribed(name, this);
   }
 
   get subscriptions(): string[] {
@@ -1373,15 +1402,21 @@ export class TearServerWebSocket<Data = unknown> {
 
   /** Sends to every other subscriber of `topic` (Bun's `ws.publish` skips the sender). */
   publish(topic: string, data: Frame, _compress?: boolean): number {
-    return this.topics.publish(topic, data, this, "publish");
+    return this.publishData("publish", topic, data);
+  }
+
+  private publishData(call: string, topic: string, data: Frame): number {
+    const name = socketTopic(topic, call);
+    checkData(data, call);
+    return this.topics.publish(name, serverBody(data, call), this);
   }
 
   publishText(topic: string, data: string): number {
-    return this.topics.publish(topic, data, this, "publishText");
+    return this.publishData("publishText", topic, data);
   }
 
   publishBinary(topic: string, data: ArrayBufferLike | ArrayBufferView | Blob): number {
-    return this.topics.publish(topic, data, this, "publishBinary");
+    return this.publishData("publishBinary", topic, data);
   }
 
   cork<T>(fn: (ws: this) => T): T {
@@ -1399,10 +1434,12 @@ export class TearServerWebSocket<Data = unknown> {
 
   private sendControl(name: "ping" | "pong", data: unknown): number {
     if (this.readyState !== OPEN) return 0;
+    if (types.isStringObject(data)) data = String(data);
     if (data !== undefined && data !== null && typeof data !== "string" && !(data instanceof Blob) && !isBufferSource(data)) {
       throw new Error(`${name} expects a string, Blob, or BufferSource`);
     }
-    const body = bunControl(controlBody(bunData(emptyIfLost(data), name)));
+    const body = bunControl(controlBody(bunData(data, name), true));
+    if (this.readyState !== OPEN) return 0;
     this[OUTGOING].frame(`ws-${name}`, () => body);
     return body === undefined ? 0 : frameSize(body);
   }

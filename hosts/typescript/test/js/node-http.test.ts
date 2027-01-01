@@ -949,6 +949,38 @@ test("a Buffer whose byteLength getter throws still propagates on Node, rather t
   });
 });
 
+test("a Node host ignores globalThis.Bun when formatting ERR_INVALID_ARG_TYPE for a null-prototype chunk", async () => {
+  const httpUrl = pathToFileURL(join(import.meta.dir, "..", "..", "src", "js", "node-http.ts")).href;
+  const wsUrl = pathToFileURL(join(import.meta.dir, "..", "..", "src", "js", "ws.ts")).href;
+  const code = [
+    `const { TearHttpServer } = await import(${JSON.stringify(httpUrl)});`,
+    `const port = { fetch: async () => new Response("ok"), routes: () => true, escape: (a, d) => new Error(a + d), listen() {}, unlisten() {}, check() {}, fail(e) { throw e; } };`,
+    `const probe = async () => {`,
+    `  let seen = null;`,
+    `  const srv = new TearHttpServer(port, "node:http", [(_req, res) => { try { res.write(Object.create(null)); } catch (e) { seen = { name: e.name, code: e.code ?? null, msg: e.message }; } res.end("ok"); }]);`,
+    `  await srv.handle("c1", new Request("http://server.tear.test/"));`,
+    `  return seen;`,
+    `};`,
+    `globalThis.Bun = {};`,
+    `const shadowed = await probe();`,
+    `Object.defineProperty(globalThis, "Bun", { configurable: true, get() { throw new Error("boom-bun"); } });`,
+    `const throwing = await probe();`,
+    `const { received } = await import(${JSON.stringify(wsUrl)} + "?check-capture");`,
+    `console.log(JSON.stringify({ shadowed, throwing, direct: received(Object.create(null)) }));`,
+  ].join("\n");
+  const out = JSON.parse(execFileSync(NODE, ["--input-type=module", "-e", code], { encoding: "utf8", stdio: "pipe" })) as {
+    shadowed: { name: string; code: string | null; msg: string };
+    throwing: { name: string; code: string | null; msg: string };
+    direct: string;
+  };
+  for (const r of [out.shadowed, out.throwing]) {
+    expect(r.name).toBe("TypeError");
+    expect(r.code).toBe("ERR_INVALID_ARG_TYPE");
+    expect(r.msg).toContain("Received [Object: null prototype]");
+  }
+  expect(out.direct).toContain("[Object: null prototype]");
+});
+
 test("changing statusCode after headers are sent does not toggle bodyless mode on Bun", async () => {
   const http = await import("node:http");
   const seen: Record<string, string> = {};
