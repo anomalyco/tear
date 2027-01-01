@@ -256,8 +256,36 @@ describe("node replay commands name the file and its loader flags", () => {
         ["--no-experimental-detect-module", "--experimental-detect-module"],
         ["--experimental-detect-module"],
       ],
+      [["--experimental-import-text"], ["--experimental-import-text"]],
+      [
+        ["--experimental-import-text", "--no_experimental_import_text"],
+        ["--no-experimental-import-text"],
+      ],
+      // What an isolated child gets for `node --no-require-module --test`.
+      [
+        ["--no-require-module", "--no-experimental-require-module"],
+        ["--no-experimental-require-module"],
+      ],
+      [["--no-require-module", "--require-module"], ["--experimental-require-module"]],
+      [
+        ["--preserve-symlinks-main", "--no-preserve-symlinks", "--preserve-symlinks"],
+        ["--preserve-symlinks", "--preserve-symlinks-main"],
+      ],
     ];
     for (const [given, printed] of cases) expect(nodeLoadingFlags(given)).toEqual(printed);
+  });
+
+  test("only the last package map is printed, as node uses only that one", () => {
+    expect(
+      nodeLoadingFlags([
+        // What an isolated child gets for these two and `--test`.
+        "--experimental-package-map=./it's.json",
+        "--experimental-package-map",
+        "./other.json",
+        "--experimental_package_map",
+        "./it's.json",
+      ]),
+    ).toEqual(["--experimental-package-map './it'\\''s.json'"]);
   });
 
   test("underscores in the name of a long option are read as dashes", () => {
@@ -283,9 +311,62 @@ describe("node replay commands name the file and its loader flags", () => {
         ".*experimental-transform-types",
         ".*experimental-strip-types",
         "xxxxxexperimental-detect-module",
-        "--experimental-transform-types=1",
       ]),
     ).toEqual([]);
+  });
+
+  test("boolean flags with =value toggle as node parses them", () => {
+    expect(
+      nodeLoadingFlags([
+        "--experimental-import-text=false",
+        "--no-experimental-import-text=1",
+        "--experimental-transform-types=1",
+        "--no-strip-types=0",
+      ]),
+    ).toEqual([
+      "--experimental-transform-types",
+      "--no-experimental-strip-types",
+      "--no-experimental-import-text",
+    ]);
+  });
+
+  test("dash-prefixed option values are joined with = while empty values stay separate", () => {
+    expect(
+      nodeLoadingFlags([
+        "--conditions=--experimental-import-text",
+        "--conditions=-",
+        "--conditions",
+        "",
+        "--experimental-package-map=-dash.json",
+      ]),
+    ).toEqual([
+      "--conditions='--experimental-import-text'",
+      "--conditions='-'",
+      "--conditions ''",
+      "--experimental-package-map='-dash.json'",
+    ]);
+  });
+
+  test("loader runs carry effective test isolation when --test-isolation=none appeared", () => {
+    expect(nodeLoadingFlags(["--test", "--test-isolation=none"])).toEqual([]);
+    expect(nodeLoadingFlags(["--loader", "./hook.mjs", "--test", "--test-isolation=none"])).toEqual(
+      ["--loader './hook.mjs'", "--experimental-test-isolation=none"],
+    );
+    expect(
+      nodeLoadingFlags(["--experimental_test_isolation", "none", "--loader", "./hook.mjs"]),
+    ).toEqual(["--loader './hook.mjs'", "--experimental-test-isolation=process"]);
+    expect(
+      nodeLoadingFlags([
+        "--test-isolation=none",
+        "--loader",
+        "./hook.mjs",
+        "--test",
+        "--test-isolation=process",
+      ]),
+    ).toEqual(["--loader './hook.mjs'", "--experimental-test-isolation=process"]);
+    expect(
+      nodeLoadingFlags(["--loader", "./hook.mjs", "--test", "--test-isolation=process"]),
+    ).toEqual(["--loader './hook.mjs'"]);
   });
 
   test("a test file outside the working directory is printed absolute", async () => {
