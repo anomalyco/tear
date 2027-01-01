@@ -510,15 +510,27 @@ describe("printed replay commands run the failing property", () => {
           `  --max-old-space-size=512 --require  ${inNodeOptions(first)} ` +
           String.raw`-C un"quo ted"\d --conditions="quo\\ted" `,
       };
+      const fromEnv =
+        `node --require ${inShell(first)} --conditions 'unquo ted\\d' --conditions 'quo\\ted'`;
+      const tail = "--test --test-name-pattern='stays small$' 'node-file.ts'";
+      const cliReqCond = `--require ${inShell(second)} --conditions 'dev'`;
+      const cliCondReq = `--conditions 'dev' --require ${inShell(second)}`;
       for (const mode of [[], ["--test"], ["--test", "--test-isolation=none"]]) {
         const args = ["--require", second, "-C", "dev", ...mode, "node-file.ts"];
         const initial = run("node", args, env);
         const printed = printedReplay(initial.output);
-        expect(printed.slice(printed.indexOf(" ") + 1)).toBe(
-          `node --require ${inShell(first)} --conditions 'unquo ted\\d' --conditions 'quo\\ted' ` +
-            `--require ${inShell(second)} --conditions 'dev' ` +
-            "--test --test-name-pattern='stays small$' 'node-file.ts'",
-        );
+        const command = printed.slice(printed.indexOf(" ") + 1);
+        if (mode.length === 1) {
+          // Node's isolated `--test` child serializes distinct option kinds in hash-table order
+          // (`--require` vs `--conditions` differs between libc++ on macOS and libstdc++ on Linux),
+          // while preserving order within each kind and the `NODE_OPTIONS` prefix.
+          expect([
+            `${fromEnv} ${cliReqCond} ${tail}`,
+            `${fromEnv} ${cliCondReq} ${tail}`,
+          ]).toContain(command);
+        } else {
+          expect(command).toBe(`${fromEnv} ${cliReqCond} ${tail}`);
+        }
 
         for (const shell of [env, {}]) {
           const replay = runPrinted(printed, shell);
