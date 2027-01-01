@@ -608,6 +608,39 @@ test("a popup reported after its act failed still takes the next act's key press
   }
 }, 60_000);
 
+test.skipIf(process.platform === "darwin")("a popup that closes while its frame waits for another gets no more commands", async () => {
+  const h = harness(host);
+  await h.open();
+  let restore = () => {};
+  try {
+    const asked = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const drew = new Set<Session>();
+    ok(await h.act(openPopup));
+    ok(await h.act(async (page: Page) => {
+      const proto = Object.getPrototypeOf(await page.context().newCDPSession(page)) as Session;
+      const { send } = proto;
+      restore = () => { proto.send = send; };
+      proto.send = async function (this: Session, method, params) {
+        if (method === "HeadlessExperimental.beginFrame") {
+          drew.add(this);
+          asked.resolve();
+          await release.promise;
+        }
+        return send.call(this, method, params);
+      };
+      await asked.promise;
+      void popupOf(page).keyboard.press("Enter").catch(() => {});
+      await popupOf(page).close();
+      release.resolve();
+    }));
+    expect(drew.size).toBe(1);
+  } finally {
+    restore();
+    await h.close();
+  }
+}, 60_000);
+
 // macOS draws no frame of tear's own for a new popup.
 test.skipIf(process.platform === "darwin")("a popup that closes while its first frame is drawn gets no more commands", async () => {
   const h = harness(host);

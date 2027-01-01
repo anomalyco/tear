@@ -721,7 +721,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   /** Draws one frame at a time: Chromium's GPU process exits when frames of two windows overlap. */
   private beginFrame(cdp: CDPSession, options: { frameTimeTicks: number; noDisplayUpdates?: boolean; screenshot?: { format: "png" } }): Promise<{ screenshotData?: string }> {
     const frames = this.frames;
-    const frame = frames.last.then(() => (frames === this.frames ? cdp.send("HeadlessExperimental.beginFrame", options) : frames.ended));
+    const frame = frames.last.then(() => {
+      if (frames !== this.frames) return frames.ended;
+      if (cdp !== this.cdp && ![...this.popupCdps.values()].includes(cdp)) throw new Error("the window is closed");
+      return cdp.send("HeadlessExperimental.beginFrame", options);
+    });
     frames.last = frame.catch(() => {});
     return Promise.race([frame, frames.ended]);
   }
