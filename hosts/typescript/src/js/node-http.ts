@@ -12,12 +12,13 @@ import { inspect, types } from "node:util";
 import { type HttpOptions, httpAddress, httpOptions } from "../system/hooks.ts";
 import { NULL_BODY } from "./body.ts";
 import { isFetchReset, refusalOf } from "./http-reset.ts";
-import { basic } from "./ws.ts";
+import { basic, viewParts } from "./ws.ts";
 
 type Module = "node:http" | "node:https";
 
 const onBun = process.versions["bun"] !== undefined;
 const onOldBun = onBun && Bun.semver.satisfies(Bun.version, "<1.5.0");
+const arrayBufferDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached")?.get;
 const [nodeMajor = 0, nodeMinor = 0] = (process.versions?.node ?? "").split(".").map(Number);
 /**
  * Whether destroying a request after its whole response arrived drops the error, as Node does since
@@ -88,25 +89,57 @@ function appendLine(h: HeaderLines, name: string, value: string | readonly strin
   else h[k] = [...(typeof prev === "string" ? [prev] : prev), ...add];
 }
 
+/** A refused argument, as the runtime's own errors describe it. */
+function received(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === "function") return `function ${value.name}`;
+  if (typeof value !== "object") return `type ${typeof value} (${inspect(value)})`;
+  const name = value.constructor?.name;
+  return name ? `an instance of ${name}` : onBun ? Bun.inspect(value, { compact: true }) : inspect(value, { depth: -1 });
+}
+
 /**
- * Throws for a buffer or view the runtime refuses. A `Uint8Array` of any realm is taken, and others are
- * refused. But Bun's server takes them all, and its client before 1.5.0 only its own realm's `Uint8Array`.
+ * Throws for a body chunk the runtime refuses: all but strings and `Uint8Array`s, of any realm. But Bun's
+ * client before 1.5.0 takes only its own realm's. And Bun's server takes every buffer and view, `String`
+ * objects, and `null` and `undefined`, for which it sends nothing.
  */
 function checkChunk(side: "client" | "server", chunk: unknown): void {
-  if (!ArrayBuffer.isView(chunk) && !types.isAnyArrayBuffer(chunk)) return;
-  if ((onBun && side === "server") || (onOldBun ? chunk instanceof Uint8Array : types.isUint8Array(chunk))) return;
-  const name = chunk.constructor?.name;
-  const received = name ? `an instance of ${name}` : onBun ? Bun.inspect(chunk) : inspect(chunk, { depth: -1 });
-  const message = `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${received}`;
+  if (typeof chunk === "string") return;
+  if (onBun && side === "server") {
+    if (chunk === null || chunk === undefined || ArrayBuffer.isView(chunk) || types.isAnyArrayBuffer(chunk) || types.isStringObject(chunk)) return;
+  } else if (types.isUint8Array(chunk) && (!onOldBun || chunk instanceof Uint8Array)) return;
+  if (chunk === null) throw Object.assign(new TypeError("May not write null values to stream"), { code: "ERR_STREAM_NULL_VALUES" });
+  const message = `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${received(chunk)}`;
   throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
 }
 
 /** The bytes of a body chunk that passed {@link checkChunk}. */
-function toBuffer(chunk: unknown, encoding?: unknown): Buffer {
-  if (typeof chunk === "string") return Buffer.from(chunk, (typeof encoding === "string" ? encoding : "utf8") as BufferEncoding);
-  if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  if (types.isAnyArrayBuffer(chunk)) return Buffer.from(chunk);
-  return Buffer.from(String(chunk));
+function toBuffer(side: "client" | "server", chunk: unknown, encoding?: unknown): Buffer {
+  if (chunk === null || chunk === undefined) return Buffer.alloc(0);
+  if (typeof chunk === "string" || types.isStringObject(chunk)) return Buffer.from(String(chunk), (typeof encoding === "string" ? encoding : "utf8") as BufferEncoding);
+  if (onBun && side === "server") {
+    try {
+      return ArrayBuffer.isView(chunk) ? Buffer.from(...viewParts(chunk)) : Buffer.from(chunk as ArrayBuffer);
+    } catch {
+      // Its buffer is detached, or shrunk past the view. Bun's server sends nothing for it.
+      return Buffer.alloc(0);
+    }
+  }
+  if (ArrayBuffer.isView(chunk)) {
+    const buf = chunk.buffer;
+    const off = chunk.byteOffset;
+    const len = chunk.byteLength;
+    try {
+      return Buffer.from(buf, off, len);
+    } catch (err) {
+      // Node sends nothing for a detached `Buffer`, while propagating getter or range errors.
+      if (!onBun && Buffer.isBuffer(chunk) && types.isArrayBuffer(buf) && arrayBufferDetached?.call(buf) === true) {
+        return Buffer.alloc(0);
+      }
+      throw err;
+    }
+  }
+  return Buffer.from(chunk as ArrayBuffer);
 }
 
 const STATUS_TEXT: Record<number, string> = { 200: "OK", 201: "Created", 204: "No Content", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error" };
@@ -133,13 +166,7 @@ const MAX_TIMEOUT = 2 ** 31 - 1;
 /** Node's validation of a timeout value (`msecs` for setTimeout, `timeout` for the option). */
 function validateTimeout(value: unknown, name: "msecs" | "timeout"): number {
   if (typeof value !== "number") {
-    const received =
-      value === null || value === undefined
-        ? String(value)
-        : typeof value === "object"
-          ? `an instance of ${value.constructor?.name ?? "Object"}`
-          : `type ${typeof value} (${inspect(value)})`;
-    throw Object.assign(new TypeError(`The "${name}" argument must be of type number. Received ${received}`), { code: "ERR_INVALID_ARG_TYPE" });
+    throw Object.assign(new TypeError(`The "${name}" argument must be of type number. Received ${received(value)}`), { code: "ERR_INVALID_ARG_TYPE" });
   }
   if (!Number.isFinite(value) || value < 0) {
     throw Object.assign(new RangeError(`The value of "${name}" is out of range. It must be a non-negative finite number. Received ${value}`), {
@@ -464,12 +491,12 @@ export class TearClientRequest extends EventEmitter {
   setSocketKeepAlive(): void {}
 
   write(chunk: unknown, encoding?: unknown, cb?: () => void): boolean {
+    checkChunk("client", chunk);
     if (this.writableEnded) {
       this.emit("error", Object.assign(new Error("write after end"), { code: "ERR_STREAM_WRITE_AFTER_END" }));
       return false;
     }
-    checkChunk("client", chunk);
-    this.parts.push(toBuffer(chunk, encoding));
+    this.parts.push(toBuffer("client", chunk, encoding));
     this.touch();
     const done = typeof encoding === "function" ? (encoding as () => void) : cb;
     if (done !== undefined) queueMicrotask(done);
@@ -477,12 +504,18 @@ export class TearClientRequest extends EventEmitter {
   }
 
   end(chunk?: unknown, encoding?: unknown, cb?: () => void): this {
-    if (this.writableEnded || this.destroyed) return this;
-    if (typeof chunk === "function") cb = chunk as () => void;
-    else if (chunk !== undefined && chunk !== null) {
-      checkChunk("client", chunk);
-      this.parts.push(toBuffer(chunk, encoding));
+    if (this.writableEnded) return this;
+    if (typeof chunk === "function") {
+      cb = chunk as () => void;
+      chunk = encoding = undefined;
     }
+    // Anything falsy, such as `0`, is no chunk.
+    if (chunk) checkChunk("client", chunk);
+    if (this.destroyed) {
+      this.writableEnded = true;
+      return this;
+    }
+    if (chunk) this.parts.push(toBuffer("client", chunk, encoding));
     if (typeof encoding === "function") cb = encoding as () => void;
     this.writableEnded = true;
     this.headersSent = true;
@@ -680,19 +713,37 @@ export class TearServerResponse extends EventEmitter {
     return this;
   }
 
+  /** Whether Bun's server ignores written chunks because the response carries no body (HEAD, 204, 304). */
+  private hasNoBody(): boolean {
+    return onBun && ((this.req as { method?: string } | null)?.method === "HEAD" || this.statusCode === 204 || this.statusCode === 304);
+  }
+
   write(chunk: unknown, encoding?: unknown, cb?: () => void): boolean {
+    // Bun's server takes a function for the callback, as `end` does.
+    if (onBun && typeof chunk === "function") {
+      cb = chunk as () => void;
+      chunk = encoding = undefined;
+    }
+    const noBody = this.hasNoBody();
+    // Before the head goes out: the app can still answer 500 to a chunk the runtime refuses.
+    if (!noBody) {
+      checkChunk("server", chunk);
+      if (onBun && types.isStringObject(chunk)) chunk = String(chunk);
+    }
     if (this.writableEnded) {
       this.port.check("response-twice", `${this.conn}: write after the response ended`);
       return false;
     }
     // The connection is gone (the client reset it, or the app destroyed it): like Node, drop it.
     if (this.destroyed) return false;
-    // Before the head goes out: the app can still answer 500 to a chunk Node refuses.
-    checkChunk("server", chunk);
     this.send();
-    const bytes = toBuffer(chunk, encoding);
-    if (this.controller !== null) this.controller.enqueue(new Uint8Array(bytes));
-    else this.pending.push(new Uint8Array(bytes));
+    if (!noBody) {
+      const bytes = toBuffer("server", chunk, encoding);
+      if (bytes.length > 0) {
+        if (this.controller !== null) this.controller.enqueue(new Uint8Array(bytes));
+        else this.pending.push(new Uint8Array(bytes));
+      }
+    }
     const done = typeof encoding === "function" ? (encoding as () => void) : cb;
     if (done !== undefined) queueMicrotask(done);
     return true;
@@ -704,6 +755,8 @@ export class TearServerResponse extends EventEmitter {
       return this;
     }
     if (this.destroyed) {
+      // Node still checks the chunk.
+      if (!onBun && chunk && typeof chunk !== "function") checkChunk("server", chunk);
       this.writableEnded = true;
       this.finished = true;
       return this;
@@ -714,7 +767,8 @@ export class TearServerResponse extends EventEmitter {
         cb = encoding as () => void;
         encoding = undefined;
       }
-      if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
+      // To Node anything falsy, such as `0`, is no chunk.
+      if (onBun ? chunk !== undefined && chunk !== null : chunk) this.write(chunk, encoding);
     }
     this.send();
     this.writableEnded = true;

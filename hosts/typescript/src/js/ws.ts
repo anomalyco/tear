@@ -273,7 +273,7 @@ function viewBuffer(view: ArrayBufferView): ArrayBufferLike {
 }
 
 /** Reads a view's internal buffer slots, ignoring overridden properties on the instance. */
-function viewParts(view: ArrayBufferView): [ArrayBufferLike, number, number] {
+export function viewParts(view: ArrayBufferView): [ArrayBufferLike, number, number] {
   if (types.isDataView(view)) {
     return [dataViewBuffer.call(view) as ArrayBufferLike, dataViewByteOffset.call(view) as number, dataViewByteLength.call(view) as number];
   }

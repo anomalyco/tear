@@ -10,6 +10,7 @@ import { runInNewContext } from "node:vm";
 import { js, rawNet } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import { raw, type SystemRequest } from "../../src/system/index.ts";
+import { BODYLESS, STATES, type Outcomes } from "./fixtures/http-chunks.ts";
 import { SCENARIOS, UNCAUGHT } from "./fixtures/http-client-scenarios.ts";
 import { MS, NODE, T, drive, failed, json, msg, ok, spawnHost, spawnNodeHost } from "./helpers.ts";
 
@@ -24,6 +25,8 @@ const track = (h: ReturnType<typeof drive>) => (open.push(h), h);
 const foreign: Uint8Array = runInNewContext("Uint8Array.of(97, 98)");
 const shared = new SharedArrayBuffer(2);
 new Uint8Array(shared).set([97, 98]);
+const DETACHED = Uint8Array.of(97, 98);
+structuredClone(DETACHED.buffer, { transfer: [DETACHED.buffer] });
 const BUFFERS = [foreign, foreign.buffer, shared, new DataView(foreign.buffer), Object.setPrototypeOf(Uint8Array.of(97, 98).buffer, null)];
 
 describe("node:http clients through the switch", () => {
@@ -358,6 +361,7 @@ function nodeServer(opts: { checks?: false } = {}) {
     },
     act: (app, a) => {
       if (a.kind === "push") app.sse?.write("data: more\n\n");
+      if (a.kind === "push nothing") for (const chunk of ["", null, undefined, new Uint8Array(0), DETACHED]) app.sse?.write(chunk as never);
       if (a.kind === "end") app.sse?.end();
       return app.listening;
     },
@@ -419,6 +423,14 @@ describe("node:http servers, captured", () => {
       { conn: "client/0", from: "server", to: "client", kind: "chunk", body: { text: "data: hello\n\n" } },
     ]);
     expect(json(ok(await h.act({ kind: "push" })).out)).toEqual([{ conn: "client/0", from: "server", to: "client", kind: "chunk", body: { text: "data: more\n\n" } }]);
+    expect(json(ok(await h.act({ kind: "end" })).out)).toEqual([{ conn: "client/0", from: "server", to: "client", kind: "end" }]);
+  });
+
+  test("a chunk of no bytes sends no message on a stream, null and a detached buffer included, as on real Bun", async () => {
+    const h = nodeServer();
+    ok(await h.open());
+    ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/sse")));
+    expect(ok(await h.act({ kind: "push nothing" })).out).toEqual([]);
     expect(json(ok(await h.act({ kind: "end" })).out)).toEqual([{ conn: "client/0", from: "server", to: "client", kind: "end" }]);
   });
 
@@ -744,6 +756,189 @@ describe.each(["bun", "node"] as const)("node:http client errors nobody may hear
     const url = pathToFileURL(join(import.meta.dir, "..", "..", "src", "js", "node-http.ts")).href;
     const code = `delete process.versions.node; import(${JSON.stringify(url)}).then(() => console.log("loaded", process.versions.node))`;
     expect(execFileSync(ENGINES[engine], ["-e", code], { encoding: "utf8", stdio: "pipe" })).toBe("loaded undefined\n");
+  });
+});
+
+const HTTP_CHUNKS_FIXTURE = join(import.meta.dir, "fixtures", "http-chunks.ts");
+
+/**
+ * Calls where Bun <1.5.0's server commits headers before throwing (tear checks first, matching
+ * Bun 1.5.0 and Node). We still compare `result`, `ended`, and callbacks on these calls.
+ */
+const BUN_14_SERVER_OPEN_LATE = new Set([
+  "write(0)",
+  "write(123)",
+  "write(NaN)",
+  "write(true)",
+  "write(false)",
+  "write(0n)",
+  "write(1n)",
+  "write(Symbol(x))",
+  "write({})",
+  "write(a null-prototype object)",
+  "write([])",
+  "write([97])",
+  "write(Date)",
+  "write(Map)",
+  "write(a class's object)",
+  "write(a toString that throws)",
+  "write(a constructor getter that throws)",
+  "write(constructor: null)",
+  "write(123, encoding, cb)",
+  "write(a String object whose toString throws)",
+  "end(a constructor getter that throws)",
+  "end(a String object whose toString throws)",
+]);
+
+/**
+ * Refused chunks where Bun <1.5.0's server returns `false` on an ended or destroyed response
+ * instead of throwing (tear throws first, matching Bun 1.5.0 and Node). Valid chunks such as
+ * `write(Uint8Array)` and `write("")` are never skipped.
+ */
+const BUN_14_SERVER_CLOSED_UNCHECKED = new Set([
+  "write(123)",
+  "write(0)",
+  "write({})",
+  "write(a constructor getter that throws)",
+]);
+
+/** What every `write` and `end` of the chunks fixture does in a js() host process. */
+async function chunkOutcomes(engine: "bun" | "node"): Promise<Outcomes> {
+  const h = (engine === "bun" ? spawnHost : spawnNodeHost)(HTTP_CHUNKS_FIXTURE, ["host"]);
+  const dataDir = mkdtempSync(join(tmpdir(), "tear-http-chunks-"));
+  const urls = { client: "http://client.tear.test", server: "http://server.tear.test" };
+  const act = (kind: string) => h.send({ op: "act", node: "client", nowNs: T, action: { kind }, schedules: {} });
+  try {
+    ok(await h.send({ op: "open", seed: 7n, nowNs: T, nodes: ["client"], urls, dataDir, bug: null, restart: false }));
+    const bodies: [string, string][] = [];
+    for (const m of json(ok(await act("run")).out)) if (m.kind === "request") bodies.push([new URL(m.url).pathname, m.body?.text ?? ""]);
+    let seq = 0n;
+    for (const [state, calls] of Object.entries(STATES))
+      for (const call of calls) {
+        const path = `/server/${encodeURIComponent(state)}/${encodeURIComponent(call)}`;
+        const deliver = { ...msg.request(`c${seq}`, "server", "client", "GET", `http://client.tear.test${path}`), seq: ++seq };
+        const r = ok(await h.send({ op: "turn", node: "client", nowNs: T, deliver, schedules: {} } as SystemRequest));
+        for (const m of json(r.out)) if (m.kind === "response") bodies.push([path, `${m.status} ${m.body.text}`]);
+      }
+    for (const spec of BODYLESS) {
+      const path = `/server/bodyless/${encodeURIComponent(spec.id)}`;
+      const deliver = { ...msg.request(`c${seq}`, "server", "client", spec.method, `http://client.tear.test${path}`), seq: ++seq };
+      const r = ok(await h.send({ op: "turn", node: "client", nowNs: T, deliver, schedules: {} } as SystemRequest));
+      for (const m of json(r.out)) if (m.kind === "response") bodies.push([path, `${m.status} ${m.body?.text ?? ""}`]);
+    }
+    const outcomes = json(ok(await act("outcomes")).result) as Outcomes;
+    for (const [path, body] of bodies) {
+      const [side, state, call] = path.slice(1).split("/").map(decodeURIComponent);
+      if (state === "open" || state === "bodyless") outcomes[`${side} ${state}`]![call!]!.body = body;
+    }
+    return outcomes;
+  } finally {
+    await h.send({ op: "close" }).catch(() => {});
+    await h.exit();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+describe.each(["bun", "node"] as const)("node:http body chunks on %s", (engine) => {
+  let want: Outcomes;
+  let got: Outcomes;
+  beforeAll(async () => {
+    want = JSON.parse(execFileSync(ENGINES[engine], [HTTP_CHUNKS_FIXTURE, "real"], { encoding: "utf8", stdio: "pipe" })) as Outcomes;
+    got = await chunkOutcomes(engine);
+  }, 60_000);
+
+  for (const side of ["client", "server"])
+    for (const state of Object.keys(STATES))
+      test(`what ${state === "destroyed" ? "a" : "an"} ${state} ${side === "client" ? "request" : "response"} takes and refuses, as on the real engine`, () => {
+        const g = structuredClone(got[`${side} ${state}`]!);
+        const w = structuredClone(want[`${side} ${state}`]!);
+        if (engine === "bun" && side === "server" && Bun.semver.satisfies(Bun.version, "<1.5.0")) {
+          if (state === "open") {
+            for (const call of BUN_14_SERVER_OPEN_LATE) {
+              expect(g[call]!.headersSent).toBe(false);
+              expect(w[call]!.headersSent).toBe(true);
+              delete g[call]!.headersSent, delete w[call]!.headersSent;
+              delete g[call]!.body, delete w[call]!.body;
+            }
+          } else {
+            for (const call of BUN_14_SERVER_CLOSED_UNCHECKED) {
+              expect(g[call]!.result).toMatch(/Error/);
+              expect(w[call]!.result).toBe("false");
+              delete g[call], delete w[call];
+            }
+          }
+        }
+        expect(g).toEqual(w);
+      });
+
+  test("bodyless responses (HEAD, 204, 304) and 205 match the real engine", () => {
+    const g = structuredClone(got["server bodyless"]!);
+    const w = structuredClone(want["server bodyless"]!);
+    if (engine === "bun" && Bun.semver.satisfies(Bun.version, "<1.5.0")) {
+      const late = "205 statusCode write({})";
+      expect(g[late]!.headersSent).toBe(false);
+      expect(w[late]!.headersSent).toBe(true);
+      delete g[late]!.headersSent, delete w[late]!.headersSent;
+      delete g[late]!.body, delete w[late]!.body;
+    }
+    expect(g).toEqual(w);
+  });
+});
+
+test("with default HTTP checks enabled, a refused write after end throws without tripping response-twice, while a valid write still trips it", async () => {
+  const http = await import("node:http");
+  const seen: string[] = [];
+  const h = track(
+    drive(
+      js<null, string>({
+        start: () => {
+          http.createServer((req, res) => {
+            res.end("ok");
+            if (req.url === "/refused") {
+              try {
+                res.write(123 as unknown as string);
+                seen.push("no-throw");
+              } catch (err) {
+                seen.push((err as { code?: string }).code ?? "no-code");
+              }
+            } else {
+              res.write("extra");
+            }
+          }).listen(80);
+          return null;
+        },
+      }),
+      "server",
+    ),
+  );
+  ok(await h.open());
+  const r1 = ok(await h.deliver(msg.request("c1", "client", "server", "GET", "http://server.tear.test/refused")));
+  expect(json(r1.out)).toMatchObject([{ kind: "response", status: 200, body: { text: "ok" } }]);
+  expect(seen).toEqual(["ERR_INVALID_ARG_TYPE"]);
+  const r2 = await h.deliver(msg.request("c2", "client", "server", "GET", "http://server.tear.test/valid"));
+  expect(failed(r2).error.message).toBe("http check response-twice on server: c2: write after the response ended");
+});
+
+test("a Buffer whose byteLength getter throws still propagates on Node, rather than turning into an empty body", async () => {
+  const url = pathToFileURL(join(import.meta.dir, "..", "..", "src", "js", "node-http.ts")).href;
+  const code = [
+    `const { TearClientRequest, TearHttpServer } = await import(${JSON.stringify(url)});`,
+    `const bad = () => Object.defineProperty(Buffer.from("ab"), "byteLength", { get() { throw new Error("boom-getter"); } });`,
+    `const port = { fetch: async () => new Response("ok"), routes: () => true, escape: (a, d) => new Error(a + d), listen() {}, unlisten() {}, check() {}, fail(e) { throw e; } };`,
+    `let clientErr = "none";`,
+    `try { new TearClientRequest(port, "http://server.tear.test/", { method: "POST" }, undefined, { keepAlive: true }).write(bad()); } catch (e) { clientErr = e.message; }`,
+    `let serverErr = "none";`,
+    `const srv = new TearHttpServer(port, "node:http", [(_req, res) => { try { res.end(bad()); } catch (e) { serverErr = e.message; res.end("caught"); } }]);`,
+    `await srv.handle("c1", new Request("http://server.tear.test/"));`,
+    `console.log(JSON.stringify({ clientErr, serverErr }));`,
+  ].join("\n");
+  expect(JSON.parse(execFileSync(NODE, ["--input-type=module", "-e", code], { encoding: "utf8", stdio: "pipe" }))).toEqual({
+    clientErr: "boom-getter",
+    serverErr: "boom-getter",
+  });
+  expect(JSON.parse(execFileSync(ENGINES.bun, ["-e", code], { encoding: "utf8", stdio: "pipe" }))).toEqual({
+    clientErr: "boom-getter",
+    serverErr: "none",
   });
 });
 
