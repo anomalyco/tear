@@ -60,6 +60,15 @@ const detached = [new ArrayBuffer(4), runInNewContext("new ArrayBuffer(4)") as A
   return all;
 });
 
+/** Text cut halfway through an emoji, whole text, and bytes that aren't UTF-8: half an emoji, encoded. */
+const HALVES = ["hi 👋".slice(0, 4), "👋 hi".slice(1), "👋 é", new Uint8Array([0xed, 0xa0, 0xbd])];
+/** What a message carries: its text, its bytes, or a close's code and reason. */
+const carried = (m: Message): unknown => {
+  if (m.kind === "ws-close") return [m.code, m.reason];
+  const { body } = m as { body: { text: string } | { bytes: string } };
+  return "text" in body ? body.text : [...Buffer.from(body.bytes, "base64")];
+};
+
 describe("the client WebSocket", () => {
   function client() {
     const log: unknown[] = [];
@@ -402,6 +411,31 @@ describe("the client WebSocket", () => {
       expect(attempt(undefined, "why")).toEqual([[1000, "why"]]);
       expect(attempt(1000, "é".repeat(61))).toEqual([[1000, "é".repeat(61)]]);
       expect(attempt(1000, "é".repeat(62))).toEqual([engine === "Node" ? "DOMException" : "SyntaxError", "SyntaxError", OPEN, 1]);
+    });
+  }
+
+  for (const engine of ["node", "bun"] as const) {
+    test(`half a character goes out as U+FFFD in a frame and a close reason, and bytes as they are (${engine})`, async () => {
+      let socket: WebSocket | null = null;
+      const h = track(
+        drive(
+          js<null, null>({
+            engine,
+            runtime: builtins(),
+            start: () => null,
+            act: () => {
+              if (socket === null) return void (socket = new WebSocket("ws://server.tear.test/"));
+              for (const data of [...HALVES, { toString: () => "\ud83d" }]) socket.send(data as string);
+              socket.close(4000, "\ud83d".repeat(41)); // 123 bytes, the most it takes
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      ok(await h.act(null));
+      ok(await h.deliver(ws.accept("client/0", "server", "client")));
+      expect(ok(await h.act(null)).out.map(carried)).toEqual(["hi \ufffd", "\ufffd hi", "👋 é", [0xed, 0xa0, 0xbd], "\ufffd", [4000, "\ufffd".repeat(41)]]);
     });
   }
 
@@ -1739,6 +1773,54 @@ describe("Bun.serve's websocket handlers", () => {
     ]);
   });
 
+  test("half a character goes out as U+FFFD in a frame, a publish and a close reason, and bytes as they are, as on real Bun", async () => {
+    const serve = (port: number) => {
+      const all: { close(code: number, reason: string): void }[] = [];
+      const srv = Bun.serve({
+        port,
+        fetch: (req, s) => (s.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+        websocket: {
+          open(s) {
+            s.subscribe("room");
+            all.push(s);
+          },
+          message(s) {
+            const sizes = HALVES.flatMap((data) => (srv.publish("room", data), [s.send(data), s.publish("room", data)]));
+            s.send(sizes.join());
+            for (const one of all) one.close(4000, "bye 👋".slice(0, 5));
+          },
+        },
+      });
+      return srv;
+    };
+    const real: Record<string, unknown[]> = { a: [], b: [] };
+    const srv = serve(0);
+    try {
+      const sockets = Object.values(real).map((log) => {
+        const socket = new WebSocket(`ws://127.0.0.1:${srv.port}/`);
+        socket.onmessage = ({ data }) => log.push(typeof data === "string" ? data : [...(data as Buffer)]);
+        const closed = new Promise<void>((done) => (socket.onclose = (e) => done(void log.push([e.code, e.reason]))));
+        return { socket, closed, opened: once(socket, "open") };
+      });
+      await Promise.all(sockets.map((s) => s.opened));
+      sockets[0]!.socket.send("go");
+      await Promise.all(sockets.map((s) => s.closed));
+    } finally {
+      srv.stop(true);
+    }
+
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => (serve(3000), null), act: () => null }), "server"));
+    ok(await h.open());
+    for (const peer of ["a", "b"]) ok(await h.deliver(ws.open(`${peer}/0`, peer, "server", "ws://server.tear.test/")));
+    const { out } = ok(await h.deliver(ws.text("a/0", "a", "server", "go")));
+    for (const peer of ["a", "b"]) expect(out.filter((m) => m.to === peer).map(carried)).toEqual(real[peer]!);
+    for (const log of Object.values(real)) {
+      expect(log).toContain("hi \ufffd");
+      expect(log).toContainEqual([0xed, 0xa0, 0xbd]);
+      expect(log.at(-1)).toEqual([4000, "bye \ufffd"]);
+    }
+  });
+
   test("a reset (a cut) closes the socket with 1006", async () => {
     const h = server();
     ok(await h.open());
@@ -2624,6 +2706,7 @@ describe("the ws package, shimmed", () => {
       }
       expect(await send("")).toEqual([{ text: "" }]);
       expect(await send(42)).toEqual([{ text: "42" }]);
+      expect(await send("hi \ud83d")).toEqual([{ text: "hi \ufffd" }]); // half a character
       expect(await send(0)).toEqual([{ text: "0" }]);
       expect(await send(42, { binary: true })).toEqual(bytes("42"));
       expect(await send([65, 66])).toEqual(bytes("AB"));

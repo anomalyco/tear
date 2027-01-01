@@ -322,12 +322,15 @@ function bunControl(body: Body | undefined): Body | undefined {
   return body;
 }
 
+/** `value` as the text a frame carries: UTF-8 can't hold half a character (a lone surrogate), so each goes out as U+FFFD. */
+const frameText = (value: unknown): string => (String(value) as string & { toWellFormed(): string }).toWellFormed();
+
 /** A frame as a message body: text stays text, everything else is bytes. */
 export function frameBody(data: unknown): Body {
-  if (typeof data === "string") return { text: data };
+  if (typeof data === "string") return { text: frameText(data) };
   if (types.isAnyArrayBuffer(data)) return { bytes: Buffer.from(data).toString("base64") };
   if (ArrayBuffer.isView(data)) return { bytes: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64") };
-  return { text: String(data) };
+  return { text: frameText(data) };
 }
 
 /** The body of the frame `ws` sends for `send(data, opts)`. */
@@ -335,7 +338,7 @@ function wsBody(data: unknown, opts: object | null): Body {
   const isText = typeof data === "string" || typeof data === "number";
   // As in ws, a `binary` that is there counts by its truthiness, `undefined` included.
   const { binary } = { binary: !isText as unknown, ...opts };
-  if (isText && !binary) return { text: String(data) };
+  if (isText && !binary) return { text: frameText(data) };
   const bytes = wsBytes(data);
   return binary ? { bytes: bytes.toString("base64") } : { text: bytes.toString("utf8") };
 }
@@ -413,7 +416,7 @@ class Outgoing {
   }
 
   close(code: number, reason: string): void {
-    const message: Message = { conn: this.conn, from: this.port.node(), to: this.to, kind: "ws-close", code, reason };
+    const message: Message = { conn: this.conn, from: this.port.node(), to: this.to, kind: "ws-close", code, reason: frameText(reason) };
     this.send(() => message);
   }
 
