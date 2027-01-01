@@ -327,6 +327,11 @@ export class TearWebSocket extends EventTarget {
     Object.assign(ev, { code, reason, wasClean });
     this.dispatchEvent(ev);
   }
+
+  /** A listener threw `err`, which ends the connection: `error` listeners run, as workerd's. */
+  errored(err: unknown): void {
+    this.dispatchEvent(new ErrorEvent("error", { message: `Uncaught ${String(err)}`, error: err }));
+  }
 }
 
 /** `new WebSocketPair()`: `[client, server]`, as workerd's. */

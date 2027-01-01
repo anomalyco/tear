@@ -24,7 +24,7 @@ import {
   type SystemRequest,
   type WireMessage,
 } from "@anomaly/tear/host/system"
-import { FrameQueue, driverTarget, type OutboundHandler, type ProbeDriver } from "./target.ts"
+import { FrameQueue, driverTarget, frameText, type OutboundHandler, type ProbeDriver } from "./target.ts"
 import type { Transform } from "./workerd.ts"
 
 const root = join(import.meta.dir, "..")
@@ -106,13 +106,14 @@ export async function openCloudflare(transform?: Transform): Promise<ProbeDriver
     const ws = sockets.get(m.conn)
     if (m.to === "client" && ws !== undefined) {
       if (m.kind === "ws-accept") ws.accepted = true
-      else if (m.kind === "ws-message") ws.frames.push("text" in m.body ? m.body.text : "<binary>")
+      else if (m.kind === "ws-message") ws.frames.push("text" in m.body ? m.body.text : frameText(bytesOf(m.body)))
       else if (m.kind === "ws-close") {
         ws.frames.push(`close:${m.code}:${m.reason}`)
         // A WebSocket client answers a close with its own, as Miniflare's (and a browser's) does.
         if (!ws.closed) queue.push({ conn: m.conn, from: "client", to: "worker", kind: "ws-close", code: m.code, reason: m.reason, seq: ++seq } as WireMessage)
         ws.closed = true
       }
+      else if (m.kind === "reset") ws.frames.push("close:1006:")
       else if (m.kind === "response") ws.refused = m.status
       return
     }
@@ -243,7 +244,8 @@ export async function openCloudflare(transform?: Transform): Promise<ProbeDriver
       if (!state.accepted) throw new Error(`no WebSocket from ${path}: ${state.refused ?? "no answer"}`)
       const sleep = (ms: number) => driver.sleep(ms)
       return {
-        send: (text) => enqueue({ conn, from: "client", to: "worker", kind: "ws-message", body: { text } }),
+        send: (data) =>
+          enqueue({ conn, from: "client", to: "worker", kind: "ws-message", body: typeof data === "string" ? { text: data } : { bytes: Buffer.from(data).toString("base64") } }),
         close: (code, reason) => {
           state.closed = true
           enqueue({ conn, from: "client", to: "worker", kind: "ws-close", code, reason })

@@ -1,5 +1,5 @@
 // Spike S4's acceptance (plan §18, "the probes agree on both sides"): the unmodified probe app
-// and wrangler.toml under @anomaly/tear-cloudflare agree 10/10 with golden/workerd.json and with a live
+// and wrangler.toml under @anomaly/tear-cloudflare agree 11/11 with golden/workerd.json and with a live
 // workerd run, and the two planted bugs fail on the emulated side as they do on workerd.
 
 import { afterAll, expect, test } from "bun:test"
@@ -45,7 +45,7 @@ for (const id of probeIds) {
   }, 30_000)
 }
 
-test("@anomaly/tear-cloudflare agrees with golden 10/10", () => {
+test("@anomaly/tear-cloudflare agrees with golden 11/11", () => {
   expect(runs.map((r) => r.trace.probe)).toEqual(probeIds)
   expect(diffGolden(runs, recorded)).toEqual([])
 })

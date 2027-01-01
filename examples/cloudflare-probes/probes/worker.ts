@@ -90,6 +90,9 @@ export default {
   },
 }
 
+// What the Worker's own WebSockets saw (probe 11).
+const socketLog: string[] = []
+
 async function worker(path: string, request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   switch (path) {
     case "op":
@@ -110,6 +113,26 @@ async function worker(path: string, request: Request, env: Env, ctx: ExecutionCo
       ctx.waitUntil(env.DB.exec("create table if not exists wu (n integer)").then(() => env.KV.put("wu", "written")))
       return json({ returned: true })
     }
+    case "ws": {
+      // Probe 11: the Worker serves the socket itself. Nothing here uses waitUntil.
+      const pair = new WebSocketPair()
+      const server = pair[1]
+      server.binaryType = "arraybuffer"
+      server.accept()
+      server.addEventListener("message", ({ data }) => {
+        if (data === "close") server.close(4001, "worker bye")
+        else if (data === "throw") throw new Error("planned listener failure")
+        else if (data === "timer") setTimeout(() => server.send("timer fired"), 50)
+        else if (data === "leftover") setTimeout(() => socketLog.push("leftover"), 200)
+        else server.send(data)
+      })
+      server.addEventListener("close", (e) => socketLog.push(`close:${e.code}:${e.reason}:${e.wasClean}`))
+      server.addEventListener("error", (e) => socketLog.push(`error:${e.message}`))
+      server.send("before the 101")
+      return new Response(null, { status: 101, webSocket: pair[0] })
+    }
+    case "ws/log":
+      return json(socketLog)
   }
   return json({ error: "not found", path }, 404)
 }

@@ -8,7 +8,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Miniflare, type MiniflareOptions } from "miniflare"
-import { FrameQueue, driverTarget, type OutboundHandler, type ProbeDriver } from "./target.ts"
+import { FrameQueue, driverTarget, frameText, type OutboundHandler, type ProbeDriver } from "./target.ts"
 
 const root = join(import.meta.dir, "..")
 
@@ -112,11 +112,11 @@ export async function openWorkerd(transform: Transform = (s) => s): Promise<Prob
       const ws = res.webSocket
       if (ws === null || ws === undefined) throw new Error(`no WebSocket from ${path}: ${res.status}`)
       const frames = new FrameQueue()
-      ws.addEventListener("message", (e) => frames.push(String(e.data)))
+      ws.addEventListener("message", (e) => frames.push(frameText(e.data as string | ArrayBuffer)))
       ws.addEventListener("close", (e) => frames.push(`close:${e.code}:${e.reason}`))
       ws.accept()
       return {
-        send: (text) => ws.send(text),
+        send: (data) => ws.send(data),
         close: (code, reason) => ws.close(code, reason),
         next: (timeoutMs) => frames.next((ms) => Bun.sleep(ms), timeoutMs),
       }

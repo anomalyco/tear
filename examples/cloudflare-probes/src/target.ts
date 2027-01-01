@@ -1,6 +1,6 @@
 // The plug-in point for adapter verification (plan §15, spike S4).
 //
-// Five probes drive the probe app in probes/worker.ts and record a normalized
+// Eleven probes drive the probe app in probes/worker.ts and record a normalized
 // trace: each request's status and JSON body, plus every outbound fetch the app
 // made. A target is anything that can run a probe: real workerd through
 // Miniflare (src/workerd.ts), or an emulating adapter such as @anomaly/tear-cloudflare.
@@ -52,6 +52,7 @@ export type ProbeId =
   | "queues"
   | "hibernating-websockets"
   | "wait-until"
+  | "worker-websockets"
 
 export const probeIds: ProbeId[] = [
   "storage-transaction",
@@ -64,6 +65,7 @@ export const probeIds: ProbeId[] = [
   "queues",
   "hibernating-websockets",
   "wait-until",
+  "worker-websockets",
 ]
 
 export interface StepRecord {
@@ -107,7 +109,7 @@ export interface ProbeDriver {
   // Evicts every DO: memory dropped, storage and alarms kept.
   restart(): Promise<void>
   sleep(ms: number): Promise<void>
-  // A WebSocket to the Worker (an Upgrade request); its frames as text.
+  // A WebSocket to the Worker (an Upgrade request); its frames as frameText gives them.
   websocket(path: string): Promise<ProbeSocket>
   // Leaves every DO idle until it hibernates: memory dropped, storage and accepted WebSockets kept.
   // workerd does it after about ten idle seconds; an emulator evicts the objects.
@@ -116,10 +118,15 @@ export interface ProbeDriver {
 }
 
 export interface ProbeSocket {
-  send(text: string): void
+  send(data: string | Uint8Array<ArrayBuffer>): void
   close(code: number, reason: string): void
   // The next frame not read yet (or "close:<code>:<reason>"), waiting up to timeoutMs of driver.sleep.
   next(timeoutMs?: number): Promise<string>
+}
+
+// A frame as the probes compare it: its text, or "bytes:" and the bytes.
+export function frameText(data: string | ArrayBuffer | Uint8Array): string {
+  return typeof data === "string" ? data : `bytes:${new Uint8Array(data).join(",")}`
 }
 
 // Frames as they arrive, and next() over them, for a driver's ProbeSocket.
@@ -580,6 +587,60 @@ export const probes: Record<ProbeId, Probe> = {
       assert(same(body(t, "respond"), { returned: true }), "the response returns at once")
       assert(same(body(t, "object-write"), { wu: 1 }), "a stub request passed to waitUntil completes after the response")
       assert(same(body(t, "kv-write"), { value: "written" }), "a chain passed to waitUntil completes after the response")
+    },
+  },
+
+  "worker-websockets": {
+    async run(d) {
+      const r = new Recorder("worker-websockets", d)
+      const order: string[] = []
+      const record = (step: string, value: unknown) => {
+        order.push(step)
+        r.record(step, value)
+      }
+      const log = async (step: string) => {
+        order.push(step)
+        await r.request(step, "/_w/ws/log")
+      }
+      const open = async () => {
+        const ws = await d.websocket("/_w/ws")
+        await ws.next()
+        return ws
+      }
+      const a = await d.websocket("/_w/ws")
+      record("before-101", await a.next())
+      a.send("hi")
+      record("echo", await a.next())
+      a.send(new Uint8Array([1, 2, 255]))
+      record("echo-binary", await a.next())
+      a.send("timer")
+      record("timer", await a.next())
+      a.send("close")
+      record("worker-close", await a.next())
+      await d.sleep(50)
+      await log("log-worker-close")
+
+      const b = await open()
+      const other = await open()
+      b.send("leftover")
+      other.send("still here")
+      record("other-echo", await other.next())
+      other.send("throw")
+      record("throw", await other.next())
+      b.close(4002, "client bye")
+      record("client-close", await b.next())
+      await d.sleep(500)
+      await log("log-end")
+      return r.trace(order)
+    },
+    check(t, assert) {
+      assert(body(t, "before-101") === "before the 101", "a frame sent before the 101 reaches the client")
+      assert(body(t, "echo") === "hi" && body(t, "echo-binary") === "bytes:1,2,255", "text and binary frames reach the listener and come back")
+      assert(body(t, "timer") === "timer fired", "a listener's timer runs while the socket is open, without waitUntil")
+      assert(body(t, "worker-close") === "close:4001:worker bye", "the Worker's close code and reason reach the client")
+      assert(same(body(t, "log-worker-close"), ["close:4001:worker bye:true"]), "the client's answer reaches the close listener")
+      assert(body(t, "client-close") === "close:4002:client bye", "a client's close is answered with its own code and reason")
+      assert(same(body(t, "log-end")?.slice(1), ["error:Uncaught Error: planned listener failure", "close:4002:client bye:true"]), "a throw gives the socket an error event, and work left once the sockets closed is dropped")
     },
   },
 }

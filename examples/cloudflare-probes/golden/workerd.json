@@ -879,6 +879,69 @@
       ],
       "outbound": [],
       "notes": {}
+    },
+    "worker-websockets": {
+      "probe": "worker-websockets",
+      "steps": [
+        {
+          "step": "before-101",
+          "status": 0,
+          "body": "before the 101"
+        },
+        {
+          "step": "echo",
+          "status": 0,
+          "body": "hi"
+        },
+        {
+          "step": "echo-binary",
+          "status": 0,
+          "body": "bytes:1,2,255"
+        },
+        {
+          "step": "timer",
+          "status": 0,
+          "body": "timer fired"
+        },
+        {
+          "step": "worker-close",
+          "status": 0,
+          "body": "close:4001:worker bye"
+        },
+        {
+          "step": "log-worker-close",
+          "status": 200,
+          "body": [
+            "close:4001:worker bye:true"
+          ]
+        },
+        {
+          "step": "other-echo",
+          "status": 0,
+          "body": "still here"
+        },
+        {
+          "step": "throw",
+          "status": 0,
+          "body": "close:1006:"
+        },
+        {
+          "step": "client-close",
+          "status": 0,
+          "body": "close:4002:client bye"
+        },
+        {
+          "step": "log-end",
+          "status": 200,
+          "body": [
+            "close:4001:worker bye:true",
+            "error:Uncaught Error: planned listener failure",
+            "close:4002:client bye:true"
+          ]
+        }
+      ],
+      "outbound": [],
+      "notes": {}
     }
   }
 }

@@ -174,13 +174,15 @@ Requests, alarms and WebSocket frames for an object queue at its **input gate**,
 
 Work passed to `ctx.waitUntil` runs to completion after the Worker responded. Other work still running once every invocation of the Worker is done (an unawaited `fetch`, a forked fiber, a timer) is background work workerd may cut: a `platform:worker` choice point between `keep worker: background work` (the default) and `cut worker: background work`, which resets its connections, drops its fibers and timers, and records a `worker:background.cut` event. An `Effect.forkDaemon` after a response, without `waitUntil`, is a bug this finds.
 
+A WebSocket the Worker accepted with `ws.accept()` keeps its request running while it's open, so its listeners' timers and fetches need no `waitUntil`. Once the Worker's last open socket ends and no invocation is running, what's left is always cut, as on workerd, with no choice point. While one is open there's no choice point either, so a test for work a plain request left behind shouldn't keep a Worker socket open.
+
 ## Bindings
 
 | Binding | Emulation |
 |---|---|
 | Durable Object namespaces and stubs | `idFromName`, `idFromString`, `newUniqueId`, `get`, `getByName`; `stub.fetch()` is a `request` through the switch, and a stub `fetch` with `Upgrade: websocket` is a `ws-open` with the request's other headers |
 | Durable Object storage | `bun:sqlite` per object behind the asynchronous API, transactions (`transaction` and the synchronous `transactionSync`), `sql.exec`, alarms; under Ring 1 (`libtear_det`), loads `sqlite3_tearsqlite_init` and swaps per-DO `TEAR_SHM` RNG slots (below) |
-| WebSockets | Both accept modes: hibernation with `ctx.acceptWebSocket` (tags, `webSocketMessage`, `webSocketClose`, `serializeAttachment`) and a live pair end with `ws.accept()` (its `message` and `close` listeners); `WebSocketPair` and `new Response(null, { status: 101, webSocket })`; frames are `ws-message`s, and incoming `ws-ping`s (optional payload up to 125 bytes, echoed) are auto-answered with `ws-pong` while open (including hibernated objects, without waking them; Cloudflare's API exposes no ping/pong events). Eviction keeps hibernated sockets and their attachments for the next instance; live sockets close with 1006 and are never persisted |
+| WebSockets | Both accept modes: hibernation with `ctx.acceptWebSocket` (tags, `webSocketMessage`, `webSocketClose`, `serializeAttachment`) and a live pair end with `ws.accept()` (its `message` and `close` listeners), in an object or in the Worker itself; `WebSocketPair` and `new Response(null, { status: 101, webSocket })`; frames are `ws-message`s, and incoming `ws-ping`s (optional payload up to 125 bytes, echoed) are auto-answered with `ws-pong` while open (including hibernated objects, without waking them; Cloudflare's API exposes no ping/pong events). Eviction keeps hibernated sockets and their attachments for the next instance; live sockets close with 1006 and are never persisted |
 | KV (`kv_namespaces`) | `get`, `getWithMetadata`, `put`, `delete`, `list` (prefix, limit, cursor), in `${dataDir}/kv/`, with Miniflare's result shapes and validation errors. **Eventual consistency:** a write is seen at once by the node that made it; another node reading the key within 60 s of the write may still see the previous value, a `platform:<node>` choice point (`kv <BINDING>/<key>: fresh`, the default, or `: stale`). Once a node has seen a version it never sees an older one; `list` is always fresh |
 | D1 (`d1_databases`) | `prepare`/`bind`/`all`/`first`/`run`/`raw`, `batch` (rolled back as a whole on an error), `exec`, over `bun:sqlite`, with Miniflare's result shapes and errors (`D1_ERROR: <message>: SQLITE_<CODE>`). Foreign keys are enforced as D1 enforces them (`PRAGMA foreign_keys = on`; `defer_foreign_keys` can postpone checks to the end of a batch). Under Ring 1 (`libtear_det`), D1 and Durable Object SQLite connections load `sqlite3_tearsqlite_init` with zero SQL rewriting: `CURRENT_TIMESTAMP`, `datetime('now')`, `unixepoch()` and `DEFAULT CURRENT_TIMESTAMP` DDL defaults read Ring 1's virtual clock `T` natively, and `random()` / `randomblob(n)` read `TEAR_SHM`'s active per-node RNG slot. Each call is the node's I/O: it completes on a later settle round and leaves a Durable Object's gate open, as a network call does |
 | Queues (`queues.producers`, `queues.consumers`) | `send` and `sendBatch` are `enqueue` messages to the consuming Worker, whose `queue(batch, env, ctx)` gets one `enqueue` as a batch. A retried message (`msg.retry()`, `batch.retryAll()`, or a throwing handler) comes back with `attempts + 1`, up to `max_retries`; redelivery of an acknowledged batch is the `redeliver` action |
@@ -203,7 +205,7 @@ When the host runs under Ring 1 (`libtear_det` / `TEAR_SHM`, see [Determinism](/
 
 An emulator that's wrong produces false bugs or hides real ones, so `@anomaly/tear-cloudflare` is checked against real `workerd`, through Miniflare, in `examples/cloudflare-probes`:
 
-- **Ten probes** of Cloudflare semantics, each run against both `@anomaly/tear-cloudflare` and workerd, with workerd's outcomes recorded in `golden/workerd.json`: `storage-transaction`, `alarm-fires`, `eviction-keeps-storage`, `input-gate-holds`, `outbound-fetch`, `d1`, `kv`, `queues`, `hibernating-websockets` and `wait-until`. The unmodified probe app and its `wrangler.toml` run on both sides.
+- **Eleven probes** of Cloudflare semantics, each run against both `@anomaly/tear-cloudflare` and workerd, with workerd's outcomes recorded in `golden/workerd.json`: `storage-transaction`, `alarm-fires`, `eviction-keeps-storage`, `input-gate-holds`, `outbound-fetch`, `d1`, `kv`, `queues`, `hibernating-websockets`, `wait-until` and `worker-websockets`. The unmodified probe app and its `wrangler.toml` run on both sides.
 - **A platform trace model** (`src/platform-model.ts`) generates seeded traces over storage (`get`, `put`, `delete` and their batch forms, `list`, `deleteAll`), transactions that commit or throw (`transaction` and `transactionSync`), `sql.exec`, alarms, eviction (a restart, `ctx.abort`), D1 and KV, and runs each serially on both targets; 20 traces must agree step for step.
 - **Planted bugs** in the probes fail on both sides, so the probes can't pass by checking nothing.
 
@@ -213,7 +215,7 @@ A real runtime can only be driven one thing at a time, so the probes that need a
 cd examples/cloudflare-probes
 bun install          # Miniflare and workerd's binary; the example has its own bun.lock
 bun run typecheck
-bun test             # 10/10 probes against the golden file on both sides, 20 model traces, planted-bug controls
+bun test             # 11/11 probes against the golden file on both sides, 20 model traces, planted-bug controls
 bun run record       # re-record golden/workerd.json (three runs must agree)
 ```
 
@@ -224,7 +226,7 @@ platform model: 20/20 traces agree between @anomaly/tear-cloudflare and workerd
  0 fail
 ```
 
-The test also prints each probe's time on both sides: the emulator runs the ten probes in about 0.2 s, workerd in about 14 s (most of it the hibernation probe's ten idle seconds).
+The test also prints each probe's time on both sides: the emulator runs the eleven probes in about 0.2 s, workerd in about 14 s (most of it the hibernation probe's ten idle seconds).
 
 ## Next
 

@@ -22,7 +22,7 @@ for (const id of probeIds) {
   }, 30_000)
 }
 
-test("workerd agrees with golden 10/10", () => {
+test("workerd agrees with golden 11/11", () => {
   expect(runs.map((r) => r.trace.probe)).toEqual(probeIds)
   expect(diffGolden(runs, recorded)).toEqual([])
 })
