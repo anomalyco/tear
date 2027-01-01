@@ -256,6 +256,20 @@ test("a touch", async () => {
   expect(await fastAndSlow(touch)).toEqual(Array(2).fill(["message", "task", "timer"]));
 }, 60_000);
 
+test("a touch event without parameters is rejected, as Chromium answers it", async () => {
+  const h = harness(host);
+  await h.open();
+  try {
+    ok(await h.act(async (page: Page) => {
+      const cdp = await page.context().newCDPSession(page) as unknown as Session;
+      const sent = cdp.send("Input.dispatchTouchEvent");
+      await expect(sent).rejects.toThrow("Protocol error (Input.dispatchTouchEvent)");
+    }));
+  } finally {
+    await h.close();
+  }
+}, 30_000);
+
 test("a click in a popup", async () => {
   expect(await fastAndSlow((page) => popupOf(page).click("#all"), openPopup)).toEqual(Array(2).fill(["message", "task", "timer"]));
 }, 60_000);

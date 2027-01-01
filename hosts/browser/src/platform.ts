@@ -762,7 +762,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         const sent = proto.send.call(session, method, params);
         if (method !== "Input.dispatchTouchEvent") return sent;
         const inputs = this.waitingInputs;
-        const moved = (params as { type?: string }).type === "touchMove";
+        const moved = (params as { type?: string } | undefined)?.type === "touchMove";
         return this.whileDisplayed(moved ? sent.then((r) => this.commitScroll(page, inputs).then(() => r)) : sent);
       };
       return session;
