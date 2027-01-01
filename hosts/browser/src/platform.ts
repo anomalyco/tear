@@ -788,7 +788,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     }));
     this.firstFrames.set(popup, draw);
     void popup.addLocatorHandler(popup.locator(":root"), draw, { times: 1, noWaitAfter: true }).catch(() => {});
-    for (const [device, names] of [[popup.keyboard, ["down", "press", "type"]], [popup.mouse, ["move", "down", "click", "wheel"]]] as const) {
+    for (const [device, names] of [[popup.keyboard, ["down", "up", "press", "type"]], [popup.mouse, ["move", "down", "up", "click", "wheel"]]] as const) {
       const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<void>>;
       for (const name of names) {
         const send = methods[name]!.bind(device);

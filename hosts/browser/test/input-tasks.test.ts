@@ -337,6 +337,18 @@ describe.skipIf(process.platform === "darwin")("input over CDP in a popup in the
   }, 60_000);
 });
 
+for (const [device, event] of [["keyboard", "keyup"], ["mouse", "mouseup"]] as const) {
+  test.skipIf(process.platform === "darwin")(`page.${device}.up in a popup in the act that opens it`, async () => {
+    const run = async (page: Page) => {
+      await openPopup(page);
+      const popup = popupOf(page);
+      await popup.evaluate(`addEventListener("${event}", () => log.push("${event}"))`);
+      await (device === "keyboard" ? popup.keyboard.up("a") : popup.mouse.up());
+    };
+    expect(await fastAndSlow(run)).toEqual([[event], [event]]);
+  }, 60_000);
+}
+
 // Overlapping frames make Chromium's GPU process exit.
 test.skipIf(process.platform === "darwin")("a popup's first frame waits for the one being drawn", async () => {
   const h = harness(host);
