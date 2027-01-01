@@ -261,6 +261,25 @@ export interface WranglerConfig {
   readonly compatibilityFlags: readonly string[];
 }
 
+/** What tear follows the Worker's compatibility date for, with workerd's dates and flags (its `compatibility-date.capnp`). */
+const COMPATIBILITY = {
+  /** A WebSocket's `binaryType` starts as `"blob"`, not `"arraybuffer"`. */
+  blobMessages: { since: "2026-03-17", on: "websocket_standard_binary_type", off: "no_websocket_standard_binary_type" },
+  /** The platform answers the peer's close of a WebSocket the app holds with `accept()`; before, only the app did. */
+  autoReplyToClose: { since: "2026-04-07", on: "web_socket_auto_reply_to_close", off: "web_socket_manual_reply_to_close" },
+} as const;
+
+/**
+ * Whether the Worker gets a behaviour: one of its flags says, or else its date does. Without a date
+ * it gets the newest, as with `wrangler dev` (`wrangler deploy` needs a date).
+ */
+export function compatible(config: Pick<WranglerConfig, "compatibilityDate" | "compatibilityFlags">, behaviour: keyof typeof COMPATIBILITY): boolean {
+  const { since, on, off } = COMPATIBILITY[behaviour];
+  const flags = config.compatibilityFlags;
+  if (flags.includes(on) && flags.includes(off)) throw new Error(`Compatibility flags are mutually contradictory: ${on} vs ${off}`);
+  return flags.includes(on) || (!flags.includes(off) && (config.compatibilityDate ?? since) >= since);
+}
+
 /**
  * Refuses a setting that is `null`, as Wrangler does: it can be left out, but not `null`. Only
  * values inside `vars` can be.

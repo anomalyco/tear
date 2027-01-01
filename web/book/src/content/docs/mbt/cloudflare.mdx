@@ -176,13 +176,30 @@ Work passed to `ctx.waitUntil` runs to completion after the Worker responded. Ot
 
 A WebSocket the Worker accepted with `ws.accept()` keeps its request running while it's open, so its listeners' timers and fetches need no `waitUntil`. workerd drops what a socket's request left as soon as that socket ends, even while others are open. tear waits for the Worker's last one: once it ends and no invocation is running, what's left is always cut, with no choice point. Until then, a timer an already closed socket left still fires. While one is open there's no choice point either, so a test for work a plain request left behind shouldn't keep a Worker socket open.
 
+## Compatibility date
+
+tear follows `compatibility_date` and `compatibility_flags` for two things, both on WebSockets the app holds with `ws.accept()`:
+
+| On from | On / off whatever the date | What it does |
+|---|---|---|
+| 2026-03-17 | `websocket_standard_binary_type` / `no_websocket_standard_binary_type` | `binaryType` starts as `"blob"`, so a binary message's `data` is a `Blob`. Before, it starts as `"arraybuffer"`. |
+| 2026-04-07 | `web_socket_auto_reply_to_close` / `web_socket_manual_reply_to_close` | The platform answers a close from the other side. Before, that's left to the app, which calls `close()`: until then the other side waits, and a Worker's socket counts as open. If its `close` listener throws, the connection ends with 1006. workerd does that only for dates before 2026-09-15; tear doesn't follow the later change. |
+
+`ws.accept({ allowHalfOpen })` overrides the second for one socket: `true` leaves the answer to the app, `false` to the platform.
+
+With no date, both are on: `wrangler dev` then uses its newest date too. The rest of the emulation is the same for every date.
+
+Neither applies to a socket accepted with `ctx.acceptWebSocket`. Its `webSocketMessage` always gets an `ArrayBuffer`. If its `webSocketClose` doesn't close it, tear answers for it, where workerd leaves the client without an answer.
+
+On a WebSocket from a stub, a listener that throws or rejects fails the trial, whatever the date, unless the app already closed that socket. workerd at most ends the connection.
+
 ## Bindings
 
 | Binding | Emulation |
 |---|---|
 | Durable Object namespaces and stubs | `idFromName`, `idFromString`, `newUniqueId`, `get`, `getByName`; `stub.fetch()` is a `request` through the switch, and a stub `fetch` with `Upgrade: websocket` is a `ws-open` with the request's other headers |
 | Durable Object storage | `bun:sqlite` per object behind the asynchronous API, transactions (`transaction` and the synchronous `transactionSync`), `sql.exec`, alarms; under Ring 1 (`libtear_det`), loads `sqlite3_tearsqlite_init` and swaps per-DO `TEAR_SHM` RNG slots (below) |
-| WebSockets | Both accept modes: hibernation with `ctx.acceptWebSocket` (tags, `webSocketMessage`, `webSocketClose`, `serializeAttachment`) and a live pair end with `ws.accept()` (its `message` and `close` listeners, or `onmessage` and `onclose`), in an object or in the Worker itself; `WebSocketPair` and `new Response(null, { status: 101, webSocket })`; frames are `ws-message`s, and incoming `ws-ping`s (optional payload up to 125 bytes, echoed) are auto-answered with `ws-pong` while open (including hibernated objects, without waking them; Cloudflare's API exposes no ping/pong events). Eviction keeps hibernated sockets and their attachments for the next instance; live sockets close with 1006 and are never persisted |
+| WebSockets | Both accept modes: hibernation with `ctx.acceptWebSocket` (tags, `webSocketMessage`, `webSocketClose`, `serializeAttachment`) and a live pair end with `ws.accept()` (its `message` and `close` listeners, or `onmessage` and `onclose`; what they see follows the [compatibility date](#compatibility-date)), in an object or in the Worker itself; `WebSocketPair` and `new Response(null, { status: 101, webSocket })`; frames are `ws-message`s, and incoming `ws-ping`s (optional payload up to 125 bytes, echoed) are auto-answered with `ws-pong` while open (including hibernated objects, without waking them; Cloudflare's API exposes no ping/pong events). Eviction keeps hibernated sockets and their attachments for the next instance; live sockets close with 1006 and are never persisted |
 | KV (`kv_namespaces`) | `get`, `getWithMetadata`, `put`, `delete`, `list` (prefix, limit, cursor), in `${dataDir}/kv/`, with Miniflare's result shapes and validation errors. **Eventual consistency:** a write is seen at once by the node that made it; another node reading the key within 60 s of the write may still see the previous value, a `platform:<node>` choice point (`kv <BINDING>/<key>: fresh`, the default, or `: stale`). Once a node has seen a version it never sees an older one; `list` is always fresh |
 | D1 (`d1_databases`) | `prepare`/`bind`/`all`/`first`/`run`/`raw`, `batch` (rolled back as a whole on an error), `exec`, over `bun:sqlite`, with Miniflare's result shapes and errors (`D1_ERROR: <message>: SQLITE_<CODE>`). Foreign keys are enforced as D1 enforces them (`PRAGMA foreign_keys = on`; `defer_foreign_keys` can postpone checks to the end of a batch). Under Ring 1 (`libtear_det`), D1 and Durable Object SQLite connections load `sqlite3_tearsqlite_init` with zero SQL rewriting: `CURRENT_TIMESTAMP`, `datetime('now')`, `unixepoch()` and `DEFAULT CURRENT_TIMESTAMP` DDL defaults read Ring 1's virtual clock `T` natively, and `random()` / `randomblob(n)` read `TEAR_SHM`'s active per-node RNG slot. Each call is the node's I/O: it completes on a later settle round and leaves a Durable Object's gate open, as a network call does |
 | Queues (`queues.producers`, `queues.consumers`) | `send` and `sendBatch` are `enqueue` messages to the consuming Worker, whose `queue(batch, env, ctx)` gets one `enqueue` as a batch. A retried message (`msg.retry()`, `batch.retryAll()`, or a throwing handler) comes back with `attempts + 1`, up to `max_retries`; redelivery of an acknowledged batch is the `redeliver` action |

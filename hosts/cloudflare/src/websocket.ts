@@ -27,7 +27,13 @@ function frame(data: string | ArrayBuffer | ArrayBufferView): Body {
   return { bytes: Buffer.from(bytes).toString("base64") };
 }
 
-/** An incoming frame as the app sees it: text, or an `ArrayBuffer`. */
+export type BinaryType = "arraybuffer" | "blob";
+
+/** What a new socket starts with: the open trial's Worker decides (`installPlatformGlobals`). */
+const NEWEST = { binaryType: "blob" as BinaryType, halfOpen: false };
+let defaults = NEWEST;
+
+/** An incoming frame: text, or an `ArrayBuffer`. */
 export function frameData(body: Body): string | ArrayBuffer {
   if ("text" in body) return body.text;
   return bytesOf(body).slice().buffer;
@@ -89,7 +95,13 @@ export class TearWebSocket extends EventTarget {
   /** The connection the platform bound it to. */
   conn: string | null = null;
   private sink: SocketSink | null = null;
-  private readonly pending: (Body | { close: [number, string] })[] = [];
+  /** What the app sent that waits, in order: for the connection, or for a `Blob` before it to be read. */
+  private readonly pending: (Body | { close: [number, string] } | { reading: Blob })[] = [];
+  private binary = defaults.binaryType;
+  /** The peer's close is left to the app to answer: the Worker's date says, or `accept({ allowHalfOpen })`. */
+  halfOpen = defaults.halfOpen;
+  /** The peer closed it and the platform left the answer to the app, which can still send and close. */
+  private unanswered = false;
   private localAttachment: unknown = null;
   /** Tags assigned by a host before hibernation takes over (`Object.assign` in the agents SDK). */
   private assignedTags: string[] = [];
@@ -103,6 +115,11 @@ export class TearWebSocket extends EventTarget {
   private readonly registered = new Map<SocketListener, RegisteredListener[]>();
   /** The values of `onopen`, `onmessage`, `onclose` and `onerror`, by event type; none is `null`. */
   private readonly handlers = new Map<string, object>();
+  // Types only: the accessors are on the prototype (the static block below), and a field would hide them.
+  declare onopen: ((event: Event) => unknown) | null;
+  declare onmessage: ((event: MessageEvent) => unknown) | null;
+  declare onclose: ((event: Event & { code: number; reason: string; wasClean: boolean }) => unknown) | null;
+  declare onerror: ((event: ErrorEvent) => unknown) | null;
   /**
    * The one listener behind those properties: it's registered like any other, so a handler keeps its
    * place among the listeners when it's replaced, and what it throws goes where theirs does.
@@ -118,7 +135,7 @@ export class TearWebSocket extends EventTarget {
    * Where an async listener's rejection goes even after its dispatch ended (and its errors were
    * taken): the owner keeps reporting for the socket, so a late rejection is still its failure.
    */
-  private reportListenerError: ((err: unknown) => void) | null = null;
+  reportListenerError: ((err: unknown) => void) | null = null;
 
   static readonly CONNECTING = READY_CONNECTING;
   static readonly OPEN = READY_OPEN;
@@ -152,6 +169,15 @@ export class TearWebSocket extends EventTarget {
   constructor(role: "pair" | "proxy" | "hibernated") {
     super();
     this.role = role;
+  }
+
+  get binaryType(): BinaryType {
+    return this.binary;
+  }
+
+  /** Any other value is ignored, as on workerd. */
+  set binaryType(type: BinaryType) {
+    if (type === "arraybuffer" || type === "blob") this.binary = type;
   }
 
   get tags(): string[] {
@@ -301,9 +327,15 @@ export class TearWebSocket extends EventTarget {
     this.conn = conn;
     this.sink = sink;
     this.readyState = READY_OPEN;
-    for (const p of this.pending.splice(0)) {
-      if ("close" in p) sink.close(...p.close);
-      else sink.send(p);
+    this.flush();
+  }
+
+  /** Sends what waits, up to a `Blob` that's still being read. */
+  private flush(): void {
+    while (this.sink !== null && this.pending.length > 0 && !("reading" in this.pending[0]!)) {
+      const p = this.pending.shift() as Body | { close: [number, string] };
+      if ("close" in p) this.sink.close(...p.close);
+      else this.sink.send(p);
     }
   }
 
@@ -313,32 +345,47 @@ export class TearWebSocket extends EventTarget {
 
   /**
    * A non-hibernating `accept()`: a Durable Object's pair end, or the end a Worker gets from a
-   * stub. Its frames go to its listeners, and it never hibernates.
+   * stub. Its frames go to its listeners, and it never hibernates. As on workerd, `allowHalfOpen`
+   * counts as a boolean unless it's `undefined`.
    */
-  accept(): void {
+  accept(options?: { allowHalfOpen?: boolean } | null): void {
     if (this.role !== "proxy" && this.role !== "pair") {
       throw new Error("accept() takes a WebSocketPair end or a stub's WebSocket");
     }
     // workerd: an end accepted for hibernation (ctx.acceptWebSocket) can't also be accepted here.
     if (this.hibernatable !== null) throw new TypeError("this WebSocket was already accepted");
+    if (options?.allowHalfOpen !== undefined) this.halfOpen = Boolean(options.allowHalfOpen);
     this.accepted = true;
     this.readyState = READY_OPEN;
   }
 
-  send(data: string | ArrayBuffer | ArrayBufferView): void {
-    if (this.readyState === READY_CLOSING || this.readyState === READY_CLOSED) throw new TypeError("Can't call WebSocket send() after close().");
-    const body = frame(data);
-    if (this.sink === null) this.pending.push(body);
-    else this.sink.send(body);
+  /** Whether the app closed it, or the peer did and the platform answered. */
+  private get done(): boolean {
+    return this.readyState === READY_CLOSED || (this.readyState === READY_CLOSING && !this.unanswered);
+  }
+
+  send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
+    if (this.done) throw new TypeError("Can't call WebSocket send() after close().");
+    if (data instanceof Blob) {
+      const waiting = { reading: data };
+      this.pending.push(waiting);
+      void data.arrayBuffer().then((bytes) => {
+        this.pending[this.pending.indexOf(waiting)] = frame(bytes);
+        this.flush();
+      });
+      return;
+    }
+    this.pending.push(frame(data));
+    this.flush();
   }
 
   close(code?: number, reason?: string): void {
     if (code !== undefined) validateCloseCode(code);
     else if (reason !== undefined) throw new DOMException("If you specify a WebSocket close reason, you must also specify a code.", "InvalidAccessError");
-    if (this.readyState === READY_CLOSED || this.readyState === READY_CLOSING) return;
-    this.readyState = READY_CLOSING;
-    if (this.sink === null) this.pending.push({ close: [code ?? NO_CLOSE_CODE, reason ?? ""] });
-    else this.sink.close(code ?? NO_CLOSE_CODE, reason ?? "");
+    if (this.done) return;
+    this.readyState = this.unanswered ? READY_CLOSED : READY_CLOSING;
+    this.pending.push({ close: [code ?? NO_CLOSE_CODE, reason ?? ""] });
+    this.flush();
   }
 
   serializeAttachment(value: unknown): void {
@@ -354,13 +401,18 @@ export class TearWebSocket extends EventTarget {
 
   /** An incoming frame: its `message` listeners run, each behind a wrapper that can keep a throw. */
   receive(body: Body): void {
-    const ev = new MessageEvent("message", { data: frameData(body) });
+    const data = frameData(body);
+    const ev = new MessageEvent("message", { data: typeof data !== "string" && this.binary === "blob" ? new Blob([data]) : data });
     this.dispatchEvent(ev);
   }
 
-  /** The peer closed: `close` listeners run, each behind a wrapper that can keep a throw. */
-  closed(code: number, reason: string, wasClean: boolean): void {
-    this.readyState = READY_CLOSED;
+  /**
+   * The peer closed: `close` listeners run, each behind a wrapper that can keep a throw.
+   * `unanswered`: the platform sends no close back, so the app can still send, and close it.
+   */
+  closed(code: number, reason: string, wasClean: boolean, unanswered = false): void {
+    this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
+    this.unanswered = unanswered;
     const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };
     Object.assign(ev, { code, reason, wasClean });
     this.dispatchEvent(ev);
@@ -571,7 +623,7 @@ function uninstallSocketPrototype(): void {
 }
 
 /** Installs `WebSocketPair`, `WebSocketRequestResponsePair`, `caches`, and the platform's `Response`. */
-export function installPlatformGlobals(nowNs: () => bigint = () => 0n): void {
+export function installPlatformGlobals(nowNs: () => bigint = () => 0n, socketDefaults = NEWEST): void {
   const g = globalThis as unknown as Record<string, unknown>;
   if (installed++ === 0) {
     saved = {
@@ -587,6 +639,7 @@ export function installPlatformGlobals(nowNs: () => bigint = () => 0n): void {
   }
   // Each trial gets a fresh per-trial CacheStorage bound to its virtual clock.
   g["caches"] = new TearCacheStorage(nowNs);
+  defaults = socketDefaults;
 }
 
 export function uninstallPlatformGlobals(): void {

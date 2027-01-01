@@ -86,7 +86,7 @@ export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "tr
 
 /** A WebSocket's server end, as a Durable Object holds it (the hibernation API). */
 export interface HibernatableWebSocket {
-  send(data: string | ArrayBuffer | ArrayBufferView): void;
+  send(data: string | ArrayBuffer | ArrayBufferView | Blob): void;
   close(code?: number, reason?: string): void;
   /** Keeps a JSON-serializable value with the socket, in the object's storage: it survives eviction. */
   serializeAttachment(value: unknown): void;

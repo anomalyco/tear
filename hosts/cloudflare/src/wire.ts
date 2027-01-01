@@ -158,8 +158,11 @@ export class Wire {
   private readonly send: (message: Message) => void;
   private readonly opts: Omit<WireOptions, "replaces">;
   private readonly outbound = new Map<string, Outbound>();
-  /** Outbound WebSockets the peer accepted: the end the caller holds, by connection. */
-  private readonly sockets = new Map<string, { to: string; end: TearWebSocket }>();
+  /**
+   * Outbound WebSockets the peer accepted: the end the caller holds, by connection. One stays until
+   * both sides closed it, or it's reset; `closedBy` is who did first.
+   */
+  readonly sockets = new Map<string, { to: string; end: TearWebSocket; closedBy?: "app" | "peer" }>();
   /** Inbound connections not closed yet (awaiting a response, or streaming one), and who opened them. */
   private readonly inbound = new Map<string, Inbound>();
   /** Local work in flight (reading a body): the node isn't quiet until it settles. */
@@ -170,8 +173,8 @@ export class Wire {
   private dead = false;
   /** Connections this node closed (answered, aborted, its own WebSockets): crossing messages on them are dropped. */
   private readonly closed: Set<string>;
-  /** Traffic outside the system, reported when the request ends. */
-  readonly failures: SystemFailure[] = [];
+  /** Traffic outside the system, and what a stub's WebSocket listeners threw, reported when the request ends. */
+  readonly failures: unknown[] = [];
 
   constructor(opts: WireOptions) {
     this.node = opts.node;
@@ -405,7 +408,7 @@ export class Wire {
     if (sock !== undefined && msg.from === sock.to) {
       if (msg.kind === "ws-message") sock.end.receive(msg.body);
       else if (msg.kind === "ws-ping") {
-        this.emit({
+        if (sock.closedBy === undefined) this.emit({
           conn: msg.conn,
           from: this.node,
           to: sock.to,
@@ -414,9 +417,18 @@ export class Wire {
         });
       } else if (msg.kind === "ws-pong") {
         // Cloudflare's WebSocket API exposes no pong event.
+      } else if (msg.kind === "ws-close" && msg.code !== 1006) {
+        if (sock.closedBy === "app") this.sockets.delete(msg.conn);
+        else {
+          sock.closedBy = "peer";
+          if (!sock.end.halfOpen) this.closeSocket(msg.conn, msg.code, msg.reason);
+        }
+        sock.end.closed(msg.code, msg.reason, true, this.sockets.has(msg.conn));
       } else if (msg.kind === "ws-close" || msg.kind === "reset") {
+        // The connection is gone: there is nobody to answer.
         this.sockets.delete(msg.conn);
-        sock.end.closed(msg.kind === "ws-close" ? msg.code : 1006, msg.kind === "ws-close" ? msg.reason : msg.reason, msg.kind === "ws-close");
+        // Once the peer closed it, a lost connection gives no second event.
+        if (sock.closedBy !== "peer") sock.end.closed(1006, msg.reason, msg.kind === "ws-close");
       }
       return;
     }
@@ -544,11 +556,12 @@ export class Wire {
     if (sock !== undefined) this.emit({ conn, from: this.node, to: sock.to, kind: "ws-message", body });
   }
 
-  /** Closes an outbound WebSocket this node holds. */
+  /** Closes an outbound WebSocket this node holds: it goes now if the peer closed first, else with the peer's close. */
   closeSocket(conn: string, code: number, reason: string): void {
     const sock = this.sockets.get(conn);
     if (sock === undefined) return;
-    this.sockets.delete(conn);
+    if (sock.closedBy === "peer") this.sockets.delete(conn);
+    else sock.closedBy = "app";
     this.emit({ conn, from: this.node, to: sock.to, kind: "ws-close", code, reason });
   }
 
@@ -559,7 +572,8 @@ export class Wire {
 
   /** Hands an outbound WebSocket over to the platform (a Worker proxying it): the wire no longer reads it. */
   release(conn: string): { to: string; end: TearWebSocket } | null {
-    const sock = this.sockets.get(conn) ?? null;
+    const sock = this.sockets.get(conn);
+    if (sock === undefined || sock.closedBy !== undefined) return null;
     this.sockets.delete(conn);
     return sock;
   }
@@ -882,7 +896,8 @@ export class Wire {
         }
       }
     }
-    if (reset) for (const [conn, sock] of this.sockets) this.send({ conn, from: this.node, to: sock.to, kind: "ws-close", code: 1006, reason });
+    // A close the app already sent is on its way.
+    if (reset) for (const [conn, sock] of this.sockets) if (sock.closedBy !== "app") this.send({ conn, from: this.node, to: sock.to, kind: "ws-close", code: 1006, reason });
     for (const conn of [...this.sockets.keys(), ...this.outbound.keys()]) this.closed.add(conn);
     this.sockets.clear();
     this.inbound.clear();

@@ -4,6 +4,35 @@ import { SystemFailure, type Message, type WireMessage } from "@tear/host/system
 import { Wire, bodyOf, bytesOf } from "../src/index.ts";
 import { TearWebSocket } from "../src/websocket.ts";
 
+test("an outbound WebSocket's close is sent and heard once, and a lost connection isn't answered", () => {
+  const closed = { kind: "ws-close", code: 4001, reason: "bye" } as const;
+  for (const [app, peer, seen, kinds] of [
+    [false, [{ kind: "ws-close", code: 1006, reason: "gone" }], [1006], []],
+    [false, [{ kind: "reset", reason: "gone" }], [1006], []],
+    [false, [closed, { kind: "reset", reason: "gone" }], [4001], []],
+    [true, [], [], ["ws-close"]],
+  ] as const) {
+    const sent: Message[] = [];
+    const end = new TearWebSocket("proxy");
+    const wire = new Wire({ node: "n", urls: {}, send: (m) => sent.push(m), accepted: () => end });
+    void wire.request("peer", "http://peer/", { headers: { Upgrade: "websocket" } });
+    const from = { conn: sent.pop()!.conn, from: "peer", to: "n", seq: 1n };
+    wire.deliver({ ...from, kind: "ws-accept", protocol: null });
+    end.accept({ allowHalfOpen: true });
+    const codes: unknown[] = [];
+    end.addEventListener("close", (e) => codes.push((e as Event & { code: number }).code));
+    if (app) {
+      wire.closeSocket(from.conn, 4000, "bye");
+      wire.deliver({ ...from, kind: "ws-ping" });
+      expect(wire.release(from.conn)).toBeNull();
+    }
+    for (const m of peer) wire.deliver({ ...from, ...m });
+    wire.close(true);
+    expect(codes).toEqual([...seen]);
+    expect(sent.map((m) => m.kind)).toEqual([...kinds]);
+  }
+});
+
 describe("B2: the wire's crossing messages and AbortSignal", () => {
   const URLS = { payments: "http://payments.tear.test" };
   const setup = () => {

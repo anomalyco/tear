@@ -1,0 +1,293 @@
+/**
+ * What a WebSocket does by the Worker's compatibility date and flags: `binaryType`'s default, and
+ * who answers the peer's close. Every expectation was recorded from workerd 1.20261216.1.
+ */
+import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { builtins } from "@tear/host/builtins";
+import { effect } from "@tear/host/effect";
+import type { WireMessage } from "@tear/host/system";
+import { cloudflare } from "../src/index.ts";
+import { compatible } from "../src/wrangler.ts";
+import { MS, Rig, T0 } from "./helpers.ts";
+
+const BLOB = ["websocket_standard_binary_type", "no_websocket_standard_binary_type"] as const;
+const REPLY = ["web_socket_auto_reply_to_close", "web_socket_manual_reply_to_close"] as const;
+
+test.each([
+  ["blobMessages", "2026-03-16", "2026-03-17", BLOB],
+  ["autoReplyToClose", "2026-04-06", "2026-04-07", REPLY],
+] as const)("%s is off up to %s and on from %s, unless a flag says; without a date it's on", (behaviour, before, since, [on, off]) => {
+  const has = (compatibilityDate: string | null, ...compatibilityFlags: string[]) => compatible({ compatibilityDate, compatibilityFlags }, behaviour);
+  expect([has(before), has(since), has(null)]).toEqual([false, true, true]);
+  expect([has(before, on), has(since, off), has(null, off)]).toEqual([true, false, false]);
+  expect(() => has(since, on, off)).toThrow(`Compatibility flags are mutually contradictory: ${on} vs ${off}`);
+});
+
+const dir = mkdtempSync(join(tmpdir(), "tear-cf-ws-compat-"));
+writeFileSync(
+  join(dir, "worker.js"),
+  `const log = [];
+  function listen(ws) {
+    ws.addEventListener("message", async ({ data }) => {
+      if (data === "timer") return void setTimeout(() => log.push("timer"), 2000);
+      if (data === "arraybuffer" || data === "nonsense") ws.binaryType = data;
+      if (typeof data === "string") return ws.send(data);
+      log.push(data.constructor.name);
+      ws.send(data);
+      ws.send("sent");
+    });
+    ws.addEventListener("error", (e) => log.push("error:" + e.error.message + ":" + ws.readyState));
+    ws.addEventListener("close", (e) => {
+      log.push("close:" + e.code + ":" + e.reason + ":" + ws.readyState);
+      if (e.reason === "answer") (ws.send("late"), ws.close(4100, "mine"), log.push("answered:" + ws.readyState));
+      if (e.reason === "answer later") setTimeout(() => ws.close(4100, "later"), 1000);
+      if (e.reason === "throw") throw new Error("planned");
+    });
+  }
+  // ?half=<JSON>: accept()'s allowHalfOpen.
+  const half = ({ url }) => {
+    const value = new URL(url).searchParams.get("half");
+    return value === null ? undefined : { allowHalfOpen: value === "undefined" ? undefined : JSON.parse(value) };
+  };
+  function serve(options) {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept(options);
+    listen(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  export class Room {
+    constructor(ctx) { this.ctx = ctx; }
+    fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/object/log") return Response.json(log);
+      if (path === "/object" || path === "/relay") return serve(half(request));
+      const [client, server] = Object.values(new WebSocketPair());
+      if (path === "/hibernatable") this.ctx.acceptWebSocket(server);
+      else {
+        server.accept();
+        server.addEventListener("close", (e) => log.push("close:" + e.code + ":" + e.reason + ":" + server.readyState));
+        server.send(new Uint8Array([1]));
+        server.close(4001, path.slice("/upstream/".length) || "object");
+      }
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    webSocketMessage(ws, data) { ws.send(data.constructor.name); }
+  }
+  export default {
+    async fetch(request, env) {
+      const path = new URL(request.url).pathname;
+      if (path === "/worker/log") return Response.json(log);
+      if (path === "/worker") return serve(half(request));
+      const room = env.ROOM.getByName("a");
+      if (!path.startsWith("/upstream") && path !== "/relay") return room.fetch(request);
+      const { webSocket } = await room.fetch(new Request(request.url, { headers: { Upgrade: "websocket" } }));
+      if (path === "/relay") {
+        const [client, server] = Object.values(new WebSocketPair());
+        for (const [name, from, to] of [["client", server, webSocket], ["object", webSocket, server]]) {
+          from.accept();
+          from.addEventListener("message", (e) => {
+            if (name === "object" && e.data === "throw") throw new Error("planned");
+            if (name === "object" && e.data === "reject") return Promise.reject(new Error("planned"));
+            to.send(e.data);
+          });
+          from.addEventListener("close", (e) => {
+            log.push(name + ":" + e.code + ":" + e.reason + ":" + from.readyState);
+            to.close(e.code, e.reason);
+            setTimeout(() => log.push("timer"), 1000);
+          });
+        }
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      listen(webSocket);
+      webSocket.accept(half(request));
+      return new Response("held");
+    },
+  };`,
+);
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+let rig: Rig;
+afterEach(async () => {
+  await rig?.close();
+});
+
+let runtime: ReturnType<typeof effect | typeof builtins>;
+beforeEach(() => void (runtime = effect({ patchBuiltins: true })));
+
+async function boot(...compatibility_flags: string[]): Promise<void> {
+  const wrangler = join(dir, "wrangler.json");
+  writeFileSync(wrangler, JSON.stringify({ main: "worker.js", compatibility_date: "2026-04-07", compatibility_flags, durable_objects: { bindings: [{ name: "ROOM", class_name: "Room" }] } }));
+  rig = new Rig(cloudflare({ wrangler, runtime }));
+  await rig.open();
+}
+
+async function settled(): Promise<void> {
+  const replies = await rig.run();
+  expect(replies.filter((r) => !r.ok)).toEqual([]);
+  expect(replies.flatMap((r) => r.decisions.platform?.decisions ?? [])).toEqual([]);
+}
+
+async function get(path: string): Promise<string> {
+  const c = rig.send(path, "GET");
+  await settled();
+  return rig.response(c)!.text;
+}
+const log = async (owner: string) => JSON.parse(await get(`/${owner}/log`)) as string[];
+
+async function open(path: string): Promise<string> {
+  const ws = rig.wsOpen(path);
+  await settled();
+  return ws;
+}
+
+function sendBinary(conn: string, bytes: string): void {
+  const r = rig as unknown as { seq: bigint };
+  rig.queue.push({ conn, from: "client", to: "worker", kind: "ws-message", body: { bytes }, seq: ++r.seq } as WireMessage);
+}
+
+/** What reached the client, with a binary frame's bytes. */
+const received = (ws: string) => rig.client.flatMap((m) => (m.conn === ws && m.kind === "ws-message" ? ["text" in m.body ? m.body.text : m.body.bytes] : []));
+
+const owners = ["worker", "object"];
+
+test.each(owners)("a binary message is a Blob until binaryType says otherwise, and goes back in order (%s)", async (owner) => {
+  await boot();
+  const ws = await open(`/${owner}`);
+  sendBinary(ws, "AQI=");
+  rig.wsSend(ws, "nonsense");
+  sendBinary(ws, "Aw==");
+  rig.wsSend(ws, "arraybuffer");
+  sendBinary(ws, "BA==");
+  await settled();
+  expect(received(ws)).toEqual(["AQI=", "sent", "nonsense", "Aw==", "sent", "arraybuffer", "BA==", "sent"]);
+  expect(await log(owner)).toEqual(["Blob", "Blob", "ArrayBuffer"]);
+});
+
+test.each(owners)("before the binary type's date it's an ArrayBuffer (%s)", async (owner) => {
+  await boot(BLOB[1]);
+  const ws = await open(`/${owner}`);
+  sendBinary(ws, "AQI=");
+  await settled();
+  expect(await log(owner)).toEqual(["ArrayBuffer"]);
+});
+
+test("webSocketMessage always gets an ArrayBuffer", async () => {
+  await boot();
+  const ws = await open("/hibernatable");
+  sendBinary(ws, "AQI=");
+  await settled();
+  expect(received(ws)).toEqual(["ArrayBuffer"]);
+});
+
+test.each(owners)("with a manual reply, a client waits for the app's own close, in its listener or later (%s)", async (owner) => {
+  await boot(REPLY[1]);
+  const [never, now, later] = [await open(`/${owner}`), await open(`/${owner}`), await open(`/${owner}`)];
+  rig.wsClose(never, 4002, "never");
+  rig.wsClose(now, 4002, "answer");
+  rig.wsClose(later, 4002, "answer later");
+  await settled();
+  expect([never, now, later].map((ws) => rig.frames(ws).slice(1))).toEqual([[], ["late", "close:4100:mine"], []]);
+  await rig.timers(owner === "worker" ? "worker" : "do:Room/a", T0 + 1000n * MS);
+  // A connection lost after its close gives no second event.
+  rig.wsReset(never);
+  await settled();
+  expect([never, later].map((ws) => rig.frames(ws).slice(1))).toEqual([[], ["close:4100:later"]]);
+  expect(await log(owner)).toEqual(["close:4002:never:2", "close:4002:answer:2", "answered:3", "close:4002:answer later:2"]);
+});
+
+test("with a manual reply, what a Worker's socket left runs until the app answers", async () => {
+  await boot(REPLY[1]);
+  for (const [reason, left] of [["never", ["timer"]], ["answer later", []]] as const) {
+    const ws = await open("/worker");
+    rig.wsSend(ws, "timer");
+    rig.wsClose(ws, 4002, reason);
+    await settled();
+    await rig.timers("worker", T0 + 1000n * MS);
+    await rig.timers("worker", T0 + 2000n * MS);
+    expect((await log("worker")).slice(1)).toEqual([...left]);
+    await rig.close();
+    await boot(REPLY[1]);
+  }
+});
+
+test.each(owners)("with a manual reply, a close listener that throws ends the connection (%s)", async (owner) => {
+  await boot(REPLY[1]);
+  const ws = await open(`/${owner}`);
+  rig.wsClose(ws, 4002, "throw");
+  await settled();
+  expect(rig.frames(ws)).toEqual(["ws-accept", "reset"]);
+  expect(await log(owner)).toEqual(["close:4002:throw:2", "error:planned:3"]);
+});
+
+test.each([
+  ["true", true, true],
+  ["false", false, false],
+  ["null", false, false],
+  ["1", true, true],
+  ["undefined", false, true],
+] as const)("accept({ allowHalfOpen: %s }) says who answers a close, or leaves it to the date", async (value, waitsNew, waitsOld) => {
+  for (const [flags, waits] of [[[], waitsNew], [[REPLY[1]], waitsOld]] as const) {
+    await boot(...flags);
+    for (const owner of owners) {
+      const ws = await open(`/${owner}?half=${value}`);
+      rig.wsClose(ws, 4002, "never");
+      await settled();
+      expect(rig.frames(ws)).toEqual(["ws-accept", ...(waits ? [] : ["close:4002:never"])]);
+    }
+    // And a stub's socket, which the object closes.
+    await get(`/upstream?half=${value}`);
+    expect((await log("worker")).at(-1)).toBe(`close:4001:object:${waits ? 2 : 3}`);
+    await rig.close();
+  }
+  await boot();
+});
+
+test.each([
+  ["the platform answers", [], "never", ["close:4002:never"], ["client:4002:never:3", "object:4002:never:3"]],
+  ["the object answers", [REPLY[1]], "answer", ["late", "close:4100:mine"], ["client:4002:answer:2", "object:4100:mine:3"]],
+] as const)("a Worker passes closes on between two sockets it holds: %s", async (_, flags, reason, frames, worker) => {
+  await boot(...flags);
+  const ws = await open("/relay");
+  rig.wsClose(ws, 4002, reason);
+  await settled();
+  expect(rig.frames(ws)).toEqual(["ws-accept", ...frames]);
+  // Both are closed, so what their listeners left is dropped.
+  await rig.timers("worker", T0 + 1000n * MS);
+  expect(await log("worker")).toEqual([...worker]);
+});
+
+test.each(["throw", "reject"])("a listener of a stub's socket that fails (%s) fails the turn", async (how) => {
+  for (const chosen of [builtins(), effect({ patchBuiltins: true })]) {
+    runtime = chosen;
+    await boot();
+    const ws = await open("/relay");
+    rig.wsSend(ws, how);
+    expect((await rig.run()).at(-1)).toMatchObject({ ok: false, error: { message: "planned" } });
+    await rig.close();
+  }
+  await boot();
+});
+
+test("a relay that passes on a message after its client left, and throws, fails nothing", async () => {
+  await boot();
+  const ws = await open("/relay");
+  rig.wsSend(ws, "hi");
+  rig.wsClose(ws, 4002, "bye");
+  await settled();
+  expect(await log("worker")).toEqual(["client:4002:bye:3", "object:4002:bye:3"]);
+  expect(rig.replies.flatMap((r) => r.events).map((e) => e.name)).toContain("webSocketMessage.failed");
+});
+
+test.each([
+  ["the platform answers", [], "/upstream", ["close:4001:object:3"], ["close:4001:object:3"]],
+  ["nobody answers", [REPLY[1]], "/upstream", ["close:4001:object:2"], []],
+  ["the Worker answers", [REPLY[1]], "/upstream/answer", ["close:4001:answer:2", "answered:3"], ["close:4100:mine:3"]],
+] as const)("an object closes a socket the Worker holds: %s", async (_, flags, path, worker, object) => {
+  await boot(...flags);
+  expect(await get(path)).toBe("held");
+  expect(await log("worker")).toEqual(["Blob", ...worker]);
+  expect(await log("object")).toEqual([...object]);
+});
