@@ -7,6 +7,7 @@ use crate::recording::{
     MAX_PACING_MS,
 };
 use serde_json::{json, Value};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -456,19 +457,73 @@ fn serve(o: &ViewOpts) -> CliResult<Outcome> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenPlatform {
+    Windows,
+    MacOs,
+    Other,
+}
+
+impl OpenPlatform {
+    const fn current() -> Self {
+        if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Builds the `(program, args)` command to open `url` in the platform's default browser, or `None`
+/// when the environment has no display to open one on.
+///
+/// - **Windows:** uses `rundll32.exe url.dll,FileProtocolHandler <url>` rather than
+///   `cmd /C start "" <url>` or `explorer.exe <url>`:
+///   - `rundll32.exe` is a GUI-subsystem binary (`IMAGE_SUBSYSTEM_WINDOWS_GUI`), so spawning it
+///     never flashes a black console window and it exits cleanly (`0`) once `ShellExecute` hands
+///     the URL to the default browser instead of blocking.
+///   - Spawning `rundll32.exe` directly via `CreateProcess` bypasses `cmd.exe`, avoiding shell
+///     metacharacter interpretation (such as `&` splitting query strings) and `start`'s
+///     window-title quoting quirks.
+///   - Unlike `explorer.exe`, it does not exit with status `1` on success or fall back to opening
+///     a File Explorer window.
+/// - **macOS:** `open <url>`.
+/// - **Linux / other Unix:** `xdg-open <url>` when `DISPLAY` or `WAYLAND_DISPLAY` is set; `None`
+///   otherwise (headless / SSH).
+fn browser_open_command<'a>(
+    platform: OpenPlatform,
+    display: Option<&OsStr>,
+    wayland_display: Option<&OsStr>,
+    url: &'a str,
+) -> Option<(&'static str, Vec<&'a str>)> {
+    match platform {
+        OpenPlatform::Windows => Some(("rundll32.exe", vec!["url.dll,FileProtocolHandler", url])),
+        OpenPlatform::MacOs => Some(("open", vec![url])),
+        OpenPlatform::Other if display.is_some() || wayland_display.is_some() => {
+            Some(("xdg-open", vec![url]))
+        }
+        OpenPlatform::Other => None,
+    }
+}
+
 /// Opens `url` in a browser where there is a display to show one; elsewhere the URL printed is it.
 pub(crate) fn open_browser(url: &str) {
-    let opener = if cfg!(target_os = "macos") {
-        Some("open")
-    } else if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
-    {
-        Some("xdg-open")
+    let platform = OpenPlatform::current();
+    let (display, wayland) = if matches!(platform, OpenPlatform::Other) {
+        (
+            std::env::var_os("DISPLAY"),
+            std::env::var_os("WAYLAND_DISPLAY"),
+        )
     } else {
-        None
+        (None, None)
     };
-    if let Some(cmd) = opener {
-        let _ = Command::new(cmd)
-            .arg(url)
+    if let Some((program, args)) =
+        browser_open_command(platform, display.as_deref(), wayland.as_deref(), url)
+    {
+        let _ = Command::new(program)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -922,6 +977,90 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_open_command_picks_the_right_opener_for_every_platform() {
+        let url = "http://127.0.0.1:43210/";
+        let query_url = "http://127.0.0.1:43210/?node=ui&step=3#diff";
+
+        // Windows: rundll32.exe url.dll,FileProtocolHandler <url>, independent of Unix display vars,
+        // passing URLs with `&` / `#` verbatim as a single argument (never through cmd.exe).
+        assert_eq!(
+            browser_open_command(OpenPlatform::Windows, None, None, url),
+            Some(("rundll32.exe", vec!["url.dll,FileProtocolHandler", url]))
+        );
+        assert_eq!(
+            browser_open_command(OpenPlatform::Windows, None, None, query_url),
+            Some((
+                "rundll32.exe",
+                vec!["url.dll,FileProtocolHandler", query_url]
+            ))
+        );
+
+        // macOS: `open <url>`, independent of Unix display env vars.
+        assert_eq!(
+            browser_open_command(OpenPlatform::MacOs, None, None, url),
+            Some(("open", vec![url]))
+        );
+
+        // Linux / other Unix: `xdg-open <url>` iff DISPLAY or WAYLAND_DISPLAY is set.
+        assert_eq!(
+            browser_open_command(OpenPlatform::Other, Some(OsStr::new(":0")), None, url),
+            Some(("xdg-open", vec![url]))
+        );
+        assert_eq!(
+            browser_open_command(
+                OpenPlatform::Other,
+                None,
+                Some(OsStr::new("wayland-0")),
+                url
+            ),
+            Some(("xdg-open", vec![url]))
+        );
+        assert_eq!(
+            browser_open_command(
+                OpenPlatform::Other,
+                Some(OsStr::new(":0")),
+                Some(OsStr::new("wayland-0")),
+                url
+            ),
+            Some(("xdg-open", vec![url]))
+        );
+        assert_eq!(
+            browser_open_command(OpenPlatform::Other, None, None, url),
+            None
+        );
+
+        // Current target platform detection matches the host target OS.
+        let expected_platform = if cfg!(target_os = "windows") {
+            OpenPlatform::Windows
+        } else if cfg!(target_os = "macos") {
+            OpenPlatform::MacOs
+        } else {
+            OpenPlatform::Other
+        };
+        assert_eq!(OpenPlatform::current(), expected_platform);
+    }
+
+    #[test]
+    fn explore_no_open_flag_disables_browser_launch() {
+        let default_opts = parse_explore(&[
+            "--explore".to_owned(),
+            "--host".to_owned(),
+            "echo".to_owned(),
+        ])
+        .expect("default explore opts");
+        assert!(default_opts.open);
+
+        let no_open_opts = parse_explore(&[
+            "--explore".to_owned(),
+            "--host".to_owned(),
+            "echo".to_owned(),
+            "--no-open".to_owned(),
+        ])
+        .expect("no-open explore opts");
+        assert!(!no_open_opts.open);
+    }
 
     #[test]
     fn a_badge_is_a_png_of_its_text() {
