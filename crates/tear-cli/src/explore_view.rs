@@ -2543,6 +2543,13 @@ pub fn run(opts: &ExploreOpts) -> CliResult<Outcome> {
     })
 }
 
+/// Formats `TreeMeta.system` for a single-host explored test. Always uses POSIX quoting for
+/// `test_id` because `TreeMeta` is serialized as JSON over `GET /api/future` (`tree`) and must
+/// stay consistent across Windows, Linux and macOS without leaking PowerShell quoting.
+fn explore_test_system(source: &str, test_id: &str) -> String {
+    format!("{source} {}", crate::output::shell_word_posix(test_id))
+}
+
 /// One single-host test: a warm host process, its test id, and the root of its tree.
 fn explore_test(
     opts: &ExploreOpts,
@@ -2565,7 +2572,7 @@ fn explore_test(
     let root_id = compute_root_id(&identity, &test_id, opts.seed);
     let meta = TreeMeta {
         root_id: root_id.clone(),
-        system: format!("{source} {}", crate::output::shell_word(&test_id)),
+        system: explore_test_system(&source, &test_id),
         test_id,
         seed: opts.seed,
         schedule: "default".to_owned(),
@@ -4014,5 +4021,24 @@ mod tests {
         let html = "<html><head><title>x</title></head><body></body></html>";
         let out = inject_explore_flag(html);
         assert!(out.contains("<script>window.__TEAR_EXPLORE__=true;</script></head>"));
+    }
+
+    #[test]
+    fn explore_test_system_always_uses_posix_quoting() {
+        for (test_id, expected) in [
+            ("counter", "counter.tear.ts counter"),
+            ("a,b", "counter.tear.ts a,b"),
+            ("@org/test", "counter.tear.ts @org/test"),
+            ("--%", "counter.tear.ts --%"),
+            ("-flag", "counter.tear.ts -flag"),
+            ("it's", "counter.tear.ts 'it'\\''s'"),
+            ("two words", "counter.tear.ts 'two words'"),
+        ] {
+            assert_eq!(
+                explore_test_system("counter.tear.ts", test_id),
+                expected,
+                "test_id={test_id:?}"
+            );
+        }
     }
 }

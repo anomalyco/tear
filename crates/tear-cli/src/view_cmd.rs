@@ -360,7 +360,10 @@ fn info(dir: &Path, m: &Value, node: Option<&str>, frame_ms: u64, pause_ms: u64)
         "clockJumps": jumps,
         "playbackMs": moments.iter().map(|m| m.ms).fold(0u64, u64::saturating_add),
         "pacing": { "frameMs": frame_ms, "clockJumpThresholdMs": crate::recording::CLOCK_JUMP_THRESHOLD_MS, "clockJumpPauseMs": pause_ms },
-        "view": format!("tear view {}", crate::output::shell_word(&dir.to_string_lossy())),
+        "view": format!(
+            "tear view {}",
+            crate::output::shell_word_posix(&dir.to_string_lossy())
+        ),
     })
 }
 
@@ -1084,6 +1087,36 @@ mod tests {
         assert_eq!(huge["playbackMs"].as_u64(), Some(u64::MAX));
         let half = info(rec.path(), &manifest, None, 9_223_372_036_854_775_808, 0);
         assert_eq!(half["playbackMs"].as_u64(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn info_view_field_always_uses_posix_quoting() {
+        let manifest = json!({
+            "testId": "view-posix",
+            "status": "passed",
+            "epochNs": "0",
+            "steps": [],
+            "artifacts": []
+        });
+        for (dir, expected) in [
+            ("rec/plain", "tear view rec/plain"),
+            ("rec/a,b", "tear view rec/a,b"),
+            ("@rec", "tear view @rec"),
+            (
+                "dir with space/it's rec",
+                "tear view 'dir with space/it'\\''s rec'",
+            ),
+            ("rec/my dir", "tear view 'rec/my dir'"),
+        ] {
+            let report = info(
+                Path::new(dir),
+                &manifest,
+                None,
+                FRAME_MS,
+                CLOCK_JUMP_PAUSE_MS,
+            );
+            assert_eq!(report["view"], expected, "dir={dir:?}");
+        }
     }
 
     #[test]

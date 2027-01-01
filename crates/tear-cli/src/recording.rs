@@ -536,7 +536,7 @@ pub fn single_host_manifest(
             "tear test {}{} {}",
             run.target,
             run.rerun,
-            crate::output::shell_flag_word("--replay", token)
+            crate::output::shell_flag_word_posix("--replay", token)
         ),
         "epochNs": "0",
         "clock": false,
@@ -1583,6 +1583,35 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write_manifest(tmp.path(), &m).unwrap();
         assert_eq!(read_manifest(tmp.path()).unwrap()["failedStep"], 2);
+    }
+
+    #[test]
+    fn single_host_manifest_replay_command_always_uses_posix_quoting() {
+        let r = report(Vec::new());
+        for (token, expected_flag) in [
+            ("tpbt1_x", "--replay tpbt1_x"),
+            ("--%", "--replay --%"),
+            ("a,b", "--replay a,b"),
+            ("@tok", "--replay @tok"),
+            ("it's", "--replay 'it'\\''s'"),
+        ] {
+            let run = TestRun {
+                test_id: "retry",
+                target: "retry.tear.ts",
+                rerun: " --test retry --conditions dev,fast",
+                operation: "replay",
+                token,
+                boot_state: None,
+            };
+            let m = single_host_manifest(&run, &Value::Null, &r, &[]);
+            assert_eq!(
+                m["replayCommand"],
+                format!(
+                    "tear test retry.tear.ts --test retry --conditions dev,fast {expected_flag}"
+                ),
+                "token={token:?}"
+            );
+        }
     }
 
     /// A streamed call answers one call over several steps: each step keeps its own part, and

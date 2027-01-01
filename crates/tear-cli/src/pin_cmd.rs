@@ -1744,4 +1744,127 @@ mod tests {
         let rel = posix_path_relative_to(&nested_base, &target);
         assert_eq!(rel, "../../app.system.ts");
     }
+
+    #[test]
+    fn from_recording_host_target_matches_direct_host_flag_hint() {
+        let host_cmd = "bun 'host file.ts'";
+        assert_eq!(
+            crate::test_targets::split_shell_words(host_cmd).unwrap(),
+            vec!["bun", "host file.ts"]
+        );
+
+        let direct_err = command(
+            &["--host".to_owned(), host_cmd.to_owned()],
+            &GlobalFlags::default(),
+        )
+        .err()
+        .expect("direct --host must be rejected");
+
+        let rec = tempfile::tempdir().unwrap();
+        let persisted_system = crate::output::shell_flag_word_posix("--host", host_cmd);
+        assert_eq!(persisted_system, "--host 'bun '\\''host file.ts'\\'''");
+        fs::write(
+            rec.path().join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "system": persisted_system,
+                "testId": "host-test",
+                "status": "fail",
+                "verdict": "fail",
+                "replayToken": "tpbt1_T",
+                "steps": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let from_err = command(
+            &[
+                "--from".to_owned(),
+                rec.path().to_string_lossy().into_owned(),
+            ],
+            &GlobalFlags::default(),
+        )
+        .err()
+        .expect("--from host target must be rejected");
+        assert_eq!(from_err.message, direct_err.message);
+        #[cfg(windows)]
+        {
+            assert!(
+                from_err
+                    .message
+                    .contains("tear test --host 'bun ''host file.ts''' --replay <token>"),
+                "{}",
+                from_err.message
+            );
+            assert!(
+                !from_err.message.contains("'\\''"),
+                "Windows stderr hint must not leak POSIX escaping: {}",
+                from_err.message
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(
+            from_err
+                .message
+                .contains("tear test --host 'bun '\\''host file.ts'\\''' --replay <token>"),
+            "{}",
+            from_err.message
+        );
+
+        // Verify curly-quote legacy fallback vs new POSIX curly-quote re-encoding through `pin --from`.
+        let legacy_curly = "--host 'bun it\u{2019}\u{2019}s.ts'";
+        let posix_single_curly = "--host 'bun it\u{2019}s.ts'";
+        let posix_ascii_and_double_curly =
+            crate::output::shell_flag_word_posix("--host", "bun 'it\u{2019}\u{2019}s'.ts");
+        for (name, system, expected_win, expected_unix) in [
+            ("legacy-curly", legacy_curly, legacy_curly, legacy_curly),
+            (
+                "posix-single-curly",
+                posix_single_curly,
+                "--host 'bun it\u{2019}\u{2019}s.ts'",
+                posix_single_curly,
+            ),
+            (
+                "posix-ascii-and-curly",
+                posix_ascii_and_double_curly.as_str(),
+                "--host 'bun ''it\u{2019}\u{2019}\u{2019}\u{2019}s''.ts'",
+                posix_ascii_and_double_curly.as_str(),
+            ),
+        ] {
+            let expected = if cfg!(windows) {
+                expected_win
+            } else {
+                expected_unix
+            };
+            let sub = rec.path().join(name);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(
+                sub.join("manifest.json"),
+                serde_json::to_string_pretty(&json!({
+                    "version": 1,
+                    "system": system,
+                    "testId": "host-test",
+                    "status": "fail",
+                    "verdict": "fail",
+                    "replayToken": "tpbt1_T",
+                    "steps": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let err = command(
+                &["--from".to_owned(), sub.to_string_lossy().into_owned()],
+                &GlobalFlags::default(),
+            )
+            .err()
+            .expect("--from host target must be rejected");
+            assert!(
+                err.message
+                    .contains(&format!("tear test {expected} --replay <token>")),
+                "case={name} err={}",
+                err.message
+            );
+        }
+    }
 }

@@ -171,8 +171,8 @@ pub fn shell_flag_word(flag: &str, value: &str) -> String {
     }
 }
 
-/// `s` as one POSIX sh word, used on Unix and for checked-in generated file comments that must
-/// stay byte-identical across operating systems.
+/// `s` as one POSIX sh word, used on Unix and for persisted files or machine-consumed JSON
+/// fields that must stay byte-identical across operating systems.
 pub(crate) fn shell_word_posix(s: &str) -> String {
     let plain = !s.is_empty()
         && s.chars()
@@ -184,12 +184,37 @@ pub(crate) fn shell_word_posix(s: &str) -> String {
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
-fn shell_flag_word_posix(flag: &str, value: &str) -> String {
+/// `flag` paired with `value` as POSIX sh words, used on Unix and for persisted files or
+/// machine-consumed JSON fields that must stay byte-identical across operating systems.
+pub(crate) fn shell_flag_word_posix(flag: &str, value: &str) -> String {
     format!("{flag} {}", shell_word_posix(value))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Decodes a single word produced by [`shell_word_posix`], returning `None` if `word` is not a
+/// valid POSIX plain word or single-quoted `'...'` / `'\''` sequence (for instance, a legacy
+/// Windows PowerShell-quoted word).
+pub(crate) fn unquote_shell_word_posix(word: &str) -> Option<String> {
+    if !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c))
+    {
+        return Some(word.to_owned());
+    }
+    let mut rest = word.strip_prefix('\'')?;
+    let mut out = String::with_capacity(rest.len());
+    loop {
+        let end = rest.find('\'')?;
+        out.push_str(&rest[..end]);
+        rest = &rest[end + 1..];
+        if rest.is_empty() {
+            return Some(out);
+        }
+        rest = rest.strip_prefix("\\''")?;
+        out.push('\'');
+    }
+}
+
 fn shell_word_powershell(s: &str) -> String {
     // PowerShell's native argument binder strips a standalone `--%` even when single-quoted
     // (`'--%'`) and stops parsing the remainder of the line. Splatting a single-element array
@@ -228,8 +253,7 @@ fn shell_word_powershell(s: &str) -> String {
     }
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
-fn shell_flag_word_powershell(flag: &str, value: &str) -> String {
+pub(crate) fn shell_flag_word_powershell(flag: &str, value: &str) -> String {
     if value == "--%" {
         format!("{flag}=--%")
     } else {
@@ -372,7 +396,7 @@ pub fn finish(res: CliResult<Outcome>, flags: &GlobalFlags) -> i32 {
 mod tests {
     use super::{
         shell_flag_word, shell_flag_word_posix, shell_flag_word_powershell, shell_word,
-        shell_word_posix, shell_word_powershell, with_stack,
+        shell_word_posix, shell_word_powershell, unquote_shell_word_posix, with_stack,
     };
 
     #[test]
@@ -406,6 +430,50 @@ mod tests {
             ("a\nb", "'a\nb'"),
         ] {
             assert_eq!(shell_word_posix(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn unquote_shell_word_posix_round_trips_posix_and_rejects_non_posix() {
+        for raw in [
+            "",
+            "plain",
+            "--%",
+            "a,b",
+            "@org/host",
+            "-flag",
+            "a b",
+            "'",
+            "''",
+            "bun 'host file.ts'",
+            "bun run host.ts --flag 'a b'",
+            r"C:\work\app.ts",
+            "it\u{2019}s fine",
+            "a\nb",
+        ] {
+            let encoded = shell_word_posix(raw);
+            assert_eq!(
+                unquote_shell_word_posix(&encoded).as_deref(),
+                Some(raw),
+                "raw={raw:?}, encoded={encoded:?}"
+            );
+        }
+
+        // Legacy Windows PowerShell-quoted / unquoted backslash words and malformed strings must
+        // return None so callers can fall back verbatim without double-escaping.
+        for non_posix in [
+            "",
+            "'bun ''host file.ts'''",
+            r"C:\work\app.exe",
+            "'unterminated",
+            "'a'trailing",
+            "a b",
+        ] {
+            assert_eq!(
+                unquote_shell_word_posix(non_posix),
+                None,
+                "non_posix={non_posix:?}"
+            );
         }
     }
 

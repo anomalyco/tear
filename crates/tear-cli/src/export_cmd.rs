@@ -648,13 +648,76 @@ fn is_host_target(target: &str) -> bool {
     target == "--host" || target.starts_with("--host ") || target.starts_with("--host=")
 }
 
+fn is_powershell_curly_quote(c: char) -> bool {
+    matches!(c, '\u{2018}'..='\u{201B}')
+}
+
+/// Returns true when a single-quoted word does not contain the POSIX `'\''` escape sequence
+/// (`unquote_shell_word_posix` rejects legacy doubled ASCII quotes if any), contains at least one
+/// PowerShell curly single quote (`U+2018..=U+201B`), and every maximal run of identical curly
+/// single quotes has even length (so the word is already valid legacy PowerShell
+/// doubled-curly-quote syntax).
+fn looks_like_legacy_powershell_curly_word(word: &str) -> bool {
+    let Some(inner) = word.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        return false;
+    };
+    if word.contains("'\\''") {
+        return false;
+    }
+    let mut has_curly = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_powershell_curly_quote(c) {
+            has_curly = true;
+            let mut run = 1usize;
+            while chars.peek() == Some(&c) {
+                chars.next();
+                run += 1;
+            }
+            if !run.is_multiple_of(2) {
+                return false;
+            }
+        }
+    }
+    has_curly
+}
+
+/// Re-formats a persisted POSIX `--host <word>` target for the current host shell when printing
+/// an interactive terminal error hint.
+///
+/// On non-Windows hosts this returns `target` verbatim so Unix output (including legacy or
+/// hand-edited pins with redundant single quotes) stays byte-identical to `dev`. On Windows,
+/// without extending the `manifest.json` schema, an untagged single-quoted value whose curly
+/// single quotes (`U+2018..=U+201B`) already appear exclusively in even-length runs and contains
+/// no `'\''` is ambiguous with a legacy Windows PowerShell recording; we conservatively keep it
+/// verbatim rather than doubling its curly quotes again.
+fn format_host_target_for_terminal_on(target: &str, for_windows: bool) -> String {
+    if !for_windows {
+        return target.to_owned();
+    }
+    if let Some(word) = target.strip_prefix("--host ") {
+        if looks_like_legacy_powershell_curly_word(word) {
+            return target.to_owned();
+        }
+        if let Some(raw) = crate::output::unquote_shell_word_posix(word) {
+            return crate::output::shell_flag_word_powershell("--host", &raw);
+        }
+    }
+    target.to_owned()
+}
+
+fn format_host_target_for_terminal(target: &str) -> String {
+    format_host_target_for_terminal_on(target, cfg!(windows))
+}
+
 /// A recording keeps its host command as the target, so `--from-record` and `--from` hand us
 /// the `--host '...'` string as if it were a file.
 fn reject_host_target_text(command: &str, target: &str) -> CliResult<()> {
     if is_host_target(target) {
+        let formatted = format_host_target_for_terminal(target);
         return Err(CliError::new(unsupported_target_message(
             command,
-            &replay_command(target),
+            &replay_command(&formatted),
         )));
     }
     Ok(())
@@ -3308,5 +3371,232 @@ mod tests {
             build_debug_comment(&stop_opts, "app.tear.ts", "--%", true),
             "tear test app.tear.ts --test --% --bug-name --% --replay tpbt1_tok"
         );
+    }
+
+    #[test]
+    fn from_record_host_target_matches_direct_host_flag_hint() {
+        let host_cmd = "bun 'host file.ts'";
+        assert_eq!(
+            crate::test_targets::split_shell_words(host_cmd).unwrap(),
+            vec!["bun", "host file.ts"]
+        );
+
+        let direct_err = command(
+            &["--host".to_owned(), host_cmd.to_owned()],
+            &GlobalFlags::default(),
+        )
+        .err()
+        .expect("direct --host must be rejected");
+
+        let rec = tempfile::tempdir().unwrap();
+        let persisted_system = crate::output::shell_flag_word_posix("--host", host_cmd);
+        assert_eq!(persisted_system, "--host 'bun '\\''host file.ts'\\'''");
+        fs::write(
+            rec.path().join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 1,
+                "system": persisted_system,
+                "testId": "host-test",
+                "status": "fail",
+                "verdict": "fail",
+                "replayToken": "tpbt1_T",
+                "steps": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let from_record_err = command(
+            &[
+                "--from-record".to_owned(),
+                rec.path().to_string_lossy().into_owned(),
+            ],
+            &GlobalFlags::default(),
+        )
+        .err()
+        .expect("--from-record host target must be rejected");
+        assert_eq!(from_record_err.message, direct_err.message);
+        #[cfg(windows)]
+        {
+            assert!(
+                from_record_err
+                    .message
+                    .contains("tear test --host 'bun ''host file.ts''' --replay <token>"),
+                "{}",
+                from_record_err.message
+            );
+            assert!(
+                !from_record_err.message.contains("'\\''"),
+                "Windows stderr hint must not leak POSIX escaping: {}",
+                from_record_err.message
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(
+            from_record_err
+                .message
+                .contains("tear test --host 'bun '\\''host file.ts'\\''' --replay <token>"),
+            "{}",
+            from_record_err.message
+        );
+
+        // Legacy Windows PowerShell-quoted recordings cannot be decoded as POSIX single quotes
+        // and must fall back verbatim without double-escaping.
+        let legacy = "--host 'bun ''host file.ts'''";
+        assert_eq!(format_host_target_for_terminal(legacy), legacy);
+    }
+
+    #[test]
+    fn format_host_target_preserves_unix_verbatim_and_avoids_redoubling_legacy_curly_quotes() {
+        // Non-Windows always passes persisted targets through verbatim, including legacy Windows
+        // recordings or hand-edited pins with redundant single quotes.
+        for target in [
+            "--host 'a,b'",
+            "--host '@org/host'",
+            "--host '-flag'",
+            "--host 'counter'",
+            "--host 'bun '\\''host file.ts'\\'''",
+            "--host 'bun it\u{2019}\u{2019}s.ts'",
+        ] {
+            assert_eq!(
+                format_host_target_for_terminal_on(target, false),
+                target,
+                "non-Windows must pass through verbatim: {target:?}"
+            );
+        }
+
+        // Windows: legacy doubled curly quotes (even runs, no `'\''`) stay verbatim rather than
+        // being quadrupled; new POSIX single curly quotes and mixed ASCII `'\''` + doubled curly
+        // quotes are decoded and re-encoded for PowerShell.
+        let legacy_curly = "--host 'bun it\u{2019}\u{2019}s.ts'";
+        assert_eq!(
+            format_host_target_for_terminal_on(legacy_curly, true),
+            legacy_curly
+        );
+        let legacy_pair = "--host 'bun \u{2018}\u{2018}\u{2019}\u{2019}.ts'";
+        assert_eq!(
+            format_host_target_for_terminal_on(legacy_pair, true),
+            legacy_pair
+        );
+        let posix_adjacent_distinct = "--host 'bun \u{2018}\u{2019}.ts'";
+        assert_eq!(
+            format_host_target_for_terminal_on(posix_adjacent_distinct, true),
+            legacy_pair
+        );
+        let legacy_low_high_reversed = "--host 'bun \u{201A}\u{201A}\u{201B}\u{201B}.ts'";
+        assert_eq!(
+            format_host_target_for_terminal_on(legacy_low_high_reversed, true),
+            legacy_low_high_reversed
+        );
+        let posix_low_high_reversed = "--host 'bun \u{201A}\u{201B}.ts'";
+        assert_eq!(
+            format_host_target_for_terminal_on(posix_low_high_reversed, true),
+            legacy_low_high_reversed
+        );
+        let posix_single_curly = "--host 'bun it\u{2019}s.ts'";
+        assert_eq!(
+            format_host_target_for_terminal_on(posix_single_curly, true),
+            "--host 'bun it\u{2019}\u{2019}s.ts'"
+        );
+        let posix_ascii_and_double_curly =
+            crate::output::shell_flag_word_posix("--host", "bun 'it\u{2019}\u{2019}s'.ts");
+        assert_eq!(
+            posix_ascii_and_double_curly,
+            "--host 'bun '\\''it\u{2019}\u{2019}s'\\''.ts'"
+        );
+        assert_eq!(
+            format_host_target_for_terminal_on(&posix_ascii_and_double_curly, true),
+            "--host 'bun ''it\u{2019}\u{2019}\u{2019}\u{2019}s''.ts'"
+        );
+
+        // End-to-end check through both `export --from-record` and `export --pins`.
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, system, expected_win, expected_unix) in [
+            ("legacy-curly", legacy_curly, legacy_curly, legacy_curly),
+            (
+                "posix-single-curly",
+                posix_single_curly,
+                "--host 'bun it\u{2019}\u{2019}s.ts'",
+                posix_single_curly,
+            ),
+            (
+                "posix-ascii-and-curly",
+                posix_ascii_and_double_curly.as_str(),
+                "--host 'bun ''it\u{2019}\u{2019}\u{2019}\u{2019}s''.ts'",
+                posix_ascii_and_double_curly.as_str(),
+            ),
+        ] {
+            let expected = if cfg!(windows) {
+                expected_win
+            } else {
+                expected_unix
+            };
+            let rec_dir = tmp.path().join(format!("rec-{name}"));
+            fs::create_dir_all(&rec_dir).unwrap();
+            fs::write(
+                rec_dir.join("manifest.json"),
+                serde_json::to_string_pretty(&json!({
+                    "version": 1,
+                    "system": system,
+                    "testId": "host-test",
+                    "status": "fail",
+                    "verdict": "fail",
+                    "replayToken": "tpbt1_T",
+                    "steps": []
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let from_record_err = command(
+                &[
+                    "--from-record".to_owned(),
+                    rec_dir.to_string_lossy().into_owned(),
+                ],
+                &GlobalFlags::default(),
+            )
+            .err()
+            .expect("--from-record host target must be rejected");
+            assert!(
+                from_record_err
+                    .message
+                    .contains(&format!("tear test {expected} --replay <token>")),
+                "case={name} err={}",
+                from_record_err.message
+            );
+
+            let pins_file = tmp.path().join(format!("pins-{name}.json"));
+            fs::write(
+                &pins_file,
+                serde_json::to_string_pretty(&json!({
+                    "version": 1,
+                    "runner": "vitest",
+                    "outDir": "tests",
+                    "pins": [{
+                        "id": "p1",
+                        "kind": "bug",
+                        "file": system,
+                        "token": "tpbt1_T"
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let pins_err = command(
+                &[
+                    "--pins".to_owned(),
+                    pins_file.to_string_lossy().into_owned(),
+                ],
+                &GlobalFlags::default(),
+            )
+            .err()
+            .expect("--pins host target must be rejected");
+            assert!(
+                pins_err
+                    .message
+                    .contains(&format!("tear test {expected} --replay <token>")),
+                "case={name} err={}",
+                pins_err.message
+            );
+        }
     }
 }

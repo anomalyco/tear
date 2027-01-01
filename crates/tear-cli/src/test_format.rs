@@ -726,8 +726,24 @@ fn append_batch_failures(
     }
 }
 
+/// How a test's target is formatted in human terminal output vs. structured JSON reports.
+///
+/// For `--host` targets, `human` uses the host shell's quoting (PowerShell on Windows, POSIX
+/// elsewhere) so printed replay commands run directly in the user's terminal, while `json`
+/// always uses POSIX quoting so `--json` and `--out` reports stay identical across OSes.
+#[derive(Clone, Copy, Debug)]
+pub struct ReportTarget<'a> {
+    pub human: &'a str,
+    pub json: &'a str,
+}
+
 /// A guided batch, one or several seeds.
-pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) -> Outcome {
+pub fn format_batch(
+    rep: &BatchReport,
+    target: ReportTarget<'_>,
+    suffix: &str,
+    bug: &Value,
+) -> Outcome {
     let passed = rep.runs_executed.saturating_sub(rep.failed_runs);
     let failed = rep.failure.is_some() || rep.failed_runs > 0;
     let masked = !rep.masked_bugs.is_empty();
@@ -757,8 +773,9 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
         && rep.runs_executed < rep.runs_planned)
         .then(|| coverage_not_checked_line(rep.runs_executed, rep.runs_planned));
     let mut head = format!(
-        "{} test {id} ({target}) — {passed}/{} passed, {} failed ({} steps){budget}",
+        "{} test {id} ({}) — {passed}/{} passed, {} failed ({} steps){budget}",
         badge_with_masked(verdict, masked),
+        target.human,
         rep.runs_executed,
         rep.failed_runs,
         rep.total_steps
@@ -774,7 +791,7 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
     let actions_value = actions_json(&rep.actions);
     if !rep.labels.is_empty() || !rep.coverage.is_empty() {
         lines.extend(label_summary_lines(&labels_value, passed, |token| {
-            replay_command(target, id, suffix, token)
+            replay_command(target.human, id, suffix, token)
         }));
         if early_stop_coverage.is_none() {
             lines.extend(coverage_summary_lines(&coverage_value));
@@ -809,7 +826,8 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
                 if i > 0 {
                     lines.push("  also found:".to_owned());
                 }
-                let command = replay_command(target, id, suffix, &group.shortest.replay_token);
+                let command =
+                    replay_command(target.human, id, suffix, &group.shortest.replay_token);
                 let mut block = failure_lines(group.shortest, &command);
                 block[0].push_str(&format!(
                     " \u{2014} {}",
@@ -831,10 +849,10 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
             }
         } else {
             lines.extend(rep.seeds.iter().map(seed_line));
-            append_batch_failures(&mut lines, rep, target, id, suffix);
+            append_batch_failures(&mut lines, rep, target.human, id, suffix);
         }
     } else {
-        append_batch_failures(&mut lines, rep, target, id, suffix);
+        append_batch_failures(&mut lines, rep, target.human, id, suffix);
     }
     if let Some(line) = early_stop_coverage {
         lines.push(line);
@@ -853,7 +871,7 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
     let mut json = json!({
         "operation": "test",
         "testId": id,
-        "target": target,
+        "target": target.json,
         "runs": rep.runs_executed,
         "passed": passed,
         "failedRuns": rep.failed_runs,
@@ -907,7 +925,7 @@ pub fn format_batch(rep: &BatchReport, target: &str, suffix: &str, bug: &Value) 
 /// A replay: whether it reproduced the failure, and whether two runs agreed.
 pub fn format_replay(
     rep: &ReplayReport,
-    target: &str,
+    target: ReportTarget<'_>,
     test: &str,
     suffix: &str,
     token: &str,
@@ -957,7 +975,7 @@ pub fn format_replay(
         lines.push(labels);
     }
     if let Some(f) = &shown.failure {
-        let command = replay_command(target, test, suffix, &f.replay_token);
+        let command = replay_command(target.human, test, suffix, &f.replay_token);
         lines.extend(failure_lines(f, &command));
     } else if !shown.steps.is_empty() {
         lines.push("  steps:".to_owned());
@@ -992,7 +1010,7 @@ pub fn format_replay(
     let mut json = json!({
         "operation": "replay",
         "testId": test,
-        "target": target,
+        "target": target.json,
         "token": token,
         "replays": if twice { 2 } else { 1 },
         "identical": identical,
@@ -1021,7 +1039,7 @@ pub fn format_replay(
 /// A shrink: the failure it found, or that the token passed.
 pub fn format_shrink(
     failure: Option<&GuidedFailure>,
-    target: &str,
+    target: ReportTarget<'_>,
     test: &str,
     suffix: &str,
     token: &str,
@@ -1046,13 +1064,13 @@ pub fn format_shrink(
         )],
     };
     if let Some(f) = failure {
-        let command = replay_command(target, test, suffix, &f.replay_token);
+        let command = replay_command(target.human, test, suffix, &f.replay_token);
         lines.extend(failure_lines(f, &command));
     }
     let json = json!({
         "operation": "shrink",
         "testId": test,
-        "target": target,
+        "target": target.json,
         "token": token,
         "status": if failure.is_some() { "shrunk" } else { "passed" },
         "unshrunkSteps": failure.map(|f| f.unshrunk_steps),
@@ -1384,6 +1402,13 @@ mod tests {
         }
     }
 
+    fn same_target(target: &str) -> ReportTarget<'_> {
+        ReportTarget {
+            human: target,
+            json: target,
+        }
+    }
+
     #[test]
     fn format_batch_early_stop_failure_prints_not_checked_after_failed_block() {
         use tear_mbt_core::CoverageStatus;
@@ -1412,7 +1437,7 @@ mod tests {
             verdict,
             human,
             json,
-        } = format_batch(&early, "t.tear.ts", "", &Value::Null)
+        } = format_batch(&early, same_target("t.tear.ts"), "", &Value::Null)
         else {
             panic!("expected Result");
         };
@@ -1437,7 +1462,7 @@ mod tests {
         // Without cover rules, an early-stop failure prints no coverage line at all.
         let no_cover = sample_batch(3, 100, 1, true, Vec::new(), None, None);
         let Outcome::Result { human, json, .. } =
-            format_batch(&no_cover, "t.tear.ts", "", &Value::Null)
+            format_batch(&no_cover, same_target("t.tear.ts"), "", &Value::Null)
         else {
             panic!("expected Result");
         };
@@ -1474,7 +1499,7 @@ mod tests {
             ),
         );
         let Outcome::Result { human, json, .. } =
-            format_batch(&full, "t.tear.ts", "", &Value::Null)
+            format_batch(&full, same_target("t.tear.ts"), "", &Value::Null)
         else {
             panic!("expected Result");
         };
@@ -1493,7 +1518,8 @@ mod tests {
         // When every trial ran (1 of 1) with 0 passing trials, #486's `skipped (no passing
         // trials)` line stays intact.
         let zero_pass = sample_batch(1, 1, 1, false, skipped_cov, None, None);
-        let Outcome::Result { human, .. } = format_batch(&zero_pass, "t.tear.ts", "", &Value::Null)
+        let Outcome::Result { human, .. } =
+            format_batch(&zero_pass, same_target("t.tear.ts"), "", &Value::Null)
         else {
             panic!("expected Result");
         };
@@ -1691,7 +1717,12 @@ mod tests {
             verdict,
             human,
             json,
-        } = format_batch(&batch, "counter.tear.ts", " --plant-bug", &json!("planted"))
+        } = format_batch(
+            &batch,
+            same_target("counter.tear.ts"),
+            " --plant-bug",
+            &json!("planted"),
+        )
         else {
             panic!("expected Outcome::Result");
         };
@@ -1770,7 +1801,12 @@ mod tests {
             verdict,
             human,
             json,
-        } = format_batch(&batch, "counter.tear.ts", " --plant-bug", &json!("planted"))
+        } = format_batch(
+            &batch,
+            same_target("counter.tear.ts"),
+            " --plant-bug",
+            &json!("planted"),
+        )
         else {
             panic!("expected Outcome::Result");
         };
@@ -1827,9 +1863,12 @@ mod tests {
             },
         ]);
 
-        let Outcome::Result { human, .. } =
-            format_batch(&batch, "counter.tear.ts", " --plant-bug", &json!("planted"))
-        else {
+        let Outcome::Result { human, .. } = format_batch(
+            &batch,
+            same_target("counter.tear.ts"),
+            " --plant-bug",
+            &json!("planted"),
+        ) else {
             panic!("expected Outcome::Result");
         };
         assert!(
@@ -1861,7 +1900,7 @@ mod tests {
         ]);
 
         let Outcome::Result { verdict, human, .. } =
-            format_batch(&batch, "counter.tear.ts", "", &Value::Null)
+            format_batch(&batch, same_target("counter.tear.ts"), "", &Value::Null)
         else {
             panic!("expected Outcome::Result");
         };
@@ -1927,7 +1966,7 @@ mod tests {
         ]);
 
         let Outcome::Result { verdict, human, .. } =
-            format_batch(&batch, "counter.tear.ts", "", &Value::Null)
+            format_batch(&batch, same_target("counter.tear.ts"), "", &Value::Null)
         else {
             panic!("expected Outcome::Result");
         };
@@ -1993,7 +2032,12 @@ mod tests {
             verdict,
             human,
             json,
-        } = format_batch(&batch, "counter.tear.ts", " --plant-bug", &json!("planted"))
+        } = format_batch(
+            &batch,
+            same_target("counter.tear.ts"),
+            " --plant-bug",
+            &json!("planted"),
+        )
         else {
             panic!("expected Outcome::Result");
         };
@@ -2022,5 +2066,115 @@ mod tests {
         assert_eq!(json_seeds[1]["failure"]["replayToken"], "tpbt1_s2");
         assert!(json_seeds[2]["failure"].is_null());
         assert!(json.get("coverageFailure").is_none(), "{json}");
+    }
+
+    #[test]
+    fn report_target_keeps_human_terminal_quoting_and_posix_json_target() {
+        // Deliberately distinct fixed strings so swapping human/json fails on every OS.
+        let target = ReportTarget {
+            human: "HUMAN_TARGET",
+            json: "JSON_TARGET",
+        };
+        let expected_test_flag = crate::output::shell_flag_word("--test", "it's");
+        let expected_batch_replay = format!(
+            "  replay: tear test HUMAN_TARGET {} --replay tpbt1_demo",
+            crate::output::shell_flag_word("--test", "t")
+        );
+        let expected_replay_line =
+            format!("  replay: tear test HUMAN_TARGET {expected_test_flag} --replay tpbt1_demo");
+
+        let batch = sample_batch(1, 1, 1, false, Vec::new(), None, None);
+        let Outcome::Result { human, json, .. } = format_batch(&batch, target, "", &Value::Null)
+        else {
+            panic!("expected Outcome::Result");
+        };
+        assert_eq!(json["target"], "JSON_TARGET");
+        assert!(
+            !json.to_string().contains("HUMAN_TARGET"),
+            "JSON must not receive human target: {json}"
+        );
+        assert!(
+            human.lines().any(|l| l == expected_batch_replay),
+            "expected exact replay line {expected_batch_replay:?} in:\n{human}"
+        );
+        assert!(
+            !human.contains("JSON_TARGET"),
+            "human output must not receive json target:\n{human}"
+        );
+
+        let guided = tear_mbt_core::guided::GuidedReport {
+            test_id: "it's".to_owned(),
+            runs_executed: 1,
+            total_steps: 1,
+            masked_bugs: Default::default(),
+            masked_issues: Default::default(),
+            masked_step: None,
+            failure: Some(sample_failure()),
+            failures: Vec::new(),
+            secondary_failures: Vec::new(),
+            last_replay_token: Some("tpbt1_demo".to_owned()),
+            steps: Vec::new(),
+            boot_state: None,
+            boot_snapshot: None,
+            boot_labels: Vec::new(),
+            failed_runs: 1,
+            occurrences: Vec::new(),
+            stopped_early: false,
+            stopped_on_failure: false,
+            labels: Vec::new(),
+            labels_dropped: 0,
+            labels_dropped_at_least: false,
+            coverage: Vec::new(),
+            coverage_verdict: None,
+            coverage_message: None,
+            coverage_replay_token: None,
+            actions: Vec::new(),
+            actions_dropped: 0,
+            actions_dropped_at_least: false,
+            actions_dropped_tags: Default::default(),
+        };
+        let replay = ReplayReport {
+            report: guided,
+            first: None,
+            identical: None,
+            divergence: None,
+        };
+        let Outcome::Result { human, json, .. } = format_replay(
+            &replay,
+            target,
+            "it's",
+            "",
+            "tpbt1_demo",
+            &Value::Null,
+            false,
+        ) else {
+            panic!("expected Outcome::Result");
+        };
+        assert_eq!(json["target"], "JSON_TARGET");
+        assert!(!json.to_string().contains("HUMAN_TARGET"), "{json}");
+        assert!(
+            human.lines().any(|l| l == expected_replay_line),
+            "expected exact replay line {expected_replay_line:?} in:\n{human}"
+        );
+        assert!(!human.contains("JSON_TARGET"), "{human}");
+
+        let failure = sample_failure();
+        let Outcome::Result { human, json, .. } = format_shrink(
+            Some(&failure),
+            target,
+            "it's",
+            "",
+            "tpbt1_demo",
+            &Value::Null,
+        ) else {
+            panic!("expected Outcome::Result");
+        };
+        assert_eq!(json["target"], "JSON_TARGET");
+        assert!(!json.to_string().contains("HUMAN_TARGET"), "{json}");
+        assert!(
+            human.lines().any(|l| l == expected_replay_line),
+            "expected exact replay line {expected_replay_line:?} in:\n{human}"
+        );
+        assert!(!human.contains("JSON_TARGET"), "{human}");
     }
 }

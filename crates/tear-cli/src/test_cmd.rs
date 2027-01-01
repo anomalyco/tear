@@ -7,10 +7,12 @@ use super::test_format as fmt;
 use super::test_targets::{self, Target};
 use super::ts_worker::{MbtCliResolver, TsFileWorker};
 use crate::output::{
-    badge_with_masked, shell_flag_word, CliError, CliResult, GlobalFlags, Outcome, Verdict,
+    badge_with_masked, shell_flag_word, shell_flag_word_posix, CliError, CliResult, GlobalFlags,
+    Outcome, Verdict,
 };
 use crate::time_budget::{self, Budget};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -156,6 +158,19 @@ impl Plan {
             | PlanKind::Crate { test, .. }
             | PlanKind::Host { test, .. } => test.process_count(),
             PlanKind::Listen { .. } => 0,
+        }
+    }
+
+    /// The target for structured JSON reports (`--json`/`--out`) and persisted recordings
+    /// (`manifest.json`/`index.html`): always POSIX-quoted when `--host` is formatted as a shell
+    /// flag, so persisted artifacts stay identical across operating systems.
+    fn posix_target(&self) -> Cow<'_, str> {
+        match &self.kind {
+            PlanKind::Host { command, .. } => Cow::Owned(shell_flag_word_posix("--host", command)),
+            PlanKind::Ts { .. }
+            | PlanKind::Crate { .. }
+            | PlanKind::System(_)
+            | PlanKind::Listen { .. } => Cow::Borrowed(&self.target),
         }
     }
 }
@@ -548,20 +563,19 @@ impl Opts {
         }
     }
 
-    /// The bug flags, conditions, rounds and masks a printed replay command repeats.
-    fn suffix(&self) -> String {
+    fn suffix_with(&self, format_flag: fn(&str, &str) -> String) -> String {
         let mut out = String::new();
         match &self.bug {
             BugChoice::None => {}
             BugChoice::Declared => out.push_str(" --plant-bug"),
             BugChoice::Named(name) => {
-                out.push_str(&format!(" {}", shell_flag_word("--bug-name", name)));
+                out.push_str(&format!(" {}", format_flag("--bug-name", name)));
             }
         }
         if !self.conditions.is_empty() {
             out.push_str(&format!(
                 " {}",
-                shell_flag_word("--conditions", &self.conditions.join(","))
+                format_flag("--conditions", &self.conditions.join(","))
             ));
         }
         if self.rounds != 0 {
@@ -571,6 +585,16 @@ impl Opts {
             out.push_str(&format!(" --masks {}", self.masks.as_str()));
         }
         out
+    }
+
+    /// The bug flags, conditions, rounds and masks a printed replay command repeats.
+    fn suffix(&self) -> String {
+        self.suffix_with(shell_flag_word)
+    }
+
+    /// The bug flags, conditions, rounds and masks a persisted recording's replay command repeats.
+    fn suffix_posix(&self) -> String {
+        self.suffix_with(shell_flag_word_posix)
     }
 
     fn batch_config<'a>(
@@ -1004,10 +1028,15 @@ fn run_linked<L: HostLink>(
     opts.validate_token_mode()?;
     let bug = opts.bug_for(test);
     let cfg = opts.batch_config(test, bug.clone(), budget)?;
+    let posix_target = plan.posix_target();
+    let report_target = fmt::ReportTarget {
+        human: &plan.target,
+        json: &posix_target,
+    };
     match &opts.mode {
         Mode::Guided => {
             let report = single.run(&cfg);
-            let mut out = fmt::format_batch(&report, &plan.target, &opts.suffix(), &json!(bug));
+            let mut out = fmt::format_batch(&report, report_target, &opts.suffix(), &json!(bug));
             if let Some(dir) = &opts.record {
                 let token = report
                     .failure
@@ -1055,7 +1084,7 @@ fn run_linked<L: HostLink>(
                 .map_err(|e| CliError::new(e.to_string()))?;
             let mut out = fmt::format_replay(
                 &replay,
-                &plan.target,
+                report_target,
                 &test.id,
                 &opts.suffix(),
                 token,
@@ -1091,7 +1120,7 @@ fn run_linked<L: HostLink>(
                 .map_err(|e| CliError::new(e.to_string()))?;
             Ok(fmt::format_shrink(
                 failure.as_ref(),
-                &plan.target,
+                report_target,
                 &test.id,
                 &opts.suffix(),
                 token,
@@ -1142,6 +1171,16 @@ fn stamp_steps(manifest: &mut Value, series: &[(Value, Vec<crate::recording::Fra
     frames
 }
 
+/// The `--test` and flag suffix embedded into a recording's `manifest.json` / `index.html`
+/// `replayCommand`: always POSIX-quoted so persisted artifacts do not vary by host OS.
+fn record_rerun(plan: &Plan, opts: &Opts) -> String {
+    format!(
+        " {}{}",
+        shell_flag_word_posix("--test", &plan.id),
+        opts.suffix_posix()
+    )
+}
+
 /// Writes the recording of `report` into `dir`, already prepared with `host/`; the manifest
 /// is `recording::single_host_manifest`'s, with the host's frames and the step clock added.
 #[allow(clippy::too_many_arguments)]
@@ -1155,10 +1194,11 @@ fn record(
     token: &str,
     bug: Option<&str>,
 ) -> CliResult<Value> {
-    let rerun = format!(" {}{}", shell_flag_word("--test", &plan.id), opts.suffix());
+    let target = plan.posix_target();
+    let rerun = record_rerun(plan, opts);
     let run = crate::recording::TestRun {
         test_id: &plan.id,
-        target: &plan.target,
+        target: &target,
         rerun: &rerun,
         operation,
         token,
@@ -1798,5 +1838,168 @@ mod tests {
             combined_verdict(&[Verdict::Pass, Verdict::Pass, Verdict::Pass]),
             Verdict::Pass
         );
+    }
+
+    #[test]
+    fn plan_target_splits_platform_human_from_posix_json_and_recording() {
+        for (command, expected_posix, expected_win) in [
+            (
+                "bun 'host file.ts'",
+                "--host 'bun '\\''host file.ts'\\'''",
+                "--host 'bun ''host file.ts'''",
+            ),
+            ("--%", "--host --%", "--host=--%"),
+            ("a,b", "--host a,b", "--host 'a,b'"),
+            ("@org/host", "--host @org/host", "--host '@org/host'"),
+        ] {
+            let plan = Plan {
+                id: "it's".to_owned(),
+                target: shell_flag_word("--host", command),
+                kind: PlanKind::Host {
+                    command: command.to_owned(),
+                    test: TestInfo::default(),
+                },
+            };
+            assert_eq!(plan.posix_target(), expected_posix, "command={command:?}");
+            #[cfg(windows)]
+            assert_eq!(plan.target, expected_win, "command={command:?}");
+            #[cfg(not(windows))]
+            {
+                let _ = expected_win;
+                assert_eq!(plan.target, expected_posix, "command={command:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn record_and_report_wiring_keep_terminal_platform_and_persisted_artifacts_posix() {
+        // Real parseable host command with paired inner single quotes.
+        let host_cmd = "bun 'host file.ts'";
+        assert_eq!(
+            test_targets::split_shell_words(host_cmd).unwrap(),
+            vec!["bun", "host file.ts"]
+        );
+
+        let (opts, _) =
+            Opts::parse(&s(&["--bug-name", "it's", "--conditions", "dev,fast"])).unwrap();
+        assert_eq!(
+            opts.suffix_posix(),
+            " --bug-name 'it'\\''s' --conditions dev,fast"
+        );
+        #[cfg(windows)]
+        assert_eq!(opts.suffix(), " --bug-name 'it''s' --conditions 'dev,fast'");
+        #[cfg(not(windows))]
+        assert_eq!(opts.suffix(), opts.suffix_posix());
+
+        let (stop_opts, _) = Opts::parse(&s(&["--bug-name", "--%"])).unwrap();
+        assert_eq!(stop_opts.suffix_posix(), " --bug-name --%");
+        #[cfg(windows)]
+        assert_eq!(stop_opts.suffix(), " --bug-name=--%");
+        #[cfg(not(windows))]
+        assert_eq!(stop_opts.suffix(), " --bug-name --%");
+
+        let plan = Plan {
+            id: "a,b'c".to_owned(),
+            target: shell_flag_word("--host", host_cmd),
+            kind: PlanKind::Host {
+                command: host_cmd.to_owned(),
+                test: TestInfo::default(),
+            },
+        };
+        let empty_report = tear_mbt_core::guided::GuidedReport {
+            test_id: plan.id.clone(),
+            runs_executed: 1,
+            total_steps: 0,
+            masked_bugs: Default::default(),
+            masked_issues: Default::default(),
+            masked_step: None,
+            failure: None,
+            failures: Vec::new(),
+            secondary_failures: Vec::new(),
+            last_replay_token: Some("tpbt1_T".to_owned()),
+            steps: Vec::new(),
+            boot_state: None,
+            boot_snapshot: None,
+            boot_labels: Vec::new(),
+            failed_runs: 0,
+            occurrences: Vec::new(),
+            stopped_early: false,
+            stopped_on_failure: false,
+            labels: Vec::new(),
+            labels_dropped: 0,
+            labels_dropped_at_least: false,
+            coverage: Vec::new(),
+            coverage_verdict: None,
+            coverage_message: None,
+            coverage_replay_token: None,
+            actions: Vec::new(),
+            actions_dropped: 0,
+            actions_dropped_at_least: false,
+            actions_dropped_tags: Default::default(),
+        };
+
+        // Call the real `record(...)` production path so any regression back to `&plan.target`
+        // or `opts.suffix()` breaks manifest.json and index.html assertions directly.
+        let tmp = tempfile::tempdir().unwrap();
+        let rec_dir = prepared_recording(&tmp.path().join("rec")).unwrap();
+        record(
+            &rec_dir,
+            &plan,
+            &opts,
+            &empty_report,
+            &[],
+            "replay",
+            "tpbt1_T",
+            Some("it's"),
+        )
+        .unwrap();
+
+        let expected_system = "--host 'bun '\\''host file.ts'\\'''";
+        let expected_replay_cmd = "tear test --host 'bun '\\''host file.ts'\\''' --test 'a,b'\\''c' --bug-name 'it'\\''s' --conditions dev,fast --replay tpbt1_T";
+
+        let manifest: Value =
+            serde_json::from_str(&std::fs::read_to_string(rec_dir.join("manifest.json")).unwrap())
+                .unwrap();
+        assert_eq!(manifest["system"], expected_system);
+        assert_eq!(manifest["replayCommand"], expected_replay_cmd);
+
+        let html = std::fs::read_to_string(rec_dir.join("index.html")).unwrap();
+        let embedded_line = html
+            .lines()
+            .find_map(|l| l.strip_prefix("const EMBEDDED = "))
+            .and_then(|l| l.strip_suffix(';'))
+            .expect("index.html embeds const EMBEDDED = ...;");
+        let embedded: Value = serde_json::from_str(embedded_line).unwrap();
+        assert_eq!(embedded["manifest"]["system"], expected_system);
+        assert_eq!(embedded["manifest"]["replayCommand"], expected_replay_cmd);
+
+        // Reading that exact POSIX recording back via `export --from-record` and `pin --from`
+        // must print the same platform-quoted terminal hint as direct `--host`.
+        let rec_arg = rec_dir.to_string_lossy().into_owned();
+        let direct_export = crate::export_cmd::command(
+            &["--host".to_owned(), host_cmd.to_owned()],
+            &GlobalFlags::default(),
+        )
+        .err()
+        .expect("direct --host export must be rejected");
+        let from_record_export = crate::export_cmd::command(
+            &["--from-record".to_owned(), rec_arg.clone()],
+            &GlobalFlags::default(),
+        )
+        .err()
+        .expect("--from-record host export must be rejected");
+        assert_eq!(from_record_export.message, direct_export.message);
+
+        let direct_pin = crate::pin_cmd::command(
+            &["--host".to_owned(), host_cmd.to_owned()],
+            &GlobalFlags::default(),
+        )
+        .err()
+        .expect("direct --host pin must be rejected");
+        let from_record_pin =
+            crate::pin_cmd::command(&["--from".to_owned(), rec_arg], &GlobalFlags::default())
+                .err()
+                .expect("--from host pin must be rejected");
+        assert_eq!(from_record_pin.message, direct_pin.message);
     }
 }
