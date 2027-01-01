@@ -1,0 +1,55 @@
+namespace tear;
+
+fn accepts(text: str) -> bool {
+    try {
+        let _ = checked(text)?
+        true
+    } catch { Bad { .. } => false }
+}
+
+test "plain JSON passes through byte for byte" {
+    let text = "{ \"b\" : 1.50 , \"a\":[true,false,null,\"\\u00e9\\ud83d\\ude00\",-1e+3, 0.0] }"
+    match try { Option<str>.Some(checked(text)?) } catch { Bad { .. } => .None } {
+        .Some(out) => { assert out == text },
+        .None => { assert false },
+    }
+}
+
+test "what std.json lets through is refused" {
+    assert !accepts("{\"a\":1,\"a\":2}")
+    assert !accepts("{\"a\":1,\"\\u0061\":2}")
+    assert !accepts("-0")
+    assert !accepts("-0.0")
+    assert !accepts("{\"__proto__\":1}")
+    assert !accepts("\"\\ud800\"")
+    assert !accepts("\"\\udc00\"")
+    assert !accepts("1e999")
+    assert !accepts("01")
+    assert !accepts("[1,]")
+    assert !accepts("{\"a\":[{\"b\":01}]}")
+    assert !accepts("1 2")
+    assert !accepts("")
+}
+
+test "nesting stops at 64 levels" {
+    let open = ""
+    let close = ""
+    for i in 0..64 {
+        open.push("[")
+        close.push("]")
+    }
+    assert accepts("$open$close")
+    assert !accepts("[$open$close]")
+}
+
+test "members keep each value's own text" {
+    let b = std.bytes.of_str("{\"x\": {\"n\" :1} ,\"y\":\"z\"}")
+    match try { Option<Vec<Member>>.Some(members(b.view_of())?) } catch { Bad { .. } => .None } {
+        .Some(m) => {
+            assert m.len() == 2
+            assert m[0].raw == "{\"n\" :1}"
+            assert m[1].raw == "\"z\""
+        },
+        .None => { assert false },
+    }
+}

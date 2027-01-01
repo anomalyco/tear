@@ -1,0 +1,150 @@
+namespace tear;
+
+pub extern service Sys {
+    fn unset(name: std.ffi.CStr) -> i32 = "unsetenv";
+}
+
+/// The open channel to Tear.
+pub struct Conn {
+    pub input: i32
+    pub output: i32
+    buf: Vec<u8>
+    at: u64
+    streams: Reassembler
+}
+
+fn read_env(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name)
+}
+
+/// Opens the channel Tear named in the environment, and keeps it from the app's own children.
+pub fn connect() -> Conn needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.os.Libc, Sys } fails { Bad, std.os.Errno } {
+    let target = choose(read_env("TEAR_CHANNEL_FDS"), read_env("TEAR_CHANNEL_ADDR"), read_env("TEAR_SOCKET"))?
+    let token = read_env("TEAR_SOCKET_TOKEN")
+    let name = read_env("TEAR_HOST") ?? "main"
+    let _ = Sys.unset(c"TEAR_CHANNEL_FDS")
+    let _ = Sys.unset(c"TEAR_CHANNEL_ADDR")
+    let _ = Sys.unset(c"TEAR_SOCKET_TOKEN")
+    let _ = Sys.unset(c"TEAR_SOCKET")
+    let conn = Conn { input: 0, output: 1, buf: [], at: 0, streams: Reassembler.new() }
+    let greet = match target {
+        .Fds { input, output } => {
+            conn.input = input
+            conn.output = output
+            // F_SETFD, FD_CLOEXEC
+            std.os.Libc.fcntl(input, 2, 1)?
+            std.os.Libc.fcntl(output, 2, 1)?
+            false
+        },
+        .Tcp { six, port, hello } => {
+            conn.use_socket(dial_tcp(six, port)?)
+            hello
+        },
+        .Unix { path } => {
+            conn.use_socket(dial_unix(path)?)
+            true
+        },
+        .Stdio => false,
+    }
+    if greet { conn.send(tear.hello(name, token))? }
+    conn
+}
+
+fn Conn.use_socket(mut c: Conn, fd: i32) {
+    c.input = fd
+    c.output = fd
+}
+
+fn dial_tcp(six: bool, port: u64) -> i32 needs { std.sys.Net } fails { Bad } {
+    let port: u16 = port.to_u16()
+    let addr = if six {
+        std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: port }
+    } else {
+        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    }
+    try { std.os.into_raw(std.sys.Net.connect(addr, .None)?) } catch {
+        std.sys.IoError { .. } => fail Bad { message: "could not connect to Tear" }
+    }
+}
+
+fn dial_unix(path: str) -> i32 needs { std.sys.Unix } fails { Bad } {
+    try { std.os.into_raw(std.sys.Unix.connect(path)?) } catch {
+        std.sys.IoError { .. } => fail Bad { message: "could not connect to Tear at $path" }
+    }
+}
+
+pub fn Conn.send(c: Conn, text: str) needs { std.os.Libc } fails { std.os.Errno } {
+    let b = std.bytes.of_str(text)
+    std.os.write_raw_all(c.output, b.view_of())?
+}
+
+/// Sends a reply, splitting it when it is over the frame limit.
+pub fn Conn.reply(c: Conn, r: Reply) needs { std.os.Libc } fails { std.os.Errno } {
+    let id = r.id
+    let line = encode(r)
+    let b = std.bytes.of_str(line)
+    for piece in split(b.view_of(), id, Limits.standard()) { c.send(piece)? }
+}
+
+fn read_some(raw: i32, mut into: Vec<u8>) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let chunk: Vec<u8> = []
+    for i in 0..65536 { chunk.push(0u8) }
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let n = std.os.read(fd, mut chunk.items.slice_mut(0, 65536))?
+    for i in 0..n { into.push(chunk[i]) }
+    n
+}
+
+/// The next line, newline included; `None` once Tear hangs up.
+fn Conn.line(mut c: Conn) -> Option<Vec<u8>> needs { std.os.Libc } fails { Bad, std.os.Errno } {
+    let max = Limits.standard().max_frame
+    loop (seen: u64 = c.at) {
+        let end = loop (i: u64 = seen) {
+            if i == c.buf.len() { break Option<u64>.None }
+            if c.buf[i] == '\n' { break .Some(i + 1) }
+            continue(i + 1)
+        }
+        match end {
+            .Some(stop) => {
+                let line: Vec<u8> = []
+                for i in c.at..stop { line.push(c.buf[i]) }
+                c.at = stop
+                break .Some(line)
+            },
+            .None => {},
+        }
+        if c.buf.len() - c.at > max { fail Bad { message: "a line is over the frame limit" } }
+        if c.at > 0 {
+            let rest: Vec<u8> = []
+            for i in c.at..c.buf.len() { rest.push(c.buf[i]) }
+            c.buf = rest
+            c.at = 0
+        }
+        let scanned = c.buf.len()
+        if read_some(c.input, mut c.buf)? == 0 {
+            if c.buf.len() > 0 { fail Bad { message: "the channel closed in the middle of a frame" } }
+            break .None
+        }
+        continue(scanned)
+    }
+}
+
+/// The next whole frame; `None` once Tear hangs up.
+pub fn Conn.frame(mut c: Conn) -> Option<str> needs { std.os.Libc } fails { Bad, std.os.Errno } {
+    let limits = Limits.standard()
+    loop {
+        match c.line()? {
+            .Some(line) => {
+                match c.streams.push(line.view_of(), limits)? {
+                    .Some(frame) => break .Some(frame),
+                    .None => {},
+                }
+            },
+            .None => {
+                c.streams.finish()?
+                break .None
+            },
+        }
+    }
+}

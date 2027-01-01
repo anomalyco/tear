@@ -104,7 +104,7 @@ done
 bash web/book/scripts/check-docs.sh
 ```
 
-`examples/ledger` drives Rust, TypeScript and Swift hosts. Set `TEAR_SKIP_SWIFT_HOST=1` only on machines without Swift.
+`examples/ledger` drives Rust, TypeScript, Swift, Kotlin and Blood hosts. Set `TEAR_SKIP_SWIFT_HOST=1` only on machines without Swift. The Kotlin tests skip without Java or a warm Gradle cache, and the Blood tests without `blood`. The Blood helper's own tests are `blood check && blood test`, with Blood 0.0.19.
 
 ```sh title="4b. Host helpers, the ledger hosts and TypeScript tests"
 bun run typecheck:host-ts && bun run test:host-ts && bun run test:ledger-ts

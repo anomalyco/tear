@@ -1,0 +1,216 @@
+namespace tear;
+
+/// Protocol JSON is stricter than JSON: no duplicate keys, `-0`, `__proto__`, lone surrogates,
+/// non-finite numbers or more than 64 levels. `std.json` accepts several of these.
+pub struct Bad {
+    pub message: str
+}
+
+fn bad(message: str) -> Bad {
+    Bad { message: message.clone() }
+}
+
+fn byte_at(b: [u8], at: u64) -> u8 {
+    if at < b.len() { b[at] } else { 0u8 }
+}
+
+fn skip_ws(b: [u8], start: u64) -> u64 {
+    loop (at: u64 = start) {
+        let c = byte_at(b, at)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break at }
+        continue(at + 1)
+    }
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn hex4(b: [u8], at: u64) -> u64 fails { Bad } {
+    loop (i: u64 = 0, value: u64 = 0) {
+        if i == 4 { break value }
+        let c = byte_at(b, at + i)
+        let digit: u64 =
+            if is_digit(c) { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { fail bad("invalid JSON string: non-hex unicode escape") }
+        continue(i + 1, value * 16 + digit)
+    }
+}
+
+/// The position after the string that starts at `start`.
+fn skip_string(b: [u8], start: u64) -> u64 fails { Bad } {
+    if byte_at(b, start) != '"' { fail bad("invalid JSON: expected a string") }
+    loop (at: u64 = start + 1) {
+        if at >= b.len() { fail bad("unterminated JSON string") }
+        let c = b[at]
+        if c == '"' { break at + 1 }
+        if c < 32u8 { fail bad("invalid JSON string: unescaped control character") }
+        if c != '\\' { continue(at + 1) }
+        let e = byte_at(b, at + 1)
+        if e == 'u' {
+            let code = hex4(b, at + 2)?
+            if code >= 0xdc00 && code <= 0xdfff { fail bad("invalid JSON string: lone trailing surrogate") }
+            if code >= 0xd800 && code <= 0xdbff {
+                if byte_at(b, at + 6) != '\\' || byte_at(b, at + 7) != 'u' { fail bad("invalid JSON string: lone leading surrogate") }
+                let low = hex4(b, at + 8)?
+                if low < 0xdc00 || low > 0xdfff { fail bad("invalid JSON string: invalid trailing surrogate") }
+                continue(at + 12)
+            }
+            continue(at + 6)
+        }
+        if e != '"' && e != '\\' && e != '/' && e != 'b' && e != 'f' && e != 'n' && e != 'r' && e != 't' { fail bad("invalid JSON string escape") }
+        continue(at + 2)
+    }
+}
+
+fn skip_digits(b: [u8], start: u64) -> u64 fails { Bad } {
+    if !is_digit(byte_at(b, start)) { fail bad("invalid JSON value: expected a digit") }
+    loop (at: u64 = start) {
+        if !is_digit(byte_at(b, at)) { break at }
+        continue(at + 1)
+    }
+}
+
+fn skip_number(b: [u8], start: u64) -> u64 fails { Bad } {
+    let negative = byte_at(b, start) == '-'
+    let int_start = if negative { start + 1 } else { start }
+    if byte_at(b, int_start) == '0' && is_digit(byte_at(b, int_start + 1)) { fail bad("invalid JSON value: leading zero in number") }
+    let int_end = skip_digits(b, int_start)?
+    let frac_end = if byte_at(b, int_end) == '.' { skip_digits(b, int_end + 1)? } else { int_end }
+    let e = byte_at(b, frac_end)
+    let end = if e == 'e' || e == 'E' {
+        let sign = byte_at(b, frac_end + 1)
+        let from = if sign == '+' || sign == '-' { frac_end + 2 } else { frac_end + 1 }
+        skip_digits(b, from)?
+    } else {
+        frac_end
+    }
+    let zero = loop (at: u64 = int_start) {
+        if at >= frac_end { break true }
+        if b[at] >= '1' && b[at] <= '9' { break false }
+        continue(at + 1)
+    }
+    if negative && zero { fail bad("negative zero (-0) is not preserved across JSON") }
+    let text = std.text.from_utf8_slice(b[start..end]) ?? "0"
+    let value = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail bad("invalid JSON value: bad number") }
+    if !value.is_finite() { fail bad("non-finite number is not valid protocol JSON") }
+    end
+}
+
+fn skip_word(b: [u8], at: u64, word: str) -> u64 fails { Bad } {
+    let w = std.bytes.of_str(word)
+    for i in 0..w.len() {
+        if byte_at(b, at + i) != w.view_of()[i] { fail bad("invalid JSON value") }
+    }
+    at + w.len()
+}
+
+/// The text a validated string token (quotes included) stands for.
+fn unquote(b: [u8]) -> str fails { Bad } {
+    let text = std.text.from_utf8_slice(b) ?? "\"\""
+    try { std.json.decode<str>(text)? } catch { std.json.Bad { .. } => fail bad("invalid JSON string") }
+}
+
+/// The position after the value that starts at or after `start`, checking all of it.
+fn skip_value(b: [u8], start: u64, depth: u64) -> u64 fails { Bad } {
+    let at = skip_ws(b, start)
+    let c = byte_at(b, at)
+    if c == '"' { return skip_string(b, at)? }
+    if c == '-' || is_digit(c) { return skip_number(b, at)? }
+    if c == 't' { return skip_word(b, at, "true")? }
+    if c == 'f' { return skip_word(b, at, "false")? }
+    if c == 'n' { return skip_word(b, at, "null")? }
+    if c != '{' && c != '[' { fail bad("invalid JSON value") }
+    if depth >= 64 { fail bad("JSON is nested more than 64 levels deep") }
+    let object = c == '{'
+    let close = if object { '}' } else { ']' }
+    let first = skip_ws(b, at + 1)
+    if byte_at(b, first) == close { return first + 1 }
+    let keys: Vec<str> = []
+    loop (next: u64 = first) {
+        let value_at = if object {
+            let key_at = skip_ws(b, next)
+            let key_end = skip_string(b, key_at)?
+            let key = unquote(b[key_at..key_end])?
+            if key == "__proto__" { fail bad("a '__proto__' key is not preserved across JSON") }
+            for seen in keys {
+                if seen == key { fail Bad { message: "duplicate object key '$key'" } }
+            }
+            keys.push(move key)
+            let colon = skip_ws(b, key_end)
+            if byte_at(b, colon) != ':' { fail bad("invalid JSON: expected ':'") }
+            colon + 1
+        } else {
+            next
+        }
+        let after = skip_ws(b, skip_value(b, value_at, depth + 1)?)
+        let sep = byte_at(b, after)
+        if sep == close { break after + 1 }
+        if sep != ',' { fail bad("invalid JSON: expected ',' or the end of the value") }
+        continue(after + 1)
+    }
+}
+
+/// Checks that `b` is exactly one protocol JSON value.
+pub fn validate(b: [u8]) fails { Bad } {
+    let _ = try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => fail bad("the frame is not UTF-8") }
+    let end = skip_value(b, 0, 0)?
+    if skip_ws(b, end) != b.len() { fail bad("invalid JSON: trailing characters") }
+}
+
+/// One member of an object: its decoded key and its value's exact text.
+pub struct Member {
+    pub key: str
+    pub raw: str
+}
+
+/// The members of a validated object, values byte for byte as they were written.
+pub fn members(b: [u8]) -> Vec<Member> fails { Bad } {
+    let open = skip_ws(b, 0)
+    if byte_at(b, open) != '{' { fail bad("expected a JSON object") }
+    let out: Vec<Member> = []
+    let first = skip_ws(b, open + 1)
+    if byte_at(b, first) == '}' { return out }
+    loop (next: u64 = first) {
+        let key_at = skip_ws(b, next)
+        let key_end = skip_string(b, key_at)?
+        let key = unquote(b[key_at..key_end])?
+        let value_at = skip_ws(b, skip_ws(b, key_end) + 1)
+        let value_end = skip_value(b, value_at, 0)?
+        let raw = std.text.from_utf8_slice(b[value_at..value_end]) ?? "null"
+        out.push(Member { key: key, raw: raw })
+        let after = skip_ws(b, value_end)
+        if byte_at(b, after) != ',' { break }
+        continue(after + 1)
+    }
+    out
+}
+
+/// The elements of a validated array, byte for byte as they were written.
+pub fn elements(b: [u8]) -> Vec<str> fails { Bad } {
+    let open = skip_ws(b, 0)
+    if byte_at(b, open) != '[' { fail bad("expected a JSON array") }
+    let out: Vec<str> = []
+    let first = skip_ws(b, open + 1)
+    if byte_at(b, first) == ']' { return out }
+    loop (next: u64 = first) {
+        let value_at = skip_ws(b, next)
+        let value_end = skip_value(b, value_at, 0)?
+        out.push(std.text.from_utf8_slice(b[value_at..value_end]) ?? "null")
+        let after = skip_ws(b, value_end)
+        if byte_at(b, after) != ',' { break }
+        continue(after + 1)
+    }
+    out
+}
+
+/// A string as JSON, escaped the way Tear's codec writes it.
+pub fn quote(text: str) -> str {
+    std.json.encode(text)
+}
+
+/// `raw` if it is one protocol JSON value.
+pub fn checked(raw: str) -> str fails { Bad } {
+    let b = std.bytes.of_str(raw)
+    validate(b.view_of())?
+    raw.clone()
+}

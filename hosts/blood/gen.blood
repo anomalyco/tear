@@ -1,0 +1,210 @@
+namespace tear;
+
+/// A generator as data: Tear reads it and draws the value, so draws replay and shrink.
+pub struct Gen {
+    /// The description's members, without braces.
+    pub body: str
+    /// Only strings and arrays take a length.
+    pub sized: bool
+    pub min: Option<u64>
+    pub max: Option<u64>
+    /// Why this description is unusable; `choices` fails with it.
+    pub error: Option<str>
+}
+
+pub struct Field {
+    pub name: str
+    pub gen: Gen
+}
+
+pub struct Weighted {
+    pub weight: u64
+    pub gen: Gen
+}
+
+fn made(body: str) -> Gen {
+    Gen { body: body.clone(), sized: false, min: .None, max: .None, error: .None }
+}
+
+fn broken(why: str) -> Gen {
+    Gen { body: "\"kind\":\"const\",\"value\":null", sized: false, min: .None, max: .None, error: .Some(why.clone()) }
+}
+
+pub fn Gen.min_len(move g: Gen, len: u64) -> Gen {
+    if !g.sized { return broken("min_len applies to string and array generators") }
+    g.min = .Some(len)
+    g
+}
+
+pub fn Gen.max_len(move g: Gen, len: u64) -> Gen {
+    if !g.sized { return broken("max_len applies to string and array generators") }
+    g.max = .Some(len)
+    g
+}
+
+pub fn Gen.json(g: Gen) -> str fails { Failure } {
+    match g.error {
+        .Some(why) => fail Failure.assert("choices", why),
+        .None => {},
+    }
+    let out = "{"
+    out.push(g.body)
+    match g.min {
+        .Some(n) => { out.push(",\"minLen\":$n") },
+        .None => {},
+    }
+    match g.max {
+        .Some(n) => { out.push(",\"maxLen\":$n") },
+        .None => {},
+    }
+    out.push("}")
+    out
+}
+
+fn usable(g: Gen) -> Option<str> {
+    try {
+        let out: Option<str> = .Some(g.json()?)
+        out
+    } catch { Failure { .. } => .None }
+}
+
+fn list(of: Vec<Gen>, what: str) -> Gen {
+    if of.len() == 0 { return broken("g.$what needs at least one generator") }
+    let body = "\"kind\":\"$what\",\"of\":[".clone()
+    for i in 0..of.len() {
+        if i > 0 { body.push(",") }
+        match usable(of[i]) {
+            .Some(part) => { body.push(part) },
+            .None => return broken("g.$what holds an unusable generator"),
+        }
+    }
+    body.push("]")
+    made(body)
+}
+
+fn single(kind: str, of: Gen) -> Gen {
+    match usable(of) {
+        .Some(part) => made("\"kind\":\"$kind\",\"of\":$part"),
+        .None => broken("g.$kind holds an unusable generator"),
+    }
+}
+
+/// Builds generator descriptions, the same JSON Tear's `g.*` writes.
+@derive(Copy)
+pub struct g {}
+
+pub fn g.constant<T: std.Json>(value: T) -> Gen {
+    let v = std.json.encode(value)
+    made("\"kind\":\"const\",\"value\":$v")
+}
+
+pub fn g.boolean() -> Gen {
+    made("\"kind\":\"bool\"")
+}
+
+pub fn g.int(min: i64, max: i64) -> Gen {
+    if min > max { return broken("g.int: min $min is past max $max") }
+    made("\"kind\":\"int\",\"min\":$min,\"max\":$max")
+}
+
+/// `charset` is unicode, ascii, ascii_printable or alphanumeric; empty leaves it to Tear.
+pub fn g.string(charset: str) -> Gen {
+    if charset == "" {
+        let out = made("\"kind\":\"string\"")
+        out.sized = true
+        return out
+    }
+    if charset != "unicode" && charset != "ascii" && charset != "ascii_printable" && charset != "alphanumeric" {
+        return broken("g.string: unknown charset $charset")
+    }
+    let out = made("\"kind\":\"string\",\"charset\":\"$charset\"")
+    out.sized = true
+    out
+}
+
+pub fn g.element<T: std.Json>(values: Vec<T>) -> Gen {
+    if values.len() == 0 { return broken("g.element needs at least one value") }
+    let v = std.json.encode(values)
+    made("\"kind\":\"element\",\"values\":$v")
+}
+
+pub fn g.one_of(of: Vec<Gen>) -> Gen {
+    list(of, "oneOf")
+}
+
+pub fn g.tuple(of: Vec<Gen>) -> Gen {
+    list(of, "tuple")
+}
+
+pub fn g.frequency(of: Vec<Weighted>) -> Gen {
+    if of.len() == 0 { return broken("g.frequency needs at least one generator") }
+    let body = "\"kind\":\"frequency\",\"of\":["
+    for i in 0..of.len() {
+        let weight = of[i].weight
+        if weight < 1 { return broken("g.frequency: each weight must be at least 1") }
+        if i > 0 { body.push(",") }
+        match usable(of[i].gen) {
+            .Some(part) => { body.push("{\"weight\":$weight,\"gen\":$part}") },
+            .None => return broken("g.frequency holds an unusable generator"),
+        }
+    }
+    body.push("]")
+    made(body)
+}
+
+pub fn g.option(of: Gen) -> Gen {
+    single("option", of)
+}
+
+pub fn g.array(of: Gen) -> Gen {
+    let out = single("array", of)
+    out.sized = out.error.is_none()
+    out
+}
+
+fn is_index_key(key: str) -> bool {
+    try {
+        let n = std.num.parse_u64(key)?
+        "$n" == key && n < 4294967295
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => false
+    }
+}
+
+/// An object drawn field by field.
+pub fn g.object(fields: Vec<Field>) -> Gen {
+    if fields.len() == 0 { return broken("g.object needs at least one field") }
+    let body = "\"kind\":\"object\",\"fields\":{"
+    let order = "["
+    let numbered = false
+    for i in 0..fields.len() {
+        let name = fields[i].name.clone()
+        for j in 0..i {
+            if fields[j].name == name { return broken("g.object: field $name is given twice") }
+        }
+        if is_index_key(name) { numbered = true }
+        if i > 0 {
+            body.push(",")
+            order.push(",")
+        }
+        body.push(quote(name))
+        body.push(":")
+        order.push(quote(name))
+        match usable(fields[i].gen) {
+            .Some(part) => { body.push(part) },
+            .None => return broken("g.object: field $name is unusable"),
+        }
+    }
+    body.push("}")
+    if numbered {
+        order.push("]")
+        body.push(",\"order\":")
+        body.push(order)
+    }
+    made(body)
+}
+
+/// A named field of `g.object`.
+pub fn field(name: str, gen: Gen) -> Field {
+    Field { name: name.clone(), gen: gen.clone() }
+}

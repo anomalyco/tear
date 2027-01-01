@@ -95,7 +95,7 @@ A process-host test's `act` records sends, service replies and environment chang
 
 All of a test's hosts are local or all are process hosts. Mixing them is refused with a clear error.
 
-A host written with another language's helper is a process host too: a Rust crate serving a `tear_host::Test`, a Swift `TearHostApp`, or a Kotlin `TearHostApp`. tear starts it like the four kinds when it can — `tear test <crate>`, `--host '<command>'`, or the language's own binary — or, with `tear test <file> --listen <PATH|HOST:PORT>`, waits for a host started elsewhere to dial in. The last form is the only one available on a phone, where the platform owns the process.
+A host written with another language's helper is a process host too: a Rust crate serving a `tear_host::Test`, a Swift `TearHostApp`, a Kotlin `TearHostApp`, or a Blood `tear.Test` layer (a smaller helper: see [`hosts/blood`](https://github.com/anomalyco/tear/tree/dev/hosts/blood)). tear starts it like the four kinds when it can — `tear test <crate>`, `--host '<command>'`, or the language's own binary — or, with `tear test <file> --listen <PATH|HOST:PORT>`, waits for a host started elsewhere to dial in. The last form is the only one available on a phone, where the platform owns the process.
 
 ## Capabilities at a glance
 

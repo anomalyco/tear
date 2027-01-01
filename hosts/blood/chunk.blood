@@ -1,0 +1,139 @@
+namespace tear;
+
+/// Frames over 1 MiB travel as base64 chunk lines.
+@derive(Copy)
+pub struct Limits {
+    pub max_frame: u64
+    pub max_total: u64
+}
+
+pub fn Limits.standard() -> Limits {
+    Limits { max_frame: 1048576, max_total: 67108864 }
+}
+
+/// Splits an encoded frame (newline included) into lines no longer than `max_frame`.
+pub fn split(frame: [u8], id: u64, limits: Limits) -> Vec<str> requires limits.max_frame > 132 {
+    let out: Vec<str> = []
+    if frame.len() <= limits.max_frame {
+        out.push(std.text.from_utf8_slice(frame) ?? "")
+        return out
+    }
+    let per = ((limits.max_frame - 128) / 4) * 3
+    let total = (frame.len() + per - 1) / per
+    for seq in 0..total {
+        let start = seq * per
+        let end = if start + per < frame.len() { start + per } else { frame.len() }
+        let encoded = std.enc.base64_str(frame[start..end], std.enc.Base64.Standard {})
+        out.push("{\"v\":4,\"chunk\":{\"id\":\"$id\",\"seq\":$seq,\"total\":$total,\"data\":\"$encoded\"}}\n")
+    }
+    out
+}
+
+struct Stream {
+    id: u64
+    total: u64
+    received: u64
+    parts: Vec<Option<str>>
+}
+
+/// Puts chunked frames back together. Ordinary lines pass straight through.
+pub struct Reassembler {
+    streams: Vec<Stream>
+    pub bytes: u64
+}
+
+pub fn Reassembler.new() -> Reassembler {
+    Reassembler { streams: [], bytes: 0 }
+}
+
+fn chunk_bad(message: str) -> Bad {
+    Bad { message: "chunk: $message" }
+}
+
+/// Feeds one line; returns the whole frame once it is complete.
+pub fn Reassembler.push(mut r: Reassembler, line: [u8], limits: Limits) -> Option<str> fails { Bad } {
+    if line.len() > limits.max_frame { fail chunk_bad("a line is over the frame limit") }
+    let text = std.text.from_utf8_slice(line) ?? ""
+    // A line that isn't protocol JSON is no chunk: `decode_request` refuses it, naming its id.
+    try { validate(line)? } catch { Bad { .. } => return .Some(text) }
+    let top = members(line)?
+    if top.len() != 2 || !has_keys(top, "v", "chunk") { return .Some(text) }
+    if value_of(top, "v") != "4" { fail chunk_bad("unsupported protocol version") }
+    let body = std.bytes.of_str(value_of(top, "chunk"))
+    let c = members(body.view_of())?
+    if c.len() != 4 { fail chunk_bad("expected id, seq, total and data") }
+    let id = chunk_number(c, "id", true)?
+    let seq = chunk_number(c, "seq", false)?
+    let total = chunk_number(c, "total", false)?
+    if total < 1 || total > 4096 { fail chunk_bad("'total' is out of range") }
+    if seq >= total { fail chunk_bad("seq $seq is out of range for total $total") }
+    let data = unquote_of(value_of(c, "data"))?
+    let encoded = std.bytes.of_str(data)
+    let decoded = try {
+        std.enc.base64_decode_vec(encoded.view_of(), std.enc.Base64.Standard {})?
+    } catch { std.Malformed { .. } => fail chunk_bad("invalid base64 payload") }
+    if total > 1 && decoded.len() == 0 { fail chunk_bad("empty payload in a multi-chunk frame") }
+    r.bytes += decoded.len()
+    if r.bytes > limits.max_total { fail chunk_bad("the frame is over the reassembly limit") }
+    let found = loop (i: u64 = 0) {
+        if i == r.streams.len() { break Option<u64>.None }
+        if r.streams[i].id == id { break .Some(i) }
+        continue(i + 1)
+    }
+    let index = match found {
+        .Some(i) => i,
+        .None => {
+            if r.streams.len() >= 16 { fail chunk_bad("too many frames in flight") }
+            let parts: Vec<Option<str>> = []
+            for i in 0..total { parts.push(.None) }
+            r.streams.push(Stream { id: id, total: total, received: 0, parts: parts })
+            r.streams.len() - 1
+        },
+    }
+    if r.streams[index].total != total { fail chunk_bad("'total' changed mid-frame") }
+    if r.streams[index].parts[seq].is_some() { fail chunk_bad("duplicate seq $seq") }
+    // A chunk may cut a UTF-8 character in two, so parts stay base64 until the frame is whole.
+    r.streams[index].parts[seq] = .Some(data)
+    r.streams[index].received += 1
+    if r.streams[index].received < total { return .None }
+    let done = try { r.streams.remove(index)? } catch { std.NotFound { .. } => fail chunk_bad("the frame went missing") }
+    let bytes: Vec<u8> = []
+    for part in done.parts {
+        let p = std.bytes.of_str(part.clone() ?? "")
+        let d = try {
+            std.enc.base64_decode_vec(p.view_of(), std.enc.Base64.Standard {})?
+        } catch { std.Malformed { .. } => fail chunk_bad("invalid base64 payload") }
+        for x in d { bytes.push(x) }
+    }
+    r.bytes -= bytes.len()
+    let whole = try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => fail chunk_bad("the frame is not UTF-8") }
+    .Some(whole)
+}
+
+/// Fails if the input ended part way through a chunked frame.
+pub fn Reassembler.finish(r: Reassembler) fails { Bad } {
+    if r.streams.len() > 0 { fail chunk_bad("the channel closed in the middle of a chunked frame") }
+}
+
+fn has_keys(fields: Vec<Member>, a: str, b: str) -> bool {
+    value_of(fields, a) != "" && value_of(fields, b) != ""
+}
+
+fn value_of(fields: Vec<Member>, name: str) -> str {
+    for f in fields {
+        if f.key == name { return f.raw.clone() }
+    }
+    ""
+}
+
+fn unquote_of(raw: str) -> str fails { Bad } {
+    try { std.json.decode<str>(raw)? } catch { std.json.Bad { .. } => fail chunk_bad("expected a string") }
+}
+
+fn chunk_number(fields: Vec<Member>, name: str, quoted: bool) -> u64 fails { Bad } {
+    let raw = value_of(fields, name)
+    let text = if quoted { unquote_of(raw)? } else { raw }
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail chunk_bad("'$name' is not an unsigned integer")
+    }
+}

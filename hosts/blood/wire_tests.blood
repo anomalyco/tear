@@ -1,0 +1,168 @@
+namespace tear;
+
+/// What `decode_request` makes of a line, as a short label.
+fn reads_as(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    try {
+        let frame = decode_request(b.view_of())?
+        match frame.request {
+            .Describe => "describe",
+            .Open { .. } => "open",
+            .Act { action, calls, .. } => if calls == 1 { "act $action" } else { "act $action calls $calls" },
+            .Settle { .. } => "settle",
+            .Turn { .. } => "turn",
+            .Choices { .. } => "choices",
+            .Check { .. } => "check",
+            .Reply { .. } => "reply",
+            .Close => "close",
+            .Refused { message } => "refused: $message",
+        }
+    } catch {
+        Malformed { id, message } => {
+            match id {
+                .Some(n) => "error[$n]: $message",
+                .None => "error: $message",
+            }
+        }
+    }
+}
+
+/// Whether `text` is rejected, and for that reason.
+fn rejected(text: str, why: str) -> bool {
+    let out = reads_as(text)
+    out.starts_with("error") && out.contains(why)
+}
+
+/// A complete, good `open` with one part swapped.
+fn open_with(old: str, new: str) -> str {
+    let good = "{\"v\":4,\"id\":1,\"op\":\"open\",\"seed\":\"1\",\"nowNs\":\"1\",\"nodes\":[\"app\"],\"urls\":{},\"dataDir\":\"\",\"bug\":null,\"restart\":false}"
+    std.text.replace(good, old, new)
+}
+
+fn act_with(schedules: str) -> str {
+    "{\"v\":4,\"id\":1,\"op\":\"act\",\"node\":\"app\",\"nowNs\":\"1\",\"action\":{},\"schedules\":$schedules}"
+}
+
+// The golden frames of tear-protocol's tests/v4.rs that a local host writes or reads.
+
+test "golden: a passed check with state" {
+    let r = Reply.quiet(1)
+    r.state = .Some("{\"committed\":0}")
+    assert encode(r) == "{\"v\":4,\"id\":1,\"ok\":true,\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[],\"forced\":0},\"runtime\":{\"decisions\":[],\"forced\":0}},\"nodes\":[],\"state\":{\"committed\":0}}\n"
+}
+
+test "golden: a failed check carries the failure and the state" {
+    let failure = Failure.mismatch("busy-agrees", false, true)
+    let r = Reply.quiet(2)
+    let message = failure.describe()
+    r.outcome = Outcome.Failed { kind: "assert", message: message, failure: .Some(move failure) }
+    r.state = .Some("{\"committed\":0}")
+    assert encode(r) == "{\"v\":4,\"id\":2,\"ok\":false,\"error\":{\"kind\":\"assert\",\"message\":\"busy-agrees: true != false\",\"failure\":{\"name\":\"busy-agrees\",\"message\":\"true != false\",\"expected\":false,\"observed\":true}},\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[],\"forced\":0},\"runtime\":{\"decisions\":[],\"forced\":0}},\"nodes\":[],\"state\":{\"committed\":0}}\n"
+}
+
+test "golden: an act with a database schedule is read, the schedule ignored" {
+    assert reads_as("{\"v\":4,\"id\":3,\"op\":\"act\",\"node\":\"app\",\"nowNs\":\"5\",\"action\":null,\"schedules\":{\"db\":{\"strategy\":\"pct\",\"seed\":\"9\",\"points\":8}}}\n") == "act null"
+}
+
+test "the action reaches the test byte for byte" {
+    assert reads_as("{\"v\":4,\"id\":5,\"op\":\"act\",\"node\":\"app\",\"nowNs\":\"1\",\"action\":{\"D\": {\"n\":1.50}},\"schedules\":{}}") == "act {\"D\": {\"n\":1.50}}"
+}
+
+test "every request Tear sends a single host is read" {
+    assert reads_as("{\"v\":4,\"id\":1,\"op\":\"describe\"}") == "describe"
+    assert reads_as("{\"v\":4,\"id\":1,\"op\":\"open\",\"seed\":\"18446744073709551615\",\"nowNs\":\"1\",\"nodes\":[\"app\"],\"urls\":{},\"dataDir\":\"/tmp/x\",\"test\":\"t\",\"bug\":null,\"restart\":false}") == "open"
+    assert reads_as("{\"v\":4,\"id\":2,\"op\":\"settle\",\"node\":\"app\",\"nowNs\":\"1\"}") == "settle"
+    assert reads_as("{\"v\":4,\"id\":3,\"op\":\"check\",\"nowNs\":\"1\",\"calls\":[]}") == "check"
+    assert reads_as("{\"v\":4,\"id\":4,\"op\":\"choices\",\"nowNs\":\"1\",\"calls\":[]}") == "choices"
+    assert reads_as("{\"v\":4,\"id\":6,\"op\":\"turn\",\"node\":\"app\",\"nowNs\":\"1\",\"timers\":true,\"schedules\":{}}") == "turn"
+    assert reads_as("{\"v\":4,\"id\":6,\"op\":\"reply\",\"node\":\"app\",\"nowNs\":\"1\",\"calls\":[]}") == "reply"
+    assert reads_as("{\"v\":4,\"id\":7,\"op\":\"close\"}") == "close"
+}
+
+test "what this host lacks is refused by name" {
+    assert reads_as("{\"v\":4,\"id\":1,\"op\":\"evict\",\"node\":\"app\",\"nowNs\":\"1\"}") == "refused: eviction (op 'evict') is not supported by the Blood host"
+    assert reads_as("{\"v\":4,\"id\":1,\"op\":\"turn\",\"node\":\"app\",\"nowNs\":\"1\",\"deliver\":{},\"schedules\":{}}").contains("turn with 'deliver'")
+    assert reads_as("{\"v\":4,\"id\":1,\"op\":\"check\",\"nowNs\":\"1\",\"calls\":[{}]}").contains("stand-in service")
+    assert reads_as("{\"v\":4,\"id\":1,\"op\":\"open\",\"seed\":\"1\",\"nowNs\":\"1\",\"nodes\":[\"a\",\"b\"],\"urls\":{},\"dataDir\":\"\",\"bug\":null,\"restart\":false}").contains("several hosts")
+    assert reads_as("{\"v\":4,\"id\":1,\"op\":\"open\",\"seed\":\"1\",\"nowNs\":\"1\",\"nodes\":[\"a\"],\"urls\":{\"llm\":\"x\"},\"dataDir\":\"\",\"bug\":null,\"restart\":false}").contains("stand-in services")
+    assert reads_as("{\"v\":4,\"id\":1,\"op\":\"act\",\"world\":{},\"actions\":[]}").contains("drivers are not supported")
+}
+
+test "tear's rejection cases are rejected, each for its own fault" {
+    assert reads_as(open_with("", "")) == "open"
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"describe\",\"seed\":\"1\"}", "unknown field 'seed'")
+    assert rejected(open_with("\"seed\":\"1\"", "\"seed\":1"), "expected a string, got 1")
+    assert rejected(open_with("\"bug\":null", "\"bug\":\"\""), "'bug' must not be empty")
+    assert rejected(open_with(",\"nowNs\":\"1\"", ""), "missing field 'nowNs'")
+    assert rejected(open_with("[\"app\"]", "[\"app\",\"app\"]"), "'nodes' has duplicates")
+    assert rejected(open_with("\"urls\":{}", "\"urls\":{\"a\":1}"), "expected a string, got 1")
+    assert rejected(open_with("\"restart\":false", "\"restart\":false,\"sharedDir\":7"), "expected a string, got 7")
+    assert rejected(open_with("\"restart\":false", "\"restart\":false,\"recordDir\":null"), "expected a string, got null")
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"choices\",\"nowNs\":\"1\"}", "missing field 'calls'")
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"choices\",\"world\":null}", "drivers are not supported")
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"settle\",\"node\":\"app\",\"nowNs\":123}", "expected a string, got 123")
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"settle\",\"node\":\"app\",\"nowNs\":\"01\"}", "not a canonical")
+    assert rejected("{\"v\":3,\"id\":1,\"op\":\"close\"}", "unsupported protocol version")
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"teleport\"}", "unknown op")
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"close\",\"pad\":\"x\"}", "unknown field 'pad'")
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"close\",\"node nowNs\":\"x\"}", "unknown field 'node nowNs'")
+    assert rejected("{\"v\":4,\"id\":1,\"op\":\"turn\",\"node\":\"app\",\"nowNs\":\"1\",\"timers\":false,\"schedules\":{}}", "'timers' must be true")
+}
+
+test "ids past 2^53 - 1 are rejected" {
+    assert reads_as("{\"v\":4,\"id\":9007199254740991,\"op\":\"close\"}") == "close"
+    assert reads_as("{\"v\":4,\"id\":9007199254740992,\"op\":\"close\"}") == "error: id 9007199254740992 is past 2^53 - 1"
+}
+
+test "junk inside a schedule is rejected" {
+    assert reads_as(act_with("{\"runtime\":{\"strategy\":\"random\",\"seed\":\"7\"},\"db\":null,\"platform\":{\"replay\":[{\"at\":0,\"pick\":1}]}}")) == "act {}"
+    assert rejected(act_with("{\"runtime\":{\"strategy\":\"random\",\"seed\":7}}"), "expected a string, got 7")
+    assert rejected(act_with("{\"runtime\":{\"strategy\":\"random\",\"seed\":\"007\"}}"), "not a canonical")
+    assert rejected(act_with("{\"runtime\":{\"strategy\":\"random\",\"seed\":\"7\",\"junk\":1}}"), "unknown field 'junk'")
+    assert rejected(act_with("{\"runtime\":{\"strategy\":\"lucky\",\"seed\":\"7\"}}"), "unknown strategy")
+    assert rejected(act_with("{\"runtime\":{}}"), "missing field 'strategy'")
+    assert rejected(act_with("{\"runtime\":{\"strategy\":\"pct\",\"seed\":\"7\",\"depth\":0}}"), "'depth' must be from 1")
+    assert rejected(act_with("{\"runtime\":{\"replay\":[{\"at\":0,\"pick\":1,\"x\":2}]}}"), "unknown field 'x'")
+    assert rejected(act_with("{\"disk\":null}"), "unknown schedule stream")
+}
+
+test "a line that isn't protocol JSON is answered by its id when that is readable" {
+    assert rejected("{\"v\":4,\"id\":7,\"op\":\"close\",\"op\":\"close\"}", "error[7]: duplicate object key 'op'")
+    assert rejected("{\"v\":4,\"id\":7,", "error: ")
+    let line = std.bytes.of_str("{\"v\":4,\"id\":7,\"op\":\"close\",\"op\":\"close\"}\n")
+    let r = Reassembler.new()
+    let passed = try { r.push(line.view_of(), Limits.standard())? ?? "" } catch { Bad { message } => message }
+    assert passed.ends_with("\"op\":\"close\"}\n")
+}
+
+test "golden: a describe result, as the host writes it" {
+    let info = Info { id: "a", description: "", max_steps: 3, bug: .None, host: "client" }
+    let r = result(3, describe_json(info))
+    assert encode(r) == "{\"v\":4,\"id\":3,\"ok\":true,\"result\":{\"tests\":[{\"id\":\"a\",\"maxSteps\":3,\"hosts\":[\"client\"]}]},\"idle\":true,\"out\":[],\"nextTimerNs\":null,\"timers\":{},\"events\":[],\"done\":[],\"decisions\":{\"platform\":{\"decisions\":[],\"forced\":0},\"runtime\":{\"decisions\":[],\"forced\":0}},\"nodes\":[]}\n"
+}
+
+test "golden: a choices result with a generator" {
+    let raw = try { choices_json([Choice.generated("note", g.string(""))])? } catch { Failure { message, .. } => message }
+    assert raw == "{\"choices\":[{\"name\":\"note\",\"gen\":{\"kind\":\"string\"}}]}"
+    assert encode(result(4, raw)).starts_with("{\"v\":4,\"id\":4,\"ok\":true,\"result\":{\"choices\":")
+}
+
+test "invalid state never replaces a failure" {
+    let failed = with_state(asserted(1, Failure.assert("stock", "short")), .Some("{"))
+    assert encode(failed).contains("\"kind\":\"assert\"") && encode(failed).contains("\"name\":\"stock\"")
+    assert !encode(failed).contains("\"state\"")
+    let passed = with_state(Reply.quiet(1), .Some("{"))
+    assert encode(passed).contains("\"kind\":\"defect\"")
+}
+
+test "a round's size is the runtime schedule's calls" {
+    assert reads_as(act_with("{\"runtime\":{\"replay\":[],\"calls\":2},\"db\":{\"replay\":[],\"calls\":2}}")) == "act {} calls 2"
+    assert reads_as(act_with("{\"runtime\":{\"strategy\":\"random\",\"seed\":\"7\",\"calls\":3}}")) == "act {} calls 3"
+    assert reads_as(act_with("{\"db\":{\"replay\":[],\"calls\":2}}")) == "act {}"
+    assert rejected(act_with("{\"runtime\":{\"replay\":[],\"calls\":0}}"), "'calls' must be from 1")
+}
+
+test "golden: a describe result of a test with concurrency" {
+    let info = Info { id: "a", description: "", max_steps: 3, bug: .None, host: "client", concurrency: .Some(2) }
+    assert describe_json(info) == "{\"tests\":[{\"id\":\"a\",\"maxSteps\":3,\"hosts\":[\"client\"],\"concurrency\":2}]}"
+}

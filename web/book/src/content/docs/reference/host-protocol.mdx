@@ -23,6 +23,7 @@ This page is the full specification. You only need it to write a host without on
 | TypeScript | `serveTests` and `host()` from `@anomaly/tear/host`; `js()`, `effectHost()`, `browser()`, `cloudflare()` process hosts | `hosts/typescript`, `hosts/browser`, `hosts/cloudflare` |
 | Swift | `serveTests` from `TearHost`, with a `TearHostApp` and a `TearTest`; `connectAndServe` for a host embedded in a simulator or device app | `hosts/swift` |
 | Kotlin | `serveTests` from `tear-host`, with a `TearHostApp` and a `TearTest`; `connectAndServe` for a host in an instrumented Android test | `hosts/kotlin` |
+| Blood | `tear.serve` with a `tear.Test` layer; one test and one app, no commands or stand-in services | `hosts/blood` |
 
 The frame types and strict codecs are `tear_protocol::wire` and `tear_protocol::driver` in `crates/tear-protocol` on tear's side, `hosts/typescript/src/system/protocol.ts` on the TypeScript side, `Protocol.swift` on the Swift side, and `hosts/kotlin/tear-host/src/main/kotlin/dev/tear/host/wire/` on the Kotlin side. Cross-language tests hold them to the same bytes: the Kotlin helper's golden frames are copied from `crates/tear-protocol/tests/v4.rs`, so a frame it writes is the frame Rust writes.
 

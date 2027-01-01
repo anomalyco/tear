@@ -1,0 +1,146 @@
+namespace ledger;
+
+/// The balance the successful replies add up to.
+@derive(std.Json, Copy)
+pub struct Oracle {
+    pub balance: i64
+}
+
+fn nothing() -> Oracle {
+    Oracle { balance: 0 }
+}
+
+/// Applies an action sent as JSON and returns the reply as JSON.
+fn answer(app: std.sync.Mutex<Ledger>, action: str) -> str needs { std.sys.Clock } fails { tear.Failure } {
+    let action: Action = tear.decode(action)?
+    std.json.encode(apply(app, action))
+}
+
+/// Records what the app emitted, once no action is running.
+fn emit(mut w: tear.World, app: std.sync.Mutex<Ledger>) fails { tear.Failure } {
+    let emitted: Vec<Emitted> = []
+    app.with({ mut l => {
+        for e in l.events { emitted.push(Emitted { name: e.name.clone(), data: e.data.clone() }) }
+        l.events.clear()
+    } })
+    for e in emitted { w.emit_raw(e.name, e.data)? }
+}
+
+fn amount_of(action: str) -> tear.Gen {
+    tear.g.object([tear.field(action, tear.g.object([tear.field("n", tear.g.int(1, 50))]))])
+}
+
+fn offered(balance: i64) -> Vec<tear.Choice> {
+    let out: Vec<tear.Choice> = [tear.Choice.generated("deposit", amount_of("Deposit")).weight(2)]
+    if balance > 0 {
+        let n = if balance > 50 { 50u32 } else { balance.to_u32() }
+        out.push(tear.Choice.exact(Action.Withdraw { n: n }).weight(2))
+        out.push(tear.Choice.generated("withdraw", amount_of("Withdraw")))
+    }
+    out
+}
+
+/// Adds a successful reply to the oracle. Only a lone withdrawal's reply is judged: the other
+/// action of a round may rightly change the balance first.
+fn judge(mut oracle: Oracle, action: Action, reply: Answer, alone: bool) fails { tear.Failure } {
+    let before = oracle.balance
+    match action {
+        .Deposit { n } => {
+            match reply {
+                .Ok { .. } => { oracle.balance += n.to_i64() },
+                .Insufficient { .. } => {},
+            }
+        },
+        .Withdraw { n } => {
+            let n = n.to_i64()
+            match reply {
+                .Ok { .. } => {
+                    if alone && n > before { fail tear.Failure.mismatch("reply", Answer.Insufficient { balance: before }, reply) }
+                    oracle.balance -= n
+                },
+                .Insufficient { .. } => {
+                    if alone && n <= before { fail tear.Failure.mismatch("reply", Answer.Ok { balance: before - n }, reply) }
+                },
+            }
+        },
+    }
+}
+
+fn invariants(snapshot: Snapshot, balance: i64, overdrawn: bool) fails { tear.Failure } {
+    tear.expect_eq("balance-agrees", snapshot.balance, balance)?
+    tear.expect_eq("audit-agrees", snapshot.auditTotal, snapshot.balance)?
+    if snapshot.balance < 0 { fail tear.Failure.assert("balance-nonnegative", "the balance is below zero") }
+    if overdrawn { fail tear.Failure.assert("no-overdrawn", "a withdrawal emitted an overdrawn event") }
+}
+
+/// The test. The layer's `app` and `oracle` are the state of one trial, reset by `open`.
+layer LedgerTest: tear.Test needs { std.tasks.Tasks, std.sys.Clock } {
+    let app: std.sync.Mutex<Ledger> = std.sync.Mutex.new<Ledger>(Ledger.new(""))
+    let oracle: std.sync.Mutex<Oracle> = std.sync.Mutex.new<Oracle>(nothing())
+
+    fn info() -> tear.Info {
+        tear.Info {
+            id: "ledger-blood",
+            description: "a ledger app, deposited and withdrawn in concurrent rounds",
+            max_steps: 10,
+            bug: .Some("race"),
+            host: "ledger",
+            concurrency: .Some(2),
+        }
+    }
+
+    fn open(ctx: tear.Ctx) fails { tear.Failure } {
+        let bug = ctx.bug ?? ""
+        app.with({ mut l => { l = Ledger.new(bug) } })
+        oracle.with({ mut o => { o = nothing() } })
+    }
+
+    fn choices() -> Vec<tear.Choice> fails { tear.Failure } {
+        offered(app.with({ mut l => l.balance }))
+    }
+
+    fn act(mut w: tear.World, action: str) -> str fails { tear.Failure } {
+        let reply = answer(app, action)?
+        emit(mut w, app)?
+        reply
+    }
+
+    fn round(mut w: tear.World, actions: Vec<str>) -> Vec<str> fails { tear.Failure } {
+        let replies = tear.parallel_round(actions, { a => try { answer(app, a)? } })?
+        emit(mut w, app)?
+        replies
+    }
+
+    fn reply(mut w: tear.World, action: str, reply: str) fails { tear.Failure } {
+        let action: Action = tear.decode(action)?
+        let reply: Answer = tear.decode(reply)?
+        let alone = w.acts == 1
+        oracle.with({ mut o => { judge(mut o, action, reply, alone)? } })
+    }
+
+    fn check(w: tear.World) fails { tear.Failure } {
+        let overdrawn = w.has_event("overdrawn")
+        let snapshot = app.with({ mut l => l.snapshot() })
+        let balance = oracle.with({ mut o => o.balance })
+        invariants(snapshot, balance, overdrawn)?
+    }
+
+    fn snapshot() -> str fails { tear.Failure } {
+        let now = app.with({ mut l => l.snapshot() })
+        std.json.encode(now)
+    }
+
+    fn state() -> Option<str> {
+        let balance = oracle.with({ mut o => o.balance })
+        .Some(std.json.encode(Oracle { balance: balance }))
+    }
+}
+
+fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Clock, std.os.Libc } {
+    // Stdout is the app's, not Tear's channel: printing here must not disturb a run.
+    if std.sys.Env.var_non_empty("LEDGER_CHATTY").is_some() {
+        let line = std.bytes.of_str("ledger: printed to stdout\n")
+        try { std.sys.Stdio.write_out(line.view_of())? } catch { std.sys.IoError { .. } => {} }
+    }
+    provide { tear.Sys, std.tasks.PoolTasks, LedgerTest } { tear.serve() }
+}

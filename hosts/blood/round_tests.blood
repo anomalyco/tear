@@ -1,0 +1,103 @@
+namespace tear;
+
+fn declaring(concurrency: Option<u64>) -> Info {
+    Info { id: "a", description: "", max_steps: 3, bug: .None, host: "app", concurrency: concurrency }
+}
+
+test "a round is taken only when declared, and never above the declared number" {
+    let none: Option<u64> = .None
+    assert round_refusal(declaring(none), 1).is_none()
+    assert (round_refusal(declaring(none), 2) ?? "") == "host doesn't support concurrent rounds"
+    assert round_refusal(declaring(.Some(2)), 2).is_none()
+    assert (round_refusal(declaring(.Some(2)), 3) ?? "") == "a round of 3 acts exceeds test \"a\"'s concurrency: 2"
+}
+
+test "a partial round is refused and dropped" {
+    let world = World { seed: 1, bug: .None, step: 0, now_ns: 1, acts: 0, events: [], reported: 0 }
+    let s = Session { node: "app", host: "app", step: 0, step_open: false, now_ns: 1, world: world, pending: [], round: [Queued { id: 1, action: "1" }], round_size: 2 }
+    assert (incomplete_round(mut s, "check") ?? "") == "a round of 2 acts got only 1 before check"
+    assert incomplete_round(mut s, "check").is_none()
+}
+
+/// A test whose round fails, or answers only once, depending on the first action.
+layer Broken: Test {
+    fn info() -> Info { declaring(.Some(2)) }
+    fn open(ctx: Ctx) fails { Failure } {}
+    fn choices() -> Vec<Choice> fails { Failure } { [] }
+    fn act(mut w: World, action: str) -> str fails { Failure } { action.clone() }
+    fn round(mut w: World, actions: Vec<str>) -> Vec<str> fails { Failure } {
+        if actions[0] == "0" { fail Failure.assert("boom", "the round failed") }
+        ["1"]
+    }
+}
+
+/// The reply lines to a round of two acts, ids 1 and 2.
+fn answered(first: str) -> Vec<str> needs { Test } {
+    let world = World { seed: 1, bug: .None, step: 0, now_ns: 1, acts: 0, events: [], reported: 0 }
+    let s = Session { node: "app", host: "app", step: 0, step_open: false, now_ns: 1, world: world, pending: [], round: [Queued { id: 1, action: first.clone() }, Queued { id: 2, action: "2" }], round_size: 2 }
+    let lines: Vec<str> = []
+    for r in perform_round(mut s) { lines.push(encode(r.clone())) }
+    lines
+}
+
+test "a round's failure, or a wrong number of replies, is every act's" {
+    provide { Broken } {
+        let failed = answered("0")
+        assert failed.len() == 2
+        assert failed[0].contains("\"id\":1") && failed[0].contains("\"name\":\"boom\"")
+        assert failed[1].contains("\"id\":2") && failed[1].contains("\"name\":\"boom\"")
+        let short = answered("1")
+        assert short.len() == 2
+        assert short[0].contains("the round returned 1 replies for 2 actions")
+        assert short[1].contains("\"id\":2") && short[1].contains("\"kind\":\"defect\"")
+    }
+}
+
+/// Writes its own line to the channel as it closes, so a test can see what came first.
+layer Closing(out: i32): Test needs { std.os.Libc } {
+    fn info() -> Info { declaring(.Some(2)) }
+    fn open(ctx: Ctx) fails { Failure } {}
+    fn choices() -> Vec<Choice> fails { Failure } { [] }
+    fn act(mut w: World, action: str) -> str fails { Failure } { action.clone() }
+    fn close() {
+        let line = std.bytes.of_str("closed\n")
+        try { std.os.write_raw_all(out, line.view_of())? } catch { std.os.Errno { .. } => {} }
+    }
+}
+
+/// What the host writes back for `requests`, read from a file under `dir` as if from Tear.
+fn exchange(dir: str, requests: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let asked = std.path.join(dir, "asked")
+        let answers = std.path.join(dir, "answers")
+        std.sys.write_text(asked, requests)?
+        let input = std.os.into_raw(std.sys.Fs.open(asked, std.sys.OpenHow.Read {})?)
+        let output = std.os.into_raw(std.sys.Fs.open(answers, std.sys.OpenHow.ReadWriteCreate {})?)
+        let conn = Conn { input: input, output: output, buf: [], at: 0, streams: Reassembler.new() }
+        provide { Closing(output) } { serve_on(mut conn)? }
+        std.sys.Fs.read_text(answers)?
+    } catch { _ => "could not serve" }
+}
+
+fn served(requests: str) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    try {
+        let dir = std.r#test.TempDir.with_prefix("tear-host")?
+        let out = exchange(dir.path(), requests)
+        std.r#test.TempDir.close(move dir)?
+        out
+    } catch { std.sys.IoError { .. } => "no temporary directory" }
+}
+
+test "a close that interrupts a round ends the trial before it is answered" {
+    let open = "{\"v\":4,\"id\":1,\"op\":\"open\",\"seed\":\"1\",\"nowNs\":\"1\",\"nodes\":[\"app\"],\"urls\":{},\"dataDir\":\"\",\"bug\":null,\"restart\":false}\n"
+    let act = "{\"v\":4,\"id\":2,\"op\":\"act\",\"node\":\"app\",\"nowNs\":\"1\",\"action\":1,\"schedules\":{\"runtime\":{\"replay\":[],\"calls\":2}}}\n"
+    let close = "{\"v\":4,\"id\":3,\"op\":\"close\"}\n"
+    provide { std.sys.Host, std.os.Libc } {
+        let lines = served("$open$act$close").lines()
+        assert lines.len() == 3
+        assert lines[0].contains("\"id\":1,\"ok\":true")
+        // The act is never answered: as tear_host, the host drops it.
+        assert lines[1] == "closed"
+        assert lines[2].contains("\"id\":3,\"ok\":false") && lines[2].contains("got only 1 before close")
+    }
+}
