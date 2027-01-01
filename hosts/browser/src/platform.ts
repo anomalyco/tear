@@ -155,6 +155,13 @@ const ACT_STILL_MS = 1_500;
 const ACT_TIMEOUT_MS = 30_000;
 const REPORT_TIMEOUT_MS = 10_000;
 const CALL_TIMEOUT_MS = Number(process.env["TEAR_CALL_TIMEOUT_MS"]);
+/** Frames are drawn one after another. `end` rejects those that aren't answered yet, and no more are drawn from this queue. */
+const frameQueue = () => {
+  let end!: (reason: Error) => void;
+  const ended = new Promise<never>((_, reject) => { end = reject; });
+  ended.catch(() => {});
+  return { last: Promise.resolve() as Promise<unknown>, ended, end };
+};
 /** Half of tear's call timeout (10 s unless set, at most a day), so a clock step that never ends is reported before tear gives up on the host. */
 const CLOCK_TIMEOUT_MS = (Number.isFinite(CALL_TIMEOUT_MS) && CALL_TIMEOUT_MS > 0 ? Math.min(CALL_TIMEOUT_MS, 86_400_000) : 10_000) / 2;
 const SETTLE_ROUNDS = 20;
@@ -257,7 +264,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private frameTickSeq = 0;
   /** Whether a `start` or `act` hook is running. */
   private hookRunning = false;
-  private lastFrame: Promise<unknown> = Promise.resolve();
+  private frames = frameQueue();
   /** The running hook's wheel and touch events that wait for a displayed frame. */
   private waitingInputs = new Set<Promise<unknown>>();
   /** Waits for the first frame of a popup's document. */
@@ -594,8 +601,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     // Chromium can leave a frame unanswered, so waiting for frames ends with the hook's time.
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
-        this.lastFrame = Promise.resolve();
         reject(timedOut);
+        this.endFrames(timedOut);
       }, ACT_TIMEOUT_MS);
     });
     timeout.catch(() => {});
@@ -699,11 +706,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     await this.pulsePinned(this.now()).catch(() => {});
   }
 
-  /** Draws a plain frame in the page and each popup, and stops when its hook ends. */
+  /** Draws a plain frame in the page and each popup, and stops when its hook times out. */
   private async plainFrames(): Promise<void> {
-    const inputs = this.waitingInputs;
+    const frames = this.frames;
     if (this.cdp !== null) await this.plainFrame(this.cdp);
-    for (const [popup, pCdp] of this.popupCdps) if (inputs === this.waitingInputs && !popup.isClosed()) await this.plainFrame(pCdp);
+    for (const [popup, pCdp] of this.popupCdps) if (frames === this.frames && !popup.isClosed()) await this.plainFrame(pCdp);
   }
 
   private async plainFrame(cdp: CDPSession): Promise<void> {
@@ -714,9 +721,15 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
 
   /** Draws one frame at a time: Chromium's GPU process exits when frames of two windows overlap. */
   private beginFrame(cdp: CDPSession, options: { frameTimeTicks: number; noDisplayUpdates?: boolean; screenshot?: { format: "png" } }): Promise<{ screenshotData?: string }> {
-    const frame = this.lastFrame.then(() => cdp.send("HeadlessExperimental.beginFrame", options));
-    this.lastFrame = frame.catch(() => {});
-    return frame;
+    const frames = this.frames;
+    const frame = frames.last.then(() => (frames === this.frames ? cdp.send("HeadlessExperimental.beginFrame", options) : frames.ended));
+    frames.last = frame.catch(() => {});
+    return Promise.race([frame, frames.ended]);
+  }
+
+  private endFrames(reason: Error): void {
+    this.frames.end(reason);
+    this.frames = frameQueue();
   }
 
   /**
@@ -782,13 +795,16 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
    */
   private drawBeforeInput(popup: Page): void {
     let drawn: Promise<void> | null = null;
-    const draw = () => (drawn ??= this.popupsReady().then(async () => {
+    const first = async () => {
+      const { ended } = this.frames;
+      await Promise.race([this.popupsReady(), ended]);
       const cdp = this.popupCdps.get(popup);
-      if (cdp !== undefined) await this.plainFrame(cdp);
-    }));
+      if (cdp !== undefined) await Promise.race([this.plainFrame(cdp), ended]);
+    };
+    const draw = () => (drawn ??= first().catch((err) => { drawn = null; throw err; }));
     popup.on("framenavigated", (frame) => { if (frame === popup.mainFrame()) drawn = null; });
     this.firstFrames.set(popup, draw);
-    void popup.addLocatorHandler(popup.locator(":root"), draw, { noWaitAfter: true }).catch(() => {});
+    void popup.addLocatorHandler(popup.locator(":root"), () => draw().catch(() => {}), { noWaitAfter: true }).catch(() => {});
     for (const [device, names] of [[popup.keyboard, ["down", "up", "press", "type"]], [popup.mouse, ["move", "down", "up", "click", "wheel"]]] as const) {
       const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<void>>;
       for (const name of names) {
@@ -960,7 +976,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.app = undefined;
     this.started = false;
     this.hookRunning = false;
-    this.lastFrame = Promise.resolve();
+    this.endFrames(new Error("the trial is over"));
     this.waitingInputs = new Set();
     this.nextTimer = null;
     this.topTimer = null;

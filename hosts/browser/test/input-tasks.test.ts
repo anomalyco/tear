@@ -443,6 +443,45 @@ describe.skipIf(process.platform === "darwin")("an act that times out while it w
   }, 90_000);
 });
 
+test.skipIf(process.platform === "darwin")("a key press whose popup frame stays unanswered isn't sent after its act, and the next act's arrives", async () => {
+  const h = harness(host);
+  await h.open();
+  let restore = () => {};
+  try {
+    ok(await h.act(openPopup));
+    let held = false;
+    let frames = 0;
+    const late: (() => void)[] = [];
+    const press = async (page: Page) => {
+      await popupOf(page).evaluate("document.getElementById('post').focus()");
+      await popupOf(page).keyboard.press("Enter");
+    };
+    const r = await h.act(async (page: Page) => {
+      restore = await intercept(page, async (method, send) => {
+        if (method !== "HeadlessExperimental.beginFrame") return send();
+        frames += 1;
+        if (held) await new Promise<void>((resolve) => late.push(resolve));
+        return send();
+      });
+      held = true;
+      await press(page);
+    });
+    expect(r.ok ? "ok" : r.error.message).toContain("act on web didn't finish in 30000 ms");
+    held = false;
+    frames = 0;
+    for (const answer of late) answer();
+    await Bun.sleep(300);
+    expect(frames).toBe(0);
+    ok(await h.act(() => Promise.resolve()));
+    expect(await h.observe<string[]>()).toEqual([]);
+    ok(await h.act(press));
+    expect(await h.observe<string[]>()).toEqual(["message"]);
+  } finally {
+    restore();
+    await h.close();
+  }
+}, 90_000);
+
 test.skipIf(process.platform === "darwin")("an act that fails while a frame is unanswered doesn't stop the next trial", async () => {
   const h = harness(host);
   await h.open();
