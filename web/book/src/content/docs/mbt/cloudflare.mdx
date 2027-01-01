@@ -174,7 +174,7 @@ Requests, alarms and WebSocket frames for an object queue at its **input gate**,
 
 Work passed to `ctx.waitUntil` runs to completion after the Worker responded. Other work still running once every invocation of the Worker is done (an unawaited `fetch`, a forked fiber, a timer) is background work workerd may cut: a `platform:worker` choice point between `keep worker: background work` (the default) and `cut worker: background work`, which resets its connections, drops its fibers and timers, and records a `worker:background.cut` event. An `Effect.forkDaemon` after a response, without `waitUntil`, is a bug this finds.
 
-A WebSocket the Worker accepted with `ws.accept()` keeps its request running while it's open, so its listeners' timers and fetches need no `waitUntil`. Once the Worker's last open socket ends and no invocation is running, what's left is always cut, as on workerd, with no choice point. While one is open there's no choice point either, so a test for work a plain request left behind shouldn't keep a Worker socket open.
+A WebSocket the Worker accepted with `ws.accept()` keeps its request running while it's open, so its listeners' timers and fetches need no `waitUntil`. workerd drops what a socket's request left as soon as that socket ends, even while others are open. tear waits for the Worker's last one: once it ends and no invocation is running, what's left is always cut, with no choice point. Until then, a timer an already closed socket left still fires. While one is open there's no choice point either, so a test for work a plain request left behind shouldn't keep a Worker socket open.
 
 ## Bindings
 

@@ -941,6 +941,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const t = this.live();
     if (node === this.workerNode) {
       this.dropLive(t, t.workerSockets);
+      t.socketEnded = false;
       t.worker.close(true);
       t.worker = this.newWire(t, node);
       return;
@@ -1258,6 +1259,8 @@ export class CloudflarePlatform implements PlatformAdapter {
         });
         return end;
       },
+      // A number used again would name a closed connection, or one the Worker still proxies.
+      startConn: node === this.workerNode ? t.worker?.nextConn : undefined,
     });
     // Closed connections stay closed across wire replacements: their late traffic may still come.
     for (const conn of (node === this.workerNode ? t.worker?.closed : d()?.retired) ?? []) wire.markClosed(conn);
@@ -2281,7 +2284,8 @@ export class CloudflarePlatform implements PlatformAdapter {
    * work still running is background work workerd may cut: the platform picks `keep` (the
    * default) or `cut` (its connections reset, its fibers and timers dropped). A WebSocket the Worker
    * accepted keeps its request running while it's open, and workerd always drops what that request
-   * left once the socket ended, so then it's cut without a choice. Returns whether it cut.
+   * left as soon as the socket ends. tear doesn't know which request left what, so it waits for the
+   * Worker's last socket, then cuts without a choice. Returns whether it cut.
    */
   private maybeCut(t: Trial): boolean {
     if (t.cutAsked || t.inflight > 0 || t.waitUntil.size > 0 || t.worker.serving > 0 || t.workerSockets.sockets.size > 0) return false;

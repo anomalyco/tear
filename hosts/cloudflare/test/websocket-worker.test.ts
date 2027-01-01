@@ -34,7 +34,9 @@ writeFileSync(
   }
   export class Room {
     fetch(request) {
-      return upgrade(new URL(request.url).pathname === "/relay" ? "/" : "/unaccepted");
+      const path = new URL(request.url).pathname;
+      if (path === "/room") return new Response("room");
+      return upgrade(path === "/object" ? "/unaccepted" : "/");
     }
   }
   async function relay(request, env) {
@@ -52,7 +54,10 @@ writeFileSync(
       if (path === "/log") return Response.json(log);
       if (path === "/refused") return new Response("no", { status: 403 });
       if (path === "/relay") return relay(request, env);
-      if (path === "/object") return env.ROOM.getByName("a").fetch(request);
+      if (path === "/pay") return fetch(env.PAYMENTS_URL);
+      if (path === "/stream") return new Response(new ReadableStream());
+      if (path === "/left") return void fetch(env.PAYMENTS_URL), new Response("left");
+      if (path === "/object" || path === "/proxied" || path === "/room") return env.ROOM.getByName("a").fetch(request);
       return upgrade(path, env, ctx);
     },
   };`,
@@ -163,6 +168,56 @@ test.each(["client closes", "isolate resets"])("a relay's upstream socket closes
   else expect((await rig.act("worker", { kind: "reset-isolate", isolate: "worker" })).ok).toBe(true);
   await settled();
   expect(rig.frames(ws)).toEqual(["ws-accept", "relayed hi", how === "client closes" ? "close:1000:" : "close:1006:Connection ended"]);
+});
+
+test("a relay opened as another closes has an upstream connection of its own", async () => {
+  const a = await open("/relay");
+  rig.wsClose(a);
+  const b = rig.wsOpen("/relay");
+  await settled();
+  rig.wsSend(b, "hi");
+  await settled();
+  expect(rig.frames(a)).toEqual(["ws-accept", "close:1000:"]);
+  expect(rig.frames(b)).toEqual(["ws-accept", "relayed hi"]);
+});
+
+test("a late reply to a cut socket's fetch doesn't answer the next request's", async () => {
+  const ws = await open();
+  rig.wsSend(ws, "fetch");
+  rig.wsClose(ws);
+  const c = rig.send("/pay", "GET");
+  await settled();
+  const [cut, next] = rig.payments.filter((m) => m.kind === "request");
+  rig.pay(cut!, 200, "stale");
+  await settled();
+  expect(rig.response(c)).toBeNull();
+  rig.pay(next!, 200, "fresh");
+  await settled();
+  expect(rig.response(c)).toEqual({ status: 200, text: "fresh" });
+});
+
+test("after a cut, an object's reply reaches its request while the Worker proxies another socket", async () => {
+  const proxied = await open("/proxied");
+  const ws = await open();
+  rig.wsSend(ws, "heartbeat");
+  rig.wsClose(ws);
+  const c = rig.send("/room", "GET");
+  await settled();
+  expect(rig.response(c)).toEqual({ status: 200, text: "room" });
+  rig.wsSend(proxied, "hi");
+  await settled();
+  expect(rig.frames(proxied)).toEqual(["ws-accept", "hi"]);
+});
+
+test("evicting the Worker forgets a socket that ended: work left later is still a choice", async () => {
+  const ws = await open();
+  rig.send("/stream", "GET");
+  rig.wsClose(ws);
+  await settled();
+  expect((await rig.evict("worker")).ok).toBe(true);
+  rig.send("/left", "GET");
+  const turn = await rig.next();
+  expect(Object.values(turn.decisions.platform!.labels!)).toEqual(["keep worker: background work", "cut worker: background work"]);
 });
 
 test.each(["/unaccepted", "/accepted-twice", "/object"])("a 101 tear can't serve fails the trial with the reason (%s)", async (path) => {

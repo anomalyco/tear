@@ -148,6 +148,8 @@ export interface WireOptions {
   readonly upgrade?: (conn: string, to: string, res: Response) => boolean;
   /** An outbound `ws-open` was accepted: the WebSocket end the caller's response carries. */
   readonly accepted?: (conn: string, to: string, protocol: string | null) => TearWebSocket;
+  /** The first outbound connection's number (default 1): a replacement goes on from the wire it replaces. */
+  readonly startConn?: number;
 }
 
 export class Wire {
@@ -164,7 +166,8 @@ export class Wire {
   private readonly local = new Set<Promise<unknown>>();
   /** Requests received on this node's inbound connections; forwarding one carries `cf`. */
   private readonly inboundRequests = new WeakSet<Request>();
-  private nextConn = 1;
+  /** The next outbound connection's number. */
+  nextConn: number;
   private dead = false;
   /** Outbound connections this node closed (answered, aborted): crossing messages on them are dropped. */
   readonly closed = new Set<string>();
@@ -175,6 +178,7 @@ export class Wire {
     this.node = opts.node;
     this.send = opts.send;
     this.opts = opts;
+    this.nextConn = opts.startConn ?? 1;
     this.origins = Object.entries(opts.urls).flatMap(([name, url]) => {
       try {
         return [[new URL(url).origin, name] as const];

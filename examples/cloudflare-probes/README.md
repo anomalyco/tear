@@ -19,7 +19,7 @@ step for step, and the planted bugs fail on both sides.
 | `queues` | `send` and `sendBatch` reach the consumer's `queue()`; a retried message comes back with `attempts + 1` |
 | `hibernating-websockets` | `ctx.acceptWebSocket` with tags, `webSocketMessage`, `serializeAttachment`; after hibernation a new instance gets the same socket and attachment; client and server closes |
 | `wait-until` | Work passed to `ctx.waitUntil` (a stub request, a D1-then-KV chain) completes after the response |
-| `worker-websockets` | A Worker serving its own `WebSocketPair`: text and binary echo, a frame sent before the `101`, a close from either side with its code and reason, a listener that throws; a listener's timer runs while the socket is open, and work left once the sockets closed is dropped |
+| `worker-websockets` | A Worker serving its own `WebSocketPair`: text and binary echo, a frame sent before the `101`, a close from either side with its code and reason, a listener that throws; a listener's timer runs while the socket is open, and work left is dropped once every socket closed (workerd drops each socket's as it closes) |
 
 The concurrent probes force their order through the app's own I/O, never a sleep: request B is
 sent from inside the outbound handler while A is known to be suspended, and in
