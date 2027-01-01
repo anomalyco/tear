@@ -3,6 +3,7 @@ import {
   DEFAULT_MAX_VALUE_CHARS,
   PropertyFailureError,
   UsageError,
+  formatFailureReport,
   formatValue,
   gen,
   parseMaxValueChars,
@@ -10,6 +11,7 @@ import {
   sample,
   truncateValueText,
 } from "../src/index.ts";
+import { formatEnvCommand, formatFailureReportForPlatform } from "../src/engine/report.ts";
 
 const failure = (run: () => void): PropertyFailureError => {
   try {
@@ -166,7 +168,9 @@ describe("thrown values without a string message", () => {
     });
     const err = failure(() => prop.check({ seed: 123n, maxRuns: 1, failureDir: "none", env: {} }));
     expect(err.message).toContain("Minimal counterexample:\n    7\n");
-    expect(err.message).toContain("PBT_REPLAY=tpbt2_");
+    expect(err.message).toContain(
+      process.platform === "win32" ? "$env:PBT_REPLAY='tpbt2_" : "PBT_REPLAY=tpbt2_",
+    );
     return err;
   };
 
@@ -225,7 +229,9 @@ describe("thrown values without a string message", () => {
     });
     const generatorError = caught(() => property(broken, () => {}).check(opts)) as Error;
     expect(generatorError.message).toStartWith("Generator threw: ");
-    expect(generatorError.message).toContain("PBT_SEED=123 ");
+    expect(generatorError.message).toContain(
+      process.platform === "win32" ? "$env:PBT_SEED='123';" : "PBT_SEED=123 ",
+    );
     expect(caught(() => sample(broken, { seed: 1, count: 1 })) === thrown).toBe(true);
   });
 
@@ -267,5 +273,100 @@ describe("thrown values without a string message", () => {
       throw thrown;
     });
     expect(caught(() => prop.check({ seed: 123n, failureDir: "none", env: {} })) === thrown).toBe(true);
+  });
+});
+
+describe("platform-specific replay command formatting", () => {
+  const baseDetails = {
+    testName: "it's failing",
+    propertyId: "default",
+    propertyTitle: "it's failing",
+    verdictLabel: "AssertionFailed",
+    seed: 42n,
+  };
+
+  test("formatFailureReport uses POSIX syntax on linux/darwin and PowerShell syntax on win32", () => {
+    const tokenReportLinux = formatFailureReportForPlatform(
+      { ...baseDetails, token: "tpbt2_abc-123", testCommand: "bun test './a.test.ts' -t='it'\\''s$'" },
+      "linux",
+    );
+    const tokenReportDarwin = formatFailureReportForPlatform(
+      { ...baseDetails, token: "tpbt2_abc-123", testCommand: "bun test './a.test.ts' -t='it'\\''s$'" },
+      "darwin",
+    );
+    const tokenReportWin = formatFailureReportForPlatform(
+      { ...baseDetails, token: "tpbt2_abc-123", testCommand: "bun test './a.test.ts' -t='it''s$'" },
+      "win32",
+    );
+
+    expect(tokenReportLinux).toContain(
+      "  Replay natively:  PBT_REPLAY=tpbt2_abc-123 bun test './a.test.ts' -t='it'\\''s$'",
+    );
+    expect(tokenReportDarwin).toBe(tokenReportLinux);
+    expect(tokenReportWin).toContain(
+      "  Replay natively:  $env:PBT_REPLAY='tpbt2_abc-123'; bun test './a.test.ts' -t='it''s$'",
+    );
+
+    // Non-standard token strings stay verbatim on POSIX and are PowerShell-quoted on win32.
+    const rawTokenDetails = { ...baseDetails, token: "raw token", testCommand: "bun test" };
+    expect(formatFailureReportForPlatform(rawTokenDetails, "linux")).toContain(
+      "  Replay natively:  PBT_REPLAY=raw token bun test",
+    );
+    expect(formatFailureReportForPlatform(rawTokenDetails, "win32")).toContain(
+      "  Replay natively:  $env:PBT_REPLAY='raw token'; bun test",
+    );
+
+    const seedReportLinux = formatFailureReportForPlatform(
+      { ...baseDetails, token: null, testCommand: "bun test" },
+      "linux",
+    );
+    const seedReportWin = formatFailureReportForPlatform(
+      { ...baseDetails, token: null, testCommand: "bun test" },
+      "win32",
+    );
+
+    expect(seedReportLinux).toContain("  Replay seed:      PBT_SEED=42 bun test");
+    expect(seedReportWin).toContain("  Replay seed:      $env:PBT_SEED='42'; bun test");
+
+    // Public formatFailureReport keeps its 1-argument signature so Array.prototype.map works.
+    const mapped = [
+      { ...baseDetails, token: "tpbt2_abc-123", testCommand: "bun test" },
+      { ...baseDetails, token: null, testCommand: "bun test" },
+    ].map(formatFailureReport);
+    expect(mapped[0]).toContain(
+      process.platform === "win32"
+        ? "  Replay natively:  $env:PBT_REPLAY='tpbt2_abc-123'; bun test"
+        : "  Replay natively:  PBT_REPLAY=tpbt2_abc-123 bun test",
+    );
+    expect(mapped[1]).toContain(
+      process.platform === "win32"
+        ? "  Replay seed:      $env:PBT_SEED='42'; bun test"
+        : "  Replay seed:      PBT_SEED=42 bun test",
+    );
+  });
+
+  test("formatEnvCommand quotes spaces and single quotes for both POSIX and PowerShell", () => {
+    expect(formatEnvCommand("PBT_REPLAY", "tpbt2_tok", "bun test", "linux")).toBe(
+      "PBT_REPLAY=tpbt2_tok bun test",
+    );
+    expect(formatEnvCommand("PBT_REPLAY", "tpbt2_tok", "bun test", "win32")).toBe(
+      "$env:PBT_REPLAY='tpbt2_tok'; bun test",
+    );
+    expect(
+      formatEnvCommand(
+        "NODE_OPTIONS",
+        "--experimental-vm-modules --title=it's",
+        "npx jest",
+        "linux",
+      ),
+    ).toBe("NODE_OPTIONS='--experimental-vm-modules --title=it'\\''s' npx jest");
+    expect(
+      formatEnvCommand(
+        "NODE_OPTIONS",
+        "--experimental-vm-modules --title=it's",
+        "npx jest",
+        "win32",
+      ),
+    ).toBe("$env:NODE_OPTIONS='--experimental-vm-modules --title=it''s'; npx jest");
   });
 });

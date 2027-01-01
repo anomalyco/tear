@@ -273,7 +273,9 @@ describe("a generator that throws", () => {
       });
       const err = caught(() => property(g, (n) => target(n)).check({ seed: 7, maxRuns: 2, env: ENV })) as Error;
       expect(err.message).toContain("bad draw");
-      expect(err.message).toContain("PBT_SEED=7 ");
+      expect(err.message).toContain(
+        process.platform === "win32" ? "$env:PBT_SEED='7';" : "PBT_SEED=7 ",
+      );
       expect(err.cause).toBe(bad);
     }
   });

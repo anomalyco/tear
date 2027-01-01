@@ -12,11 +12,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, test } from "bun:test";
+import {
+  formatEnvCommand,
+  shellQuote,
+  testNameFilterPattern,
+  testNameFilteredCommand,
+} from "../src/adapters/shared.ts";
 
 const FIXTURES = fileURLToPath(new URL("./fixtures/replay", import.meta.url));
 
 interface RunResult {
   readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
   readonly output: string;
 }
 
@@ -29,6 +37,8 @@ function fixtureEnv(overrides: Record<string, string | undefined> = {}): NodeJS.
     npm_config_update_notifier: "false",
   };
   delete env.PBT_REPLAY;
+  delete env.PBT_SEED;
+  delete env.PBT_EXTRA;
   delete env.NODE_OPTIONS;
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) delete env[key];
@@ -50,9 +60,13 @@ function run(
     timeout: 20_000,
   });
   if (result.error) throw result.error;
+  const stdout = result.stdout ?? "";
+  const stderr = result.stderr ?? "";
   return {
     status: result.status,
-    output: (result.stdout ?? "") + (result.stderr ?? ""),
+    stdout,
+    stderr,
+    output: stdout + stderr,
   };
 }
 
@@ -65,13 +79,14 @@ function start(
   return new Promise((resolve) => {
     const options = { cwd: FIXTURES, env: fixtureEnv(env), timeout: 20_000 };
     const child = execFile(command, [...args], options, (_error, stdout, stderr) => {
-      resolve({ status: child.exitCode, output: stdout + stderr });
+      resolve({ status: child.exitCode, stdout, stderr, output: stdout + stderr });
     });
   });
 }
 
 function printedReplays(output: string): string[] {
   const marker = "Replay natively:";
+  const prefix = process.platform === "win32" ? "$env:PBT_REPLAY=" : "PBT_REPLAY=";
   const lines: string[] = [];
   let from = 0;
   while (true) {
@@ -79,7 +94,7 @@ function printedReplays(output: string): string[] {
     if (at === -1) break;
     const lineEnd = output.indexOf("\n", at);
     const line = output.slice(at + marker.length, lineEnd === -1 ? undefined : lineEnd).trim();
-    const start = line.indexOf("PBT_REPLAY=");
+    const start = line.indexOf(prefix);
     if (start !== -1) lines.push(line.slice(start));
     from = lineEnd === -1 ? output.length : lineEnd + 1;
   }
@@ -92,8 +107,32 @@ function printedReplay(output: string): string {
   return replays[0]!;
 }
 
+let cachedWinShell: string | undefined;
+function winShell(): string {
+  if (cachedWinShell === undefined) {
+    const probe = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", "exit 0"], {
+      encoding: "utf8",
+      timeout: 5_000,
+    });
+    cachedWinShell = probe.error === undefined && probe.status === 0 ? "pwsh" : "powershell.exe";
+  }
+  return cachedWinShell;
+}
+
+function shellInvocation(printed: string): readonly [string, readonly string[]] {
+  if (process.platform === "win32") {
+    const script =
+      "$global:LASTEXITCODE = 0; " +
+      printed +
+      "; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (-not $?) { exit 1 }; exit 0";
+    return [winShell(), ["-NoProfile", "-NonInteractive", "-Command", script]];
+  }
+  return ["sh", ["-c", printed]];
+}
+
 function runPrinted(printed: string, env: Record<string, string | undefined> = {}): RunResult {
-  return run("sh", ["-c", printed], env);
+  const [command, args] = shellInvocation(printed);
+  return run(command, args, env);
 }
 
 interface NodeRun {
@@ -113,7 +152,10 @@ async function replayAll(
   const replays = new Map<string, Promise<RunResult>>();
   const replay = (printed: string, env: NodeRun["env"]) => {
     const key = JSON.stringify([printed, env]);
-    if (!replays.has(key)) replays.set(key, start("sh", ["-c", printed], env));
+    if (!replays.has(key)) {
+      const [shell, shellArgs] = shellInvocation(printed);
+      replays.set(key, start(shell, shellArgs, env));
+    }
     return replays.get(key)!;
   };
   const seen = new Set<string>();
@@ -384,7 +426,8 @@ describe("printed replay commands run the failing property", () => {
         expect(initial.status).toBe(1);
         const printed = printedReplay((initial.stdout ?? "") + (initial.stderr ?? ""));
         expect(printed).toContain("--experimental-package-map='-dash.json'");
-        const replay = spawnSync("sh", ["-c", printed], {
+        const [shell, shellArgs] = shellInvocation(printed);
+        const replay = spawnSync(shell, [...shellArgs], {
           cwd: dir,
           env: fixtureEnv({ REPLAY_PROBE }),
           encoding: "utf8",
@@ -504,7 +547,10 @@ describe("printed replay commands run the failing property", () => {
       };
       const [first, second] = [preload("first.cjs"), preload("second.cjs")];
       const inNodeOptions = (value: string) => `"${value.replace(/["\\]/g, "\\$&")}"`;
-      const inShell = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+      const inShell = (value: string) =>
+        process.platform === "win32"
+          ? `'${value.replace(/['\u2018-\u201B]/g, "$&$&")}'`
+          : `'${value.replaceAll("'", "'\\''")}'`;
       const env = {
         NODE_OPTIONS:
           `  --max-old-space-size=512 --require  ${inNodeOptions(first)} ` +
@@ -597,7 +643,11 @@ describe("printed replay commands run the failing property", () => {
     });
     expect(initial.status).toBe(1);
     const printed = printedReplay(initial.output);
-    expect(printed).toContain("NODE_OPTIONS=--experimental-vm-modules npx jest");
+    expect(printed).toContain(
+      process.platform === "win32"
+        ? "$env:NODE_OPTIONS='--experimental-vm-modules'; npx jest"
+        : "NODE_OPTIONS=--experimental-vm-modules npx jest",
+    );
 
     const replay = runPrinted(printed);
     expect(replay.status).toBe(1);
@@ -613,7 +663,7 @@ describe("printed replay commands run the failing property", () => {
     expect(output.match(/Minimal counterexample:\n\s+7\n/g)).toHaveLength(3);
     expect(printedReplays(output)).toHaveLength(3);
     expect(output).toContain("Generator threw: ");
-    expect(output).toContain("PBT_SEED=1 ");
+    expect(output).toContain(process.platform === "win32" ? "$env:PBT_SEED='1';" : "PBT_SEED=1 ");
   }, 30_000);
 
   test("a node:test name starting with a dash is passed with =", () => {
@@ -639,6 +689,89 @@ describe("printed replay commands run the failing property", () => {
     expect(replay.output).toContain("expected 1 to be 2");
     expect(replay.output).not.toContain("Usage:");
   }, 30_000);
+
+  test.skipIf(process.platform !== "win32")(
+    "PowerShell parses printed $env assignments and single-quoted arguments verbatim",
+    () => {
+      const trickyName =
+        '-1 it\'s it\u2019s \u2018ok\u2019 \u201A\u201B a"b" c a+b (c); $env:PATH | &';
+      const token = "tpbt2_probe-token_123";
+      const probeScript =
+        "console.log(JSON.stringify({replay:process.env.PBT_REPLAY,seed:process.env.PBT_SEED,nodeOptions:process.env.NODE_OPTIONS,extra:process.env.PBT_EXTRA,argv:process.argv.slice(1)}))";
+      const expectedPattern = testNameFilterPattern(trickyName, "win32");
+
+      const replayCmd = formatEnvCommand(
+        "PBT_REPLAY",
+        token,
+        formatEnvCommand(
+          "NODE_OPTIONS",
+          "--experimental-vm-modules",
+          testNameFilteredCommand(`node -e '${probeScript}' --`, trickyName, "-t", "win32"),
+          "win32",
+        ),
+        "win32",
+      );
+      expect(replayCmd).not.toContain('"');
+      const replayRes = runPrinted(replayCmd);
+      expect(replayRes.status).toBe(0);
+      const replayParsed = JSON.parse(replayRes.stdout.trim()) as {
+        replay: string;
+        nodeOptions: string;
+        argv: string[];
+      };
+      expect(replayParsed).toEqual({
+        replay: token,
+        nodeOptions: "--experimental-vm-modules",
+        argv: ["-t=" + expectedPattern],
+      });
+      const receivedPattern = replayParsed.argv[0]!.slice("-t=".length);
+      expect(new RegExp(receivedPattern).test(trickyName)).toBe(true);
+      expect(new RegExp(receivedPattern).test(trickyName.replace(/"/g, ""))).toBe(false);
+
+      const trickyEnvValue = "--flag='a b' it's it\u2019s $env:PATH ; | &";
+      const seedAndExtraCmd = formatEnvCommand(
+        "PBT_SEED",
+        "42",
+        formatEnvCommand(
+          "PBT_EXTRA",
+          trickyEnvValue,
+          testNameFilteredCommand(
+            `node -e '${probeScript}' --`,
+            trickyName,
+            "--test-name-pattern",
+            "win32",
+          ),
+          "win32",
+        ),
+        "win32",
+      );
+      const seedRes = runPrinted(seedAndExtraCmd);
+      expect(seedRes.status).toBe(0);
+      expect(JSON.parse(seedRes.stdout.trim())).toEqual({
+        seed: "42",
+        extra: trickyEnvValue,
+        argv: ["--test-name-pattern=" + expectedPattern],
+      });
+
+      // Standalone `--%` is passed as `@('--%')` so PowerShell's stop-parsing binder does not
+      // swallow it or split following args, while `$env:` assignments keep a plain string `'--%'`.
+      const stopParsingCmd = formatEnvCommand(
+        "PBT_EXTRA",
+        "--%",
+        `node -e '${probeScript}' -- ${shellQuote("--%", "win32")} ${shellQuote("a b", "win32")} --conditions='--%'`,
+        "win32",
+      );
+      expect(stopParsingCmd).toStartWith("$env:PBT_EXTRA='--%'; ");
+      expect(stopParsingCmd).toContain("@('--%') 'a b' --conditions='--%'");
+      const stopParsingRes = runPrinted(stopParsingCmd);
+      expect(stopParsingRes.status).toBe(0);
+      expect(JSON.parse(stopParsingRes.stdout.trim())).toEqual({
+        extra: "--%",
+        argv: ["--%", "a b", "--conditions=--%"],
+      });
+    },
+    30_000,
+  );
 });
 
 describe("a token is refused by a property with the same name in another file", () => {

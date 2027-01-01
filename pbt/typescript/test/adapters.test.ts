@@ -8,8 +8,10 @@ import { createVitestPropTest, type PropTestFn as VitestPropTestFn } from "@tear
 import { HealthCheckError, PropertyFailureError, collect, decodeToken, gen, property } from "@tear/pbt";
 import {
   escapeRegExp,
+  formatEnvCommand,
   replayCommandPath,
   shellQuote,
+  testNameFilterPattern,
   testNameFilteredCommand,
 } from "../src/adapters/shared.ts";
 import { loadVitestModule } from "../src/adapters/vitest/resolve.ts";
@@ -25,7 +27,28 @@ function couldEndWith(candidate: string, name: string): boolean {
 }
 
 /** Unquotes the one shell word `shellQuote` produced, rejecting anything it wouldn't produce. */
-function unquoteShellWord(word: string): string {
+function unquoteShellWord(word: string, platform: string = process.platform): string {
+  if (platform === "win32") {
+    if (word === "@('--%')") return "--%";
+    if (!word.startsWith("'") || !word.endsWith("'") || word.length < 2) {
+      throw new Error("not a PowerShell single-quoted word: " + word);
+    }
+    let out = "";
+    const end = word.length - 1;
+    for (let i = 1; i < end; i++) {
+      const ch = word[i]!;
+      if (ch === "'" || (ch >= "\u2018" && ch <= "\u201B")) {
+        if (i + 1 >= end || word[i + 1] !== ch) {
+          throw new Error("unescaped single quote in " + word);
+        }
+        out += ch;
+        i += 1;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
   let out = "";
   for (let i = 0; i < word.length; i++) {
     const ch = word[i]!;
@@ -246,7 +269,9 @@ describe("Host framework adapters (@tear/pbt/bun, @tear/pbt/vitest, @tear/pbt/je
     const vitestFail = vitestResults[1]!.error as PropertyFailureError;
     expect(vitestFail.minimalArgs).toEqual([25]);
     expect(vitestFail.message).toContain("npx vitest run");
-    expect(vitestFail.message).toContain("PBT_REPLAY=tpbt2_");
+    expect(vitestFail.message).toContain(
+      process.platform === "win32" ? "$env:PBT_REPLAY='tpbt2_" : "PBT_REPLAY=tpbt2_",
+    );
     expect(vitestResults[2]!.error).toBeInstanceOf(HealthCheckError);
     expect((vitestResults[2]!.error as HealthCheckError).code).toBe("InsufficientCoverage");
 
@@ -303,13 +328,61 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
     expect(escapeRegExp("a+b (c) [d] {e} ^$ .*?|\\")).toBe(
       "a\\+b \\(c\\) \\[d\\] \\{e\\} \\^\\$ \\.\\*\\?\\|\\\\",
     );
-    expect(shellQuote("it's")).toBe("'it'\\''s'");
+    expect(shellQuote("it's", "linux")).toBe("'it'\\''s'");
+    expect(shellQuote("it's", "darwin")).toBe("'it'\\''s'");
+    expect(shellQuote("it's", "win32")).toBe("'it''s'");
+    expect(shellQuote("it's")).toBe(process.platform === "win32" ? "'it''s'" : "'it'\\''s'");
+    expect(shellQuote("it\u2018\u2019\u201A\u201Bs", "linux")).toBe("'it\u2018\u2019\u201A\u201Bs'");
+    expect(shellQuote("it\u2018\u2019\u201A\u201Bs", "darwin")).toBe("'it\u2018\u2019\u201A\u201Bs'");
+    expect(shellQuote("it\u2018\u2019\u201A\u201Bs", "win32")).toBe(
+      "'it\u2018\u2018\u2019\u2019\u201A\u201A\u201B\u201Bs'",
+    );
+    expect(unquoteShellWord(shellQuote("it's", "linux"), "linux")).toBe("it's");
+    expect(unquoteShellWord(shellQuote("it's", "win32"), "win32")).toBe("it's");
+    expect(
+      unquoteShellWord(shellQuote("it\u2018\u2019\u201A\u201Bs", "win32"), "win32"),
+    ).toBe("it\u2018\u2019\u201A\u201Bs");
+    expect(() => unquoteShellWord("'''", "win32")).toThrow("unescaped single quote");
+    expect(() => unquoteShellWord("'it\u2019'", "win32")).toThrow("unescaped single quote");
     expect(testNameFilteredCommand("bun test", "a+b")).toBe("bun test -t='a\\+b$'");
+    expect(testNameFilteredCommand("bun test", "it's", "-t", "linux")).toBe(
+      "bun test -t='it'\\''s$'",
+    );
+    expect(testNameFilteredCommand("bun test", "it's", "-t", "win32")).toBe(
+      "bun test -t='it''s$'",
+    );
+    expect(testNameFilteredCommand("bun test", 'a"b" c', "-t", "linux")).toBe(
+      "bun test -t='a\"b\" c$'",
+    );
+    expect(testNameFilteredCommand("bun test", 'a"b" c', "-t", "win32")).toBe(
+      "bun test -t='a\\x22b\\x22 c$'",
+    );
+    const winDoubleQuotePattern = testNameFilterPattern('a"b" c', "win32");
+    expect(new RegExp(winDoubleQuotePattern).test('a"b" c')).toBe(true);
+    expect(new RegExp(winDoubleQuotePattern).test("ab c")).toBe(false);
     expect(testNameFilteredCommand("node --test", "a+b", "--test-name-pattern")).toBe(
       "node --test --test-name-pattern='a\\+b$'",
     );
     expect(replayCommandPath(path.join(process.cwd(), "-dash.test.ts"))).toBe(
       "'./-dash.test.ts'",
+    );
+    expect(replayCommandPath("dir/it's.test.ts", false, "linux")).toBe("'dir/it'\\''s.test.ts'");
+    expect(replayCommandPath("dir/it's.test.ts", false, "win32")).toBe("'dir/it''s.test.ts'");
+    expect(shellQuote("--%", "linux")).toBe("'--%'");
+    expect(shellQuote("--%", "darwin")).toBe("'--%'");
+    expect(shellQuote("--%", "win32")).toBe("@('--%')");
+    expect(unquoteShellWord(shellQuote("--%", "win32"), "win32")).toBe("--%");
+    expect(formatEnvCommand("PBT_EXTRA", "--%", "bun test", "linux")).toBe(
+      "PBT_EXTRA=--% bun test",
+    );
+    expect(formatEnvCommand("PBT_EXTRA", "--%", "bun test", "win32")).toBe(
+      "$env:PBT_EXTRA='--%'; bun test",
+    );
+    expect(formatEnvCommand("NODE_OPTIONS", "--experimental-vm-modules", "npx jest", "linux")).toBe(
+      "NODE_OPTIONS=--experimental-vm-modules npx jest",
+    );
+    expect(formatEnvCommand("NODE_OPTIONS", "--experimental-vm-modules", "npx jest", "win32")).toBe(
+      "$env:NODE_OPTIONS='--experimental-vm-modules'; npx jest",
     );
   });
 
@@ -362,7 +435,10 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
 
   test("bun, vitest and jest append an escaped, end-anchored -t name filter", async () => {
     const name = "fails on a+b (and 'quotes')";
-    const filter = " -t='fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
+    const filter =
+      process.platform === "win32"
+        ? " -t='fails on a\\+b \\(and ''quotes''\\)$'"
+        : " -t='fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
     expect(await runFailingProperty(bunWithoutFile, name)).toContain("bun test" + filter);
     expect(await runFailingProperty(vitestWithoutFile, name)).toContain(
       "npx vitest run" + filter,
@@ -372,7 +448,10 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
 
   test("node --test appends an escaped, end-anchored --test-name-pattern filter", async () => {
     const name = "fails on a+b (and 'quotes')";
-    const filter = " --test-name-pattern='fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
+    const filter =
+      process.platform === "win32"
+        ? " --test-name-pattern='fails on a\\+b \\(and ''quotes''\\)$'"
+        : " --test-name-pattern='fails on a\\+b \\(and '\\''quotes'\\''\\)$'";
     const registered: { name: string; fn: () => Promise<void> }[] = [];
     const registrar = (testName: string, optionsOrFn?: unknown, fn?: () => Promise<void>) => {
       const run = typeof optionsOrFn === "function" ? (optionsOrFn as () => Promise<void>) : fn!;
@@ -417,7 +496,7 @@ describe("Adapter replay commands are scoped to the failing test (§12.2)", () =
           const argument = command.slice(prefix.length);
           const pattern = unquoteShellWord(argument);
           expect(argument).toBe(shellQuote(pattern));
-          expect(pattern).toBe(escapeRegExp(name) + "$");
+          expect(pattern).toBe(testNameFilterPattern(name));
 
           const filter = new RegExp(pattern);
           expect(filter.test(name)).toBe(true);

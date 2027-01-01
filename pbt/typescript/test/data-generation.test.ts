@@ -167,7 +167,9 @@ describe("check() and run() return a report (§12.4)", () => {
     }
     expect(caught).toBeInstanceOf(PropertyFailureError);
     const err = caught as PropertyFailureError;
-    expect(err.message).toContain("PBT_REPLAY=");
+    expect(err.message).toContain(
+      process.platform === "win32" ? "$env:PBT_REPLAY='" : "PBT_REPLAY=",
+    );
     const report = err.propertyReport!;
     expect(report.status).toBe("failed");
     expect(report.failure!.verdict).toBe("AssertionFailed");

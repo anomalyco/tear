@@ -14,6 +14,10 @@ import {
   type NodeTestFn,
   type NodeTestOptions,
 } from "@tear/pbt/node";
+import {
+  nodeLoadingFlagsForPlatform,
+  nodeReplayCommandForPlatform,
+} from "../src/adapters/node/replay.ts";
 import { replayCommandPath } from "../src/adapters/shared.ts";
 
 type Registration = {
@@ -159,7 +163,9 @@ describe("@tear/pbt/node adapter and the public createPropTest", () => {
     const failure = error as PropertyFailureError;
     expect(failure.minimalArgs).toEqual([25]);
     expect(failure.message).toContain("node --test --test-name-pattern='shrunk-node-failure$'");
-    expect(failure.message).toContain("PBT_REPLAY=tpbt2_");
+    expect(failure.message).toContain(
+      process.platform === "win32" ? "$env:PBT_REPLAY='tpbt2_" : "PBT_REPLAY=tpbt2_",
+    );
   });
 });
 
@@ -276,16 +282,25 @@ describe("node replay commands name the file and its loader flags", () => {
   });
 
   test("only the last package map is printed, as node uses only that one", () => {
-    expect(
-      nodeLoadingFlags([
-        // What an isolated child gets for these two and `--test`.
-        "--experimental-package-map=./it's.json",
-        "--experimental-package-map",
-        "./other.json",
-        "--experimental_package_map",
-        "./it's.json",
-      ]),
-    ).toEqual(["--experimental-package-map './it'\\''s.json'"]);
+    const argv = [
+      // What an isolated child gets for these two and `--test`.
+      "--experimental-package-map=./it's.json",
+      "--experimental-package-map",
+      "./other.json",
+      "--experimental_package_map",
+      "./it's.json",
+    ];
+    expect(nodeLoadingFlags(argv)).toEqual([
+      process.platform === "win32"
+        ? "--experimental-package-map './it''s.json'"
+        : "--experimental-package-map './it'\\''s.json'",
+    ]);
+    expect(nodeLoadingFlagsForPlatform(argv, "linux")).toEqual([
+      "--experimental-package-map './it'\\''s.json'",
+    ]);
+    expect(nodeLoadingFlagsForPlatform(argv, "win32")).toEqual([
+      "--experimental-package-map './it''s.json'",
+    ]);
   });
 
   test("underscores in the name of a long option are read as dashes", () => {
@@ -377,6 +392,50 @@ describe("node replay commands name the file and its loader flags", () => {
     expect(command).toBe(
       "node --test --test-name-pattern='named$' '/work/app/checks/rates.node.ts'",
     );
+  });
+
+  test("nodeLoadingFlags and nodeReplayCommand quote single quotes, smart quotes and double quotes per platform", () => {
+    const argv = ["--import", "./o'brien\u2019s-loader.mjs"];
+    expect(nodeLoadingFlagsForPlatform(argv, "linux")).toEqual([
+      "--import './o'\\''brien\u2019s-loader.mjs'",
+    ]);
+    expect(nodeLoadingFlagsForPlatform(argv, "win32")).toEqual([
+      "--import './o''brien\u2019\u2019s-loader.mjs'",
+    ]);
+
+    expect(
+      nodeReplayCommandForPlatform(
+        'it\'s it\u2019s a"b" c',
+        { testFile: "dir/it's.test.ts", execArgv: argv },
+        "linux",
+      ),
+    ).toBe(
+      "node --import './o'\\''brien\u2019s-loader.mjs' --test " +
+        "--test-name-pattern='it'\\''s it\u2019s a\"b\" c$' 'dir/it'\\''s.test.ts'",
+    );
+    expect(
+      nodeReplayCommandForPlatform(
+        'it\'s it\u2019s a"b" c',
+        { testFile: "dir/it's.test.ts", execArgv: argv },
+        "win32",
+      ),
+    ).toBe(
+      "node --import './o''brien\u2019\u2019s-loader.mjs' --test " +
+        "--test-name-pattern='it''s it\u2019\u2019s a\\x22b\\x22 c$' 'dir/it''s.test.ts'",
+    );
+
+    expect(nodeLoadingFlagsForPlatform(["--conditions=--%"], "linux")).toEqual([
+      "--conditions='--%'",
+    ]);
+    expect(nodeLoadingFlagsForPlatform(["--conditions=--%"], "win32")).toEqual([
+      "--conditions='--%'",
+    ]);
+
+    // Public nodeLoadingFlags keeps its 1-argument signature so Array.prototype.map works.
+    expect([["--strip-types"], ["--import", "tsx"]].map(nodeLoadingFlags)).toEqual([
+      ["--experimental-strip-types"],
+      ["--import 'tsx'"],
+    ]);
   });
 
   test("the replay command keeps its old shape without a file or flags", async () => {

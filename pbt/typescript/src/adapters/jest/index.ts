@@ -9,9 +9,9 @@ import {
   type RunnableProperty,
   type RunnablePropertyInput,
   createPropTest,
-  replayCommandPath,
   expectTestFile,
-  shellQuote,
+  formatEnvCommand,
+  replayCommandPath,
   testNameFilteredCommand,
 } from "../shared.ts";
 
@@ -57,14 +57,6 @@ function jestNodeOptions(): string | undefined {
   return fromEnv;
 }
 
-function shellEnvAssignment(name: string, value: string): string {
-  return (
-    name +
-    "=" +
-    (/^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : shellQuote(value))
-  );
-}
-
 /**
  * The file Jest is running, from its test state, available only inside a running test. Jest does
  * not expose the CLI's `--config` or `--testMatch` flags to the worker, so a project that runs
@@ -91,7 +83,7 @@ export function createJestPropTest(
       );
       return nodeOptions === undefined
         ? command
-        : shellEnvAssignment("NODE_OPTIONS", nodeOptions) + " " + command;
+        : formatEnvCommand("NODE_OPTIONS", nodeOptions, command);
     },
     resolveTestFile,
     (name: string) => {

@@ -1,5 +1,43 @@
 import { type FailureOrigin, causeOptions } from "./context.ts";
 
+/**
+ * Wraps `value` in a PowerShell single-quoted string literal, doubling ASCII `'` and Unicode
+ * single-quote delimiters U+2018–U+201B (which PowerShell also treats as closing single quotes).
+ */
+export function quotePowerShellString(value: string): string {
+  return "'" + value.replace(/['\u2018-\u201B]/g, "$&$&") + "'";
+}
+
+/**
+ * Quotes one standalone shell argument: PowerShell single-quoted literal on Windows (passing
+ * standalone `--%` as `@('--%')` so PowerShell's native argument binder does not treat it as
+ * the stop-parsing token), or POSIX single-quoted string elsewhere (`'` escaped as `'\''`).
+ */
+export function shellQuote(value: string, platform: string = process.platform): string {
+  if (platform === "win32") {
+    if (value === "--%") return "@('--%')";
+    return quotePowerShellString(value);
+  }
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+/**
+ * Prefixes `command` with an environment variable assignment (`NAME=value cmd` on POSIX,
+ * `$env:NAME='value'; cmd` on Windows PowerShell).
+ */
+export function formatEnvCommand(
+  name: string,
+  value: string,
+  command: string,
+  platform: string = process.platform,
+): string {
+  if (platform === "win32") {
+    return "$env:" + name + "=" + quotePowerShellString(value) + "; " + command;
+  }
+  const formatted = /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : shellQuote(value, platform);
+  return name + "=" + formatted + " " + command;
+}
+
 /** The health checks a property may turn off (§8.2); the other three always fail the run. */
 export type SuppressibleHealthCheckCode = "FilterTooMuch" | "DataTooLarge" | "TooSlow";
 
@@ -166,7 +204,15 @@ export interface FailureReportDetails {
   readonly maxValueChars?: number;
 }
 
-export function formatFailureReport(d: FailureReportDetails): string {
+/**
+ * Formats a failure report for a specific target platform (`"win32"` uses PowerShell replay
+ * syntax; all other platforms preserve POSIX output verbatim). Internal helper for tests;
+ * callers should use `formatFailureReport`.
+ */
+export function formatFailureReportForPlatform(
+  d: FailureReportDetails,
+  platform: string,
+): string {
   const lines: string[] = [];
   const limit = d.maxValueChars ?? DEFAULT_MAX_VALUE_CHARS;
   const show = (v: unknown): string => truncateValueText(formatValue(v), limit);
@@ -253,12 +299,26 @@ export function formatFailureReport(d: FailureReportDetails): string {
 
   // 6. Copy-Paste Replay Commands
   if (d.token) {
-    lines.push("  Replay natively:  PBT_REPLAY=" + d.token + " " + d.testCommand);
+    lines.push(
+      "  Replay natively:  " +
+        (platform === "win32"
+          ? formatEnvCommand("PBT_REPLAY", d.token, d.testCommand, platform)
+          : "PBT_REPLAY=" + d.token + " " + d.testCommand),
+    );
   } else {
-    lines.push("  Replay seed:      PBT_SEED=" + d.seed.toString() + " " + d.testCommand);
+    lines.push(
+      "  Replay seed:      " +
+        (platform === "win32"
+          ? formatEnvCommand("PBT_SEED", d.seed.toString(), d.testCommand, platform)
+          : "PBT_SEED=" + d.seed.toString() + " " + d.testCommand),
+    );
   }
 
   return lines.join("\n");
+}
+
+export function formatFailureReport(d: FailureReportDetails): string {
+  return formatFailureReportForPlatform(d, process.platform);
 }
 
 export class PropertyFailureError extends Error {

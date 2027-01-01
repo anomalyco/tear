@@ -1,7 +1,10 @@
 import path from "node:path";
 import { UsageError } from "../engine/context.ts";
 import { type PropertyOptions } from "../engine/profile.ts";
+import { formatEnvCommand, quotePowerShellString, shellQuote } from "../engine/report.ts";
 import { Property, runAdapterProperty, withOptionDefaults } from "../property.ts";
+
+export { formatEnvCommand, quotePowerShellString, shellQuote };
 
 export type RunnableProperty = Property<any, any>;
 export type RunnablePropertyInput = RunnableProperty | (() => RunnableProperty);
@@ -24,11 +27,6 @@ export interface ReplayContext {
  */
 export type DefaultTestCommand = string | ((testName: string, ctx: ReplayContext) => string);
 
-/** Quotes one shell argument, POSIX style. */
-export function shellQuote(value: string): string {
-  return "'" + value.replace(/'/g, "'\\''") + "'";
-}
-
 /**
  * A path for a replay command: relative to the working directory when it is under it, so the
  * printed line is short and copy-pastes from where the test ran, and absolute otherwise.
@@ -37,11 +35,15 @@ export function shellQuote(value: string): string {
  * command reads the same across platforms, matching `normalizeIdentityFile` in engine/identity.ts.
  * Shell-quoted either way.
  */
-export function replayCommandPath(file: string, dotted = false): string {
+export function replayCommandPath(
+  file: string,
+  dotted = false,
+  platform: string = process.platform,
+): string {
   const rel = path.relative(process.cwd(), file);
   const inside = rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
   const shown = inside ? (dotted || rel.startsWith("-") ? "./" + rel : rel) : file;
-  return shellQuote(shown.replace(/\\/g, "/"));
+  return shellQuote(shown.replace(/\\/g, "/"), platform);
 }
 
 /** The file Vitest or Jest is running, from its `expect` state, set only inside a running test. */
@@ -78,6 +80,20 @@ export function escapeRegExp(value: string): string {
 }
 
 /**
+ * Builds the end-anchored regex pattern for a runner's test-name filter. On Windows, embedded
+ * double quotes are escaped as `\x22` so Windows PowerShell 5.1 does not strip `"` when
+ * forwarding arguments to native executables.
+ */
+export function testNameFilterPattern(
+  testName: string,
+  platform: string = process.platform,
+): string {
+  const escaped = escapeRegExp(testName);
+  const safe = platform === "win32" ? escaped.replace(/"/g, "\\x22") : escaped;
+  return safe + "$";
+}
+
+/**
  * Scopes a runner command to one test with its name filter (the runner's `-t`, or `flag` when it
  * spells it differently, as `node --test` does). The pattern is escaped and anchored at the end,
  * so a test whose name has another's as a prefix doesn't match, while a test inside a `describe`
@@ -89,8 +105,12 @@ export function testNameFilteredCommand(
   baseCommand: string,
   testName: string,
   flag = "-t",
+  platform: string = process.platform,
 ): string {
-  return baseCommand + " " + flag + "=" + shellQuote(escapeRegExp(testName) + "$");
+  const pattern = testNameFilterPattern(testName, platform);
+  const quoted =
+    platform === "win32" ? quotePowerShellString(pattern) : shellQuote(pattern, platform);
+  return baseCommand + " " + flag + "=" + quoted;
 }
 
 export interface AdapterTestOptions extends PropertyOptions {

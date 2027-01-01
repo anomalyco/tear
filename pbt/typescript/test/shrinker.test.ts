@@ -121,7 +121,9 @@ describe("Shrinker & 5-phase execution loop", () => {
     }
     expect(flaky).toBeInstanceOf(HealthCheckError);
     expect(flaky!.code).toBe("FlakyFailure");
-    expect(flaky!.message).toContain("PBT_REPLAY=tpbt2_");
+    expect(flaky!.message).toContain(
+      process.platform === "win32" ? "$env:PBT_REPLAY='tpbt2_" : "PBT_REPLAY=tpbt2_",
+    );
   });
 
   test("formats collect() statistics table in canonical §8.3 order", () => {

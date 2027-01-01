@@ -234,7 +234,11 @@ describe("Public API, environment variables, async properties & failure DB lifec
     }
     expect(failure).toBeInstanceOf(PropertyFailureError);
     expect(failure!.minimalArgs).toEqual([[0, 1]]);
-    expect(failure!.message).toContain("PBT_REPLAY=" + failure!.token!);
+    expect(failure!.message).toContain(
+      process.platform === "win32"
+        ? "$env:PBT_REPLAY='" + failure!.token! + "';"
+        : "PBT_REPLAY=" + failure!.token!,
+    );
 
     let replayCalls = 0;
     let replayedErr: PropertyFailureError | null = null;

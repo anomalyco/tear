@@ -19,7 +19,12 @@ import {
   definedPropertyOptions,
   resolveRunConfig,
 } from "./profile.ts";
-import { type HealthCheckCode, HealthCheckError, PropertyFailureError } from "./report.ts";
+import {
+  type HealthCheckCode,
+  HealthCheckError,
+  PropertyFailureError,
+  formatEnvCommand,
+} from "./report.ts";
 import { type PropertyReport, failureSummary } from "./run-report.ts";
 import { ChoiceSource, FilterRejectedError, OverrunAbortError, sameChoices } from "./source.ts";
 import { claimReplayToken } from "./replay-scope.ts";
@@ -218,7 +223,7 @@ class PropertyDriver<Args extends unknown[]> {
         // Exploration and targeting draw from the seed; a saved or explicit replay doesn't.
         if (c.kind === "explore" || c.fallback !== null) {
           throw new Error(
-            `Generator threw: ${errorMessageOf(err)}\n  Replay seed:      PBT_SEED=${this.cfg.seed} ${this.cfg.testCommand}`,
+            `Generator threw: ${errorMessageOf(err)}\n  Replay seed:      ${formatEnvCommand("PBT_SEED", this.cfg.seed.toString(), this.cfg.testCommand)}`,
             causeOptions(err),
           );
         }
