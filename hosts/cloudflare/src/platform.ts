@@ -308,12 +308,6 @@ interface DoNode extends SocketOwner {
   inbox: GateEvent[];
   nextEvent: number;
   readonly scheduler: StepScheduler;
-  /**
-   * Live connections a past eviction retired. They outlive every wire replacement: the client's
-   * close answer (and frames still crossing the eviction) may arrive after the object was evicted
-   * again, and must be dropped on the wire rather than fail as a connection it doesn't have.
-   */
-  readonly retired: Set<string>;
   /** URL of inbound ws-open connections before they are accepted. */
   readonly pendingWsUrls: Map<string, string>;
   /** In-flight secondary handler calls (e.g. webSocketError) that must settle before quiet (#4). */
@@ -863,10 +857,8 @@ export class CloudflarePlatform implements PlatformAdapter {
           }
         }
       } else {
-        // A response (or frame) on the object's own outbound connection: never gated. Late traffic
-        // on a connection an eviction retired is dropped by the wire, which already marks it closed;
-        // a close or reset is the last word on it, so it needn't stay marked on later wires.
-        if (d.retired.has(item.conn) && (item.kind === "ws-close" || item.kind === "reset")) d.retired.delete(item.conn);
+        // A response (or frame) on the object's own outbound connection: never gated. The wire
+        // drops late traffic on a closed connection, which a past instance may have held.
         await t.runtime.run(node, () => d.wire.deliver(item), t.clock.nowNs());
       }
       await this.settleNode(t, node);
@@ -1040,7 +1032,6 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.tx = { owner: null, waiters: [], alarmChanged: false };
     // Closing it runs the object's code that listens for `request.signal`'s abort.
     runningNode.run(d.name, () => d.wire.close(true, reason));
-    // The replacement wire already marks every retired live connection closed.
     d.wire = this.newWire(t, d.name);
     if (d.store.db.inTransaction) d.store.db.run("rollback");
     d.gate.storage = 0;
@@ -1067,7 +1058,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     for (const s of [...o.sockets.values()]) {
       if (s.live !== true) continue;
       o.sockets.delete(s.conn);
-      (t.dos.get(o.name)?.retired ?? t.worker.closed).add(s.conn);
+      (t.dos.get(o.name)?.wire ?? t.worker).markClosed(s.conn);
       const ws = o.wrappers.get(s.conn);
       o.wrappers.delete(s.conn);
       if (ws !== undefined) ws.readyState = 3;
@@ -1259,11 +1250,8 @@ export class CloudflarePlatform implements PlatformAdapter {
         });
         return end;
       },
-      // A number used again would name a closed connection, or one the Worker still proxies.
-      startConn: node === this.workerNode ? t.worker?.nextConn : undefined,
+      replaces: node === this.workerNode ? t.worker : d()?.wire,
     });
-    // Closed connections stay closed across wire replacements: their late traffic may still come.
-    for (const conn of (node === this.workerNode ? t.worker?.closed : d()?.retired) ?? []) wire.markClosed(conn);
     if (t.runtime instanceof EffectRuntimeAdapter) t.runtime.bindFetch(node, wire.fetch);
     else t.wires.set(node, wire);
     return wire;
@@ -1526,7 +1514,6 @@ export class CloudflarePlatform implements PlatformAdapter {
       nextEvent: 1,
       scheduler: new StepScheduler(),
       sockets: new Map(store.sockets().map((r) => [r.conn, { conn: r.conn, peer: r.peer, tags: r.tags, url: r.url, protocol: r.protocol }])),
-      retired: new Set(),
       wrappers: new Map(),
       pendingWsUrls: new Map(),
       pendingCalls: new Set(),
