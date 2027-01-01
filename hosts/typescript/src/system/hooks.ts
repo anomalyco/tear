@@ -3314,8 +3314,8 @@ function trackBlob<T extends Blob>(blob: T, path: string): T {
 /** The in-band socket behind each instance of an app's own subclass of the `WebSocket` global. */
 const inBandSockets = new WeakMap<object, TearClientWebSocket>();
 const inBandSocket = (self: object) => rawReflectApply(rawWeakMapGet, inBandSockets, [self]) as TearClientWebSocket | undefined;
-/** What a node's socket has. The rest, like Bun's `pause`, stays native. */
-const SOCKET_KEYS = ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "ping", "pong", "terminate"];
+/** What a node's socket has. The rest stays native. */
+const SOCKET_KEYS = ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "ping", "pong", "terminate", "pause", "resume", "isPaused", "URL"];
 
 interface SocketPrototype {
   readonly proto: object;
@@ -4407,10 +4407,6 @@ export function wrapWs(m: Mod): void {
         // An object apart, so the app's members never replace the socket's own.
         const instance = Reflect.construct(EventEmitter, [], target) as EventEmitter & Mod;
         Object.defineProperty(instance, WS_SOCKET, { value: socket, configurable: true });
-        // The socket has neither, and `ws`'s own would throw here: `s.pause?.()` skips them, as on the socket.
-        for (const key of ["pause", "resume"]) {
-          if (instance[key] === native[key]) Object.defineProperty(instance, key, { value: undefined, writable: true, configurable: true });
-        }
         socket[INSTANCE] = instance;
         routeAccessors();
         return instance;

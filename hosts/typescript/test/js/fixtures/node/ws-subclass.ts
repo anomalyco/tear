@@ -92,8 +92,9 @@ export function logWsSubclass(WebSocket: any, url: string, log: unknown[], freez
     const seen: unknown[] = [name, s instanceof WebSocket, s.readyState, s.binaryType];
     log.push(seen);
     s.on("open", () => {
-      s.pause?.(); // tear's socket has neither
-      s.resume?.();
+      s.pause();
+      seen.push(["paused", s.isPaused]);
+      s.resume();
       s.send("hi");
       seen.push(["open", s.readyState, s.own?.() ?? "ws's"]);
     });
@@ -106,7 +107,7 @@ export function logWsSubclass(WebSocket: any, url: string, log: unknown[], freez
 
 /** What it logs with `ws` 8.23.4 on Node and with Bun's own, with a server that echoes. */
 export const WS_SUBCLASS_LOG = [
-  ["subclass", true, 0, "nodebuffer", ["open", 1, [true, true, 1, "the app's"]], ["onmessage", "sub hi, emitted", true], ["close", 1000, "bye, wrapped", 3]],
-  ["proxied class", true, 0, "nodebuffer", ["open", 1, "ws's"], ["onmessage", "hi", true], ["close", 1000, "bye", 3]],
-  ["proxied socket", true, 0, "nodebuffer", ["open", 1, "ws's"], ["onmessage", "hi", false], ["close", 1000, "bye", 3]],
+  ["subclass", true, 0, "nodebuffer", ["paused", true], ["open", 1, [true, true, 1, "the app's"]], ["onmessage", "sub hi, emitted", true], ["close", 1000, "bye, wrapped", 3]],
+  ["proxied class", true, 0, "nodebuffer", ["paused", true], ["open", 1, "ws's"], ["onmessage", "hi", true], ["close", 1000, "bye", 3]],
+  ["proxied socket", true, 0, "nodebuffer", ["paused", true], ["open", 1, "ws's"], ["onmessage", "hi", false], ["close", 1000, "bye", 3]],
 ];

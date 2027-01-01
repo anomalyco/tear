@@ -39,6 +39,7 @@ const OUTGOING: unique symbol = Symbol("tear.ws.outgoing");
 const TERMINATE: unique symbol = Symbol("tear.ws.terminate");
 const CLOSE: unique symbol = Symbol("tear.ws.close");
 const ABORTED: unique symbol = Symbol("tear.ws.aborted");
+const INCOMING: unique symbol = Symbol("tear.ws.incoming");
 export const INSTANCE: unique symbol = Symbol("tear.ws.instance");
 const WS_LISTENER: unique symbol = Symbol("tear.ws.listener");
 const WS_FOR_ATTR: unique symbol = Symbol("tear.ws.forAttr");
@@ -503,6 +504,64 @@ class Outgoing {
   }
 }
 
+/** What a socket gets, which waits while the app has it paused. A real one leaves it with the system, so a ping isn't answered either. */
+class Incoming {
+  paused = false;
+  private held: [m: WireMessage, arrived: number][] = [];
+  private scheduled = false;
+  private readonly take: (m: WireMessage, arrived: number) => unknown;
+  private readonly port: WsPort;
+
+  constructor(port: WsPort, take: (m: WireMessage, arrived: number) => unknown) {
+    this.port = port;
+    this.take = take;
+  }
+
+  /** Gives the socket a message, or keeps it behind those that wait. `arrived` is the socket's state now. */
+  deliver(m: WireMessage, arrived: number): unknown {
+    if (!this.paused && this.held.length === 0) return this.take(m, arrived);
+    this.held.push([m, arrived]);
+    return undefined;
+  }
+
+  /** What waits arrives after the caller returns, each message in an event of its own. */
+  resume(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    this.schedule();
+  }
+
+  private schedule(): void {
+    if (this.scheduled || this.held.length === 0) return;
+    this.scheduled = true;
+    setImmediate(this.next);
+  }
+
+  /** Drops the frames that wait, not the end behind them. */
+  dropFrames(): void {
+    this.held = this.held.filter(([m]) => m.kind === "ws-close" || m.kind === "reset");
+  }
+
+  /** The trial ended: nothing that waits matters. */
+  drop(): void {
+    this.held = [];
+  }
+
+  private readonly next = (): void => {
+    this.scheduled = false;
+    if (this.paused) return;
+    const next = this.held.shift();
+    if (next === undefined) return;
+    this.schedule();
+    try {
+      const ran = this.take(...next);
+      if (ran instanceof Promise) ran.catch((err: unknown) => this.port.fail(err));
+    } catch (err) {
+      this.port.fail(err);
+    }
+  };
+}
+
 function frameSize(body: Body): number {
   return "text" in body ? Buffer.byteLength(body.text) : Buffer.from(body.bytes, "base64").length;
 }
@@ -750,6 +809,7 @@ export class TearClientWebSocket extends EventTarget {
   [FAILURE]: HandshakeFailure = "cut"; // read once the handshake failed
   [INSTANCE]: EventTarget = this; // the socket the app has, which its events fire on
   readonly [OUTGOING]: Outgoing;
+  readonly [INCOMING]: Incoming;
 
   private readonly port: WsPort;
   readonly #asked: SocketArguments;
@@ -786,6 +846,7 @@ export class TearClientWebSocket extends EventTarget {
     this.url = new URL(asked.url).href;
     this.#asked = asked;
     this[OUTGOING] = new Outgoing(port, conn, to);
+    this[INCOMING] = new Incoming(port, (m, arrived) => this.#take(m, arrived));
     this.binaryType = binaryType;
     port.send({ conn, from: port.node(), to, kind: "ws-open", url: withoutLogin(asked.url).replace(/#$/, ""), protocols: [...asked.protocols], ...handshakeHeaders(asked.headers) });
   }
@@ -852,8 +913,14 @@ export class TearClientWebSocket extends EventTarget {
     return this.readyState === CLOSED || this.#lost;
   }
 
-  /** A message from the server on this connection. */
+  /** A message from the server on this connection. Only an open one can be paused: until then the handshake is read. */
   deliver(m: WireMessage): void {
+    if (this.readyState === CONNECTING) this.#take(m, CONNECTING);
+    else this[INCOMING].deliver(m, this.readyState);
+  }
+
+  /** `arrived` is the state the socket had then: a frame that waited still counts if the app closed the socket since. */
+  #take(m: WireMessage, arrived: number): void {
     if (this.readyState === CLOSED || this[ABORTED]) return;
     switch (m.kind) {
       case "ws-accept":
@@ -871,14 +938,14 @@ export class TearClientWebSocket extends EventTarget {
         this[INSTANCE].dispatchEvent(new Event("open"));
         return;
       case "ws-message": {
-        if (this.readyState !== OPEN) return;
+        if (arrived !== OPEN) return;
         const data = "text" in m.body ? m.body.text : binaryOf(m.body, this.binaryType);
         this[INSTANCE].dispatchEvent(this.frameEvent("message", data));
         return;
       }
       case "ws-ping":
-        if (this.readyState !== OPEN) return;
-        this.port.send({
+        if (arrived !== OPEN) return;
+        if (this.readyState === OPEN) this.port.send({
           conn: this.conn,
           from: this.port.node(),
           to: this.to,
@@ -888,7 +955,7 @@ export class TearClientWebSocket extends EventTarget {
         this[INSTANCE].dispatchEvent(this.frameEvent("ping", this.controlData(m.body)));
         return;
       case "ws-pong":
-        if (this.readyState !== OPEN) return;
+        if (arrived !== OPEN) return;
         this[INSTANCE].dispatchEvent(this.frameEvent("pong", this.controlData(m.body)));
         return;
       case "ws-close": {
@@ -957,6 +1024,7 @@ export class TearClientWebSocket extends EventTarget {
   drop(): void {
     this.readyState = CLOSED;
     this[OUTGOING].drop();
+    this[INCOMING].drop();
   }
 
   /** Closes abnormally: the peer gets a reset, and the app sees 1006 once the caller returns, or at once with `now`. */
@@ -1004,7 +1072,7 @@ export class TearClientWebSocket extends EventTarget {
   };
 }
 
-/** Adds Bun's `ping()`, `pong()` and `terminate()`, and the close codes Bun takes besides the WebSocket API's. */
+/** Adds Bun's `ping()`, `pong()`, `terminate()`, `pause()` and `resume()`, and the close codes Bun takes besides the WebSocket API's. */
 export class TearBunClientWebSocket extends TearClientWebSocket {
   protected override readonly cancelOnFalse = true;
   protected override readonly failsInClose = false;
@@ -1054,6 +1122,35 @@ export class TearBunClientWebSocket extends TearClientWebSocket {
 
   terminate(): void {
     this[TERMINATE]();
+  }
+
+  /** Stops reading, from the moment it's open. False if it's too late. */
+  pause(): boolean {
+    if (this.readyState > OPEN) return false;
+    this[INCOMING].paused = true;
+    return true;
+  }
+
+  resume(): boolean {
+    if (this.readyState > OPEN) return false;
+    this[INCOMING].resume();
+    return true;
+  }
+
+  get isPaused(): boolean {
+    return this.readyState <= OPEN && this[INCOMING].paused;
+  }
+
+  /** The old name of `url`. */
+  get URL(): string {
+    return this.url;
+  }
+
+  /** Bun's own socket reads on once it closes, and drops the frames that waited. That of `ws` stays paused and keeps them. */
+  override close(code?: number, reason?: string): void {
+    super.close(code, reason);
+    this[INCOMING].dropFrames();
+    this[INCOMING].resume();
   }
 
   /** Bun converts the data before it looks at the socket's state, and checks its size after that. */
@@ -1140,6 +1237,7 @@ export class TearServerWebSocket<Data = unknown> {
   binaryType: "nodebuffer" | "arraybuffer" | "uint8array" = "nodebuffer";
   [ABORTED] = false; // terminated by the `ws` package's shim
   readonly [OUTGOING]: Outgoing;
+  readonly [INCOMING]: Incoming;
 
   private readonly port: WsPort;
   readonly conn: string;
@@ -1166,6 +1264,7 @@ export class TearServerWebSocket<Data = unknown> {
     this.topics = topics;
     this.protocol = protocol;
     this[OUTGOING] = new Outgoing(port, conn, peer);
+    this[INCOMING] = new Incoming(port, (m, arrived) => this.take(m, arrived));
   }
 
   get closed(): boolean {
@@ -1304,14 +1403,18 @@ export class TearServerWebSocket<Data = unknown> {
 
   /** A message from the client on this connection: runs the app's handler. */
   deliver(m: WireMessage): unknown {
+    return this[INCOMING].deliver(m, this.readyState);
+  }
+
+  private take(m: WireMessage, arrived: number): unknown {
     if (this.readyState === CLOSED || this[ABORTED]) return undefined;
     switch (m.kind) {
       case "ws-message":
-        if (this.readyState !== OPEN) return undefined;
+        if (arrived !== OPEN) return undefined;
         return this.handlers.message?.(this, "text" in m.body ? m.body.text : Buffer.from(m.body.bytes, "base64"));
       case "ws-ping":
-        if (this.readyState !== OPEN) return undefined;
-        this.port.send({
+        if (arrived !== OPEN) return undefined;
+        if (this.readyState === OPEN) this.port.send({
           conn: this.conn,
           from: this.port.node(),
           to: this.peer,
@@ -1320,7 +1423,7 @@ export class TearServerWebSocket<Data = unknown> {
         });
         return this.handlers.ping?.(this, bodyBuffer(m.body));
       case "ws-pong":
-        if (this.readyState !== OPEN) return undefined;
+        if (arrived !== OPEN) return undefined;
         return this.handlers.pong?.(this, bodyBuffer(m.body));
       case "ws-close": {
         const initiated = this.readyState === CLOSING;
@@ -1341,6 +1444,7 @@ export class TearServerWebSocket<Data = unknown> {
   drop(): void {
     this.readyState = CLOSED;
     this[OUTGOING].drop();
+    this[INCOMING].drop();
     this.topics.drop(this);
   }
 
@@ -1393,6 +1497,7 @@ export class WsSocket extends EventEmitter {
     readonly protocol: string | null;
     readonly [ABORTED]: boolean;
     readonly [OUTGOING]: Outgoing;
+    readonly [INCOMING]: Incoming;
     close(code?: number, reason?: string): void;
     [CLOSE]?(code?: number, reason?: string): void;
     [TERMINATE]?(): void;
@@ -1573,6 +1678,21 @@ export class WsSocket extends EventEmitter {
     else this.inner.close();
   }
 
+  /** Stops reading. Like ws, it does nothing while the socket connects or once it's closed. */
+  pause(): void {
+    if (this.readyState === CONNECTING || this.readyState === CLOSED) return;
+    this.inner[INCOMING].paused = true;
+  }
+
+  resume(): void {
+    if (this.readyState === CONNECTING || this.readyState === CLOSED) return;
+    this.inner[INCOMING].resume();
+  }
+
+  get isPaused(): boolean {
+    return this.inner[INCOMING].paused;
+  }
+
   ping(data?: unknown, mask?: unknown, cb?: (err?: Error) => void): void {
     this.sendControl("ws-ping", data, mask, cb);
   }
@@ -1702,7 +1822,7 @@ export class WsSocket extends EventEmitter {
 // An app's own subclass inherits these: its instances don't have the socket's fields.
 Object.assign(WsSocket.prototype, { CONNECTING, OPEN, CLOSING, CLOSED, bufferedAmount: 0, binaryType: "nodebuffer" });
 // ws 8 defines these enumerable; class accessors aren't.
-makeGettersEnumerable(WsSocket, "protocol", "readyState", "url", "onopen", "onmessage", "onerror", "onclose");
+makeGettersEnumerable(WsSocket, "isPaused", "protocol", "readyState", "url", "onopen", "onmessage", "onerror", "onclose");
 
 /** What a `ws` `WebSocketServer` needs from the platform. */
 export interface WsServerHost {
