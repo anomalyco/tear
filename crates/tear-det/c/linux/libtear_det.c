@@ -73,6 +73,9 @@
 #ifndef ADDR_NO_RANDOMIZE
 #define ADDR_NO_RANDOMIZE 0x0040000UL
 #endif
+#ifndef DF_1_PIE
+#define DF_1_PIE 0x08000000
+#endif
 
 // Fixed canonical address for our raw-syscall trampoline page so execve'd children
 // inherit the parent's seccomp-bpf IP whitelist without stacking filters or dying!
@@ -3482,10 +3485,170 @@ static bool try_claim_root_slot(pid_t real_pid) {
     return __atomic_load_n(&g_shm->root_real_pid, __ATOMIC_ACQUIRE) == (uint64_t)real_pid;
 }
 
+// ---------------- Statically Linked Programs (#609) ----------------
+// A program without PT_INTERP has no dynamic loader, so neither LD_AUDIT nor LD_PRELOAD loads and
+// the inherited filter's first SIGSYS kills it. handle_execve_common refuses it instead.
+// `tear det exec` makes the same check on the program it starts (static_program in det_cmd.rs):
+// keep the two alike.
+
+// `head` holds the file's first `n` bytes; anything past them is read from `fd`.
+static bool read_program(int fd, const uint8_t *head, size_t n, uint64_t off, void *out, size_t len) {
+    if (off <= n && len <= n - off) {
+        memcpy(out, head + off, len);
+        return true;
+    }
+    return tear_raw_syscall6(SYS_pread64, fd, (long)out, (long)len, (long)off, 0, 0) == (long)len;
+}
+
+// True only for a statically linked ELF program this kernel loads itself. Another machine's program
+// (qemu through binfmt_misc), a malformed file and a dynamic loader run as a program are all false.
+static bool is_static_program(int fd, const uint8_t *head, size_t n) {
+    Elf64_Ehdr e64;
+    Elf32_Ehdr e32;
+    uint64_t phoff, dyn_off = 0, dyn_len = 0;
+    uint16_t type, machine, phentsize, phnum;
+    if (n < sizeof(e64) || memcmp(head, ELFMAG, SELFMAG) != 0 || head[EI_DATA] != ELFDATA2LSB) return false;
+    bool is64 = head[EI_CLASS] == ELFCLASS64;
+    if (is64) {
+        memcpy(&e64, head, sizeof(e64));
+        phoff = e64.e_phoff; type = e64.e_type; machine = e64.e_machine; phentsize = e64.e_phentsize; phnum = e64.e_phnum;
+    } else {
+        memcpy(&e32, head, sizeof(e32));
+        phoff = e32.e_phoff; type = e32.e_type; machine = e32.e_machine; phentsize = e32.e_phentsize; phnum = e32.e_phnum;
+    }
+#if defined(__x86_64__)
+    bool native = machine == EM_X86_64 || (!is64 && machine == EM_386);
+#elif defined(__aarch64__)
+    bool native = machine == (is64 ? EM_AARCH64 : EM_ARM);
+#endif
+    if (!native || (type != ET_EXEC && type != ET_DYN) || phnum == 0) return false;
+    if (phentsize != (is64 ? sizeof(Elf64_Phdr) : sizeof(Elf32_Phdr))) return false;
+    for (uint16_t i = 0; i < phnum; i++) {
+        Elf64_Phdr p64;
+        Elf32_Phdr p32;
+        uint64_t off = phoff + (uint64_t)i * phentsize;
+        if (is64) {
+            if (!read_program(fd, head, n, off, &p64, sizeof(p64))) return false;
+        } else {
+            if (!read_program(fd, head, n, off, &p32, sizeof(p32))) return false;
+            p64.p_type = p32.p_type; p64.p_offset = p32.p_offset; p64.p_filesz = p32.p_filesz;
+        }
+        if (p64.p_type == PT_INTERP) return false;
+        if (p64.p_type == PT_DYNAMIC) { dyn_off = p64.p_offset; dyn_len = p64.p_filesz; }
+    }
+    // A static-pie program needs PT_DYNAMIC to relocate itself. A PIE without one is a packed (UPX)
+    // dynamic program, whose stub runs the dynamic loader.
+    if (dyn_len == 0) return type == ET_EXEC;
+    // A static-pie program and a dynamic loader (`ld-linux-x86-64.so.2 ./prog`, which does load the
+    // shim) both have PT_DYNAMIC; only the program is marked as a PIE.
+    size_t entsize = is64 ? sizeof(Elf64_Dyn) : sizeof(Elf32_Dyn);
+    for (uint64_t at = 0; at + entsize <= dyn_len; at += entsize) {
+        Elf64_Dyn d64;
+        Elf32_Dyn d32;
+        if (is64) {
+            if (!read_program(fd, head, n, dyn_off + at, &d64, sizeof(d64))) return false;
+        } else {
+            if (!read_program(fd, head, n, dyn_off + at, &d32, sizeof(d32))) return false;
+            d64.d_tag = d32.d_tag; d64.d_un.d_val = d32.d_un.d_val;
+        }
+        if (d64.d_tag == DT_NULL) return false;
+        if (d64.d_tag == DT_FLAGS_1) return (d64.d_un.d_val & DF_1_PIE) != 0;
+    }
+    return false;
+}
+
+static bool may_execute(int dirfd, const char *path) {
+#ifdef SYS_faccessat2
+    long rc = tear_raw_syscall6(SYS_faccessat2, dirfd, (long)path, X_OK, AT_EACCESS, 0, 0);
+    if (rc != -ENOSYS) return rc == 0;
+#endif
+    return tear_raw_syscall6(SYS_faccessat, dirfd, (long)path, X_OK, 0, 0, 0) == 0;
+}
+
+// Says why on stderr. A caller that searches PATH itself (dash, Python) can find the same file twice,
+// through /bin and /usr/bin, so each process says it once per file.
+__attribute__((noinline))
+static void report_static_program(int dirfd, const char *path, const char *filename, bool by_fd, const char *interp) {
+    static uint64_t last_reported = 0;
+    struct stat st;
+    if (tear_raw_syscall6(SYS_newfstatat, dirfd, (long)path, (long)&st, 0, 0, 0) == 0) {
+        uint64_t pid = (uint64_t)tear_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+        uint64_t key = (pid << 32) | (uint32_t)st.st_ino;
+        if (__atomic_exchange_n(&last_reported, key, __ATOMIC_RELAXED) == key) return;
+    }
+    char target[PATH_MAX];
+    if (by_fd) {
+        long len = tear_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)filename, (long)target, sizeof(target) - 1, 0, 0);
+        if (len > 0) {
+            target[len] = '\0';
+            filename = target;
+        }
+    }
+    const char *parts[] = {
+        "tear-det: failed to exec ", filename, interp ? " (interpreter " : "", interp ? interp : "", interp ? ")" : "",
+        ": tear's shim can't load into a statically linked program\n",
+    };
+    struct iovec iov[sizeof(parts) / sizeof(parts[0])];
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) {
+        iov[i].iov_base = (void *)parts[i];
+        iov[i].iov_len = strlen(parts[i]);
+    }
+    tear_raw_syscall6(SYS_writev, 2, (long)iov, sizeof(parts) / sizeof(parts[0]), 0, 0, 0);
+}
+
+// Whether execve would end in a statically linked program, following `#!` lines as the kernel does.
+// A file it can't open or judge is left to the kernel. This also runs in vfork children, which share
+// the parent's memory, so it uses only raw system calls and the stack.
+__attribute__((noinline))
+static bool refuse_static_program(bool is_at, int dirfd, const char *filename, int flags) {
+    char fd_path[32], interp[256];
+    int nofollow = 0;
+    bool by_fd = is_at && (flags & AT_EMPTY_PATH) && filename && filename[0] == '\0';
+    if (by_fd) {
+        // fexecve: the descriptor may be O_PATH, which can only be read by opening it again.
+        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", dirfd);
+        filename = fd_path;
+    } else if (is_at && (flags & AT_SYMLINK_NOFOLLOW)) {
+        nofollow = O_NOFOLLOW;
+    }
+    const char *path = filename;
+    // The kernel follows five `#!` lines, and reads 256 bytes of each.
+    for (int depth = 0; depth <= 5; depth++) {
+        uint8_t head[1024];
+        int fd = (int)tear_raw_syscall6(SYS_openat, dirfd, (long)path, O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK | nofollow, 0, 0, 0);
+        if (fd < 0) return false;
+        long n = tear_raw_syscall6(SYS_pread64, fd, (long)head, sizeof(head), 0, 0, 0);
+        bool is_static = n > 0 && is_static_program(fd, head, (size_t)n);
+        tear_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+        if (!is_static && (n < 2 || head[0] != '#' || head[1] != '!')) return false;
+        if (!may_execute(dirfd, path)) return false;
+        if (is_static) {
+            report_static_program(dirfd, path, filename, by_fd, depth > 0 ? interp : NULL);
+            return true;
+        }
+        size_t end = n < (long)sizeof(interp) ? (size_t)n : sizeof(interp);
+        size_t from = 2, len = 0;
+        while (from < end && (head[from] == ' ' || head[from] == '\t')) from++;
+        while (from + len < end && !strchr(" \t\n", head[from + len])) len++; // strchr also finds the NUL
+        if (len == 0 || from + len == sizeof(interp)) return false;
+        memcpy(interp, head + from, len);
+        interp[len] = '\0';
+        path = interp;
+        dirfd = AT_FDCWD;
+        nofollow = 0;
+    }
+    return false;
+}
+
 static long handle_execve_common(bool is_at, int dirfd, const char *filename, char *const argv[], char *const envp[], int flags) {
     if (g_strict_exec) {
         CNT(cnt_execve_blocked);
         return -EACCES;
+    }
+    // ENOTSUP, because a PATH search goes on after EACCES and Node runs the file as a shell script after ENOEXEC.
+    if (refuse_static_program(is_at, dirfd, filename, flags)) {
+        CNT(cnt_execve_blocked);
+        return -ENOTSUP;
     }
     CNT(cnt_execve);
     __atomic_store_n(&g_io_dirty, 1, __ATOMIC_RELAXED);

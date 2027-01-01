@@ -226,6 +226,17 @@ fn validate_program(prog: &OsStr) -> CliResult<PathBuf> {
         .map_err(|err| CliError::new(format!("failed to exec {prog:?}: {err}")))?;
     check_shebang_interpreter(&path)
         .map_err(|err| CliError::new(format!("failed to exec {prog:?}: {err}")))?;
+    #[cfg(target_os = "linux")]
+    if let Some(found) = static_program(&path) {
+        let interpreter = if found == path {
+            String::new()
+        } else {
+            format!(" (interpreter {found:?})")
+        };
+        return Err(CliError::new(format!(
+            "failed to exec {prog:?}{interpreter}: tear's shim can't load into a statically linked program"
+        )));
+    }
     Ok(path)
 }
 
@@ -542,6 +553,120 @@ fn check_shebang_interpreter(path: &Path) -> std::io::Result<()> {
     } else {
         resolve_program(interpreter.as_os_str()).map(|_| ())
     }
+}
+
+/// The statically linked program that running `path` ends in, following `#!` lines as the kernel
+/// does: five at most, 256 bytes of each, and a bare interpreter name is relative to the current
+/// directory. The shim makes the same check for child processes (`refuse_static_program` in
+/// `libtear_det.c`): keep the two alike.
+#[cfg(target_os = "linux")]
+fn static_program(path: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut path = path.to_path_buf();
+    for _ in 0..=5 {
+        check_program_file(&path).ok()?;
+        let file = std::fs::File::open(&path).ok()?;
+        if is_static_program(&file).unwrap_or(false) {
+            return Some(path);
+        }
+        let mut line = Vec::new();
+        (&file).take(256).read_to_end(&mut line).ok()?;
+        let complete = line.len() < 256;
+        let rest = line.strip_prefix(b"#!")?;
+        let start = rest.iter().position(|b| !b" \t".contains(b))?;
+        let rest = &rest[start..];
+        let name = match rest.iter().position(|b| b" \t\n\0".contains(b)) {
+            Some(end) => &rest[..end],
+            None if complete => rest,
+            None => return None,
+        };
+        if name.is_empty() {
+            return None;
+        }
+        path = PathBuf::from(OsString::from_vec(name.to_vec()));
+    }
+    None
+}
+
+/// True only for a statically linked ELF program this kernel loads itself. Another machine's
+/// program (qemu through binfmt_misc), a malformed file and a dynamic loader run as a program
+/// (`ld-linux-x86-64.so.2 ./prog`, which does load the shim) are all false.
+#[cfg(target_os = "linux")]
+fn is_static_program(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+
+    const DT_NULL: u64 = 0;
+    const DT_FLAGS_1: u64 = 0x6fff_fffb;
+    const DF_1_PIE: u64 = 0x0800_0000;
+
+    let mut head = [0u8; 64];
+    file.read_exact_at(&mut head, 0)?;
+    // ELF, little-endian.
+    if !head.starts_with(b"\x7fELF") || head[5] != 1 {
+        return Ok(false);
+    }
+    let is64 = head[4] == 2;
+    let half = |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let word = |bytes: &[u8], at: usize| {
+        let mut word = [0u8; 8];
+        let len = if is64 { 8 } else { 4 };
+        word[..len].copy_from_slice(&bytes[at..at + len]);
+        u64::from_le_bytes(word)
+    };
+    let (kind, machine) = (half(&head, 16), half(&head, 18));
+    let native = if cfg!(target_arch = "x86_64") {
+        machine == libc::EM_X86_64 || (!is64 && machine == libc::EM_386)
+    } else {
+        machine == if is64 { libc::EM_AARCH64 } else { libc::EM_ARM }
+    };
+    let (phoff, phentsize, phnum) = if is64 {
+        (word(&head, 32), half(&head, 54), half(&head, 56))
+    } else {
+        (word(&head, 28), half(&head, 42), half(&head, 44))
+    };
+    let expected_phentsize = if is64 { 56 } else { 32 };
+    if !native
+        || !matches!(kind, libc::ET_EXEC | libc::ET_DYN)
+        || phentsize != expected_phentsize
+        || phnum == 0
+    {
+        return Ok(false);
+    }
+
+    let mut dynamic = None;
+    for i in 0..phnum {
+        let mut entry = [0u8; 56];
+        let entry = &mut entry[..usize::from(phentsize)];
+        let at = phoff.saturating_add(u64::from(i) * u64::from(phentsize));
+        file.read_exact_at(entry, at)?;
+        match u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) {
+            libc::PT_INTERP => return Ok(false),
+            libc::PT_DYNAMIC if is64 => dynamic = Some((word(entry, 8), word(entry, 32))),
+            libc::PT_DYNAMIC => dynamic = Some((word(entry, 4), word(entry, 16))),
+            _ => {}
+        }
+    }
+    let Some((offset, len)) = dynamic.filter(|&(_, len)| len > 0) else {
+        // A static-pie program needs PT_DYNAMIC to relocate itself. A PIE without one is a packed
+        // (UPX) dynamic program, whose stub runs the dynamic loader.
+        return Ok(kind == libc::ET_EXEC);
+    };
+    // A static-pie program and a dynamic loader both have PT_DYNAMIC; only the program is marked
+    // as a PIE.
+    let size = if is64 { 16 } else { 8 };
+    for i in 0..len / size as u64 {
+        let mut entry = [0u8; 16];
+        let entry = &mut entry[..size];
+        file.read_exact_at(entry, offset.saturating_add(i * size as u64))?;
+        match word(entry, 0) {
+            DT_NULL => break,
+            DT_FLAGS_1 => return Ok(word(entry, size / 2) & DF_1_PIE != 0),
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(unix)]

@@ -248,6 +248,22 @@ A system's non-browser process hosts and the driver of a system or component ena
 
 Ring 1 is a desktop feature. A host inside an iOS or Android app gets no native sandbox and no injected shims: a mobile run's determinism is what the host provides (its virtual clock, its task scheduler) and the platform's own scheduling. That is why the [mobile page](/tear-docs/mbt/mobile/) talks about host-side determinism rather than rings.
 
+### Statically linked programs
+
+On Linux the shim gets into a process through the dynamic loader, which a statically linked program doesn't use: most Go programs (`go` itself, `esbuild`), `busybox` and static musl builds, for example. Such a program would run on the real clock with real entropy, so tear refuses to run it. `tear det exec` exits 3:
+
+```text
+error: failed to exec "./server": tear's shim can't load into a statically linked program
+```
+
+When a program already running under the shim starts one, the start fails with `ENOTSUP` ("Operation not supported"). The reason goes to the new process's standard error, so a program that captures it, as Node's `spawn()` does by default, may show only the error code:
+
+```text
+tear-det: failed to exec ./server: tear's shim can't load into a statically linked program
+```
+
+Use a dynamically linked build of the program instead. A dynamic program that UPX packed is refused too if it was built without PIE, since it looks the same. Three cases aren't caught: a host that `tear test` starts directly, a program file you can execute but not read, and, in a container where the shim can't install its seccomp filter (Docker's default profile), a program started by another one.
+
 ### In containers
 
 Ring 0 isolates a host in new Linux user, network and UTS namespaces with `unshare()`. A container running under a seccomp profile that denies it (Kubernetes and containerd's `RuntimeDefault`, a pod without `CAP_SYS_ADMIN`), stock Ubuntu 23.10+ / 24.04 with `kernel.apparmor_restrict_unprivileged_userns=1` (where `unshare()` succeeds but AppArmor denies `uid_map`/`gid_map`, `sethostname` and bringing `lo` up with `EPERM`), or a host with user namespaces disabled makes namespace setup return `EPERM`, and `tear test` stops before the first step with:

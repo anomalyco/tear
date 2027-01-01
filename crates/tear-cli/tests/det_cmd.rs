@@ -1391,3 +1391,226 @@ fn det_exec_existing_shm_timer_mode_is_page_backed() {
         "without --timer-mode an existing SHM must use its stored timer mode"
     );
 }
+
+#[cfg(target_os = "linux")]
+const STATIC_REFUSAL: &str = "tear's shim can't load into a statically linked program";
+
+#[cfg(target_os = "linux")]
+fn det_exec_in(dir: &std::path::Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(tear_bin())
+        .args(["det", "exec", "--no-namespaces", "--"])
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run tear det exec");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn det_exec_refuses_statically_linked_programs_and_runs_dynamic_ones() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = dir.path();
+    std::fs::write(
+        dir.join("clock.c"),
+        "#include <stdio.h>\n#include <time.h>\nint main(void) { printf(\"%ld\\n\", (long)time(NULL)); return 0; }\n",
+    )
+    .expect("write c source");
+    let compile = |name: &str, flags: &[&str]| {
+        let out = Command::new("cc")
+            .args(flags)
+            .args(["-o", name, "clock.c"])
+            .current_dir(dir)
+            .output()
+            .expect("invoke cc");
+        if !out.status.success() {
+            eprintln!(
+                "skipping {name}: cc {flags:?} failed (is static libc installed?): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        out.status.success()
+    };
+
+    // A dynamic program runs on the virtual clock, also when its loader is run as the program:
+    // the loader has no PT_INTERP either, but it does load the shim.
+    assert!(compile("dynamic", &[]), "cc can't build a dynamic program");
+    let loader = if cfg!(target_arch = "aarch64") {
+        "/lib/ld-linux-aarch64.so.1"
+    } else {
+        "/lib64/ld-linux-x86-64.so.2"
+    };
+    let through_loader = format!("{loader} ./dynamic");
+    for args in [
+        &["./dynamic"][..],
+        &["sh", "-c", "./dynamic"],
+        &[loader, "./dynamic"],
+        &["sh", "-c", &through_loader],
+    ] {
+        assert_eq!(
+            det_exec_in(dir, args),
+            (Some(0), "1767225600\n".to_owned(), String::new()),
+            "{args:?}"
+        );
+    }
+
+    for (name, flag) in [("static", "-static"), ("static-pie", "-static-pie")] {
+        if !compile(name, &[flag]) {
+            continue;
+        }
+        let program = format!("./{name}");
+        assert_eq!(
+            det_exec_in(dir, &[&program]),
+            (
+                Some(3),
+                String::new(),
+                format!("error: failed to exec \"{program}\": {STATIC_REFUSAL}\n")
+            )
+        );
+        let (code, stdout, stderr) = det_exec_in(dir, &["sh", "-c", &program]);
+        assert_eq!((code, stdout.as_str()), (Some(126), ""), "{stderr}");
+        assert!(
+            stderr.starts_with(&format!(
+                "tear-det: failed to exec {program}: {STATIC_REFUSAL}\n"
+            )),
+            "{stderr}"
+        );
+
+        // A script names its interpreter too.
+        let interpreter = dir.join(name);
+        let interpreter = interpreter.to_str().expect("utf8 path");
+        std::fs::write(dir.join("script"), format!("#! {interpreter} -x\n")).expect("write script");
+        std::fs::set_permissions(dir.join("script"), std::fs::Permissions::from_mode(0o755))
+            .expect("make script executable");
+        let (code, _, stderr) = det_exec_in(dir, &["./script"]);
+        assert_eq!(code, Some(3), "{stderr}");
+        assert_eq!(
+            stderr,
+            format!("error: failed to exec \"./script\" (interpreter {interpreter:?}): {STATIC_REFUSAL}\n")
+        );
+        let (code, _, stderr) = det_exec_in(dir, &["sh", "-c", "./script"]);
+        assert_eq!(code, Some(126), "{stderr}");
+        assert!(
+            stderr.starts_with(&format!(
+                "tear-det: failed to exec ./script (interpreter {interpreter}): {STATIC_REFUSAL}\n"
+            )),
+            "{stderr}"
+        );
+
+        // dash looks in every PATH directory itself: one file found twice is reported once.
+        let search = format!("PATH={0}:{0}/. {name}", dir.display());
+        let (code, _, stderr) = det_exec_in(dir, &["sh", "-c", &search]);
+        assert_eq!(code, Some(126), "{stderr}");
+        assert_eq!(stderr.matches(STATIC_REFUSAL).count(), 1, "{stderr}");
+    }
+}
+
+/// An ELF program of bare headers: one segment for each type in `segments`.
+#[cfg(target_os = "linux")]
+fn elf_headers(is64: bool, little_endian: bool, machine: u16, segments: &[u32]) -> Vec<u8> {
+    let (word, ehsize, phentsize) = if is64 { (8, 64, 56) } else { (4, 52, 32) };
+    let number = |value: u64, len: usize| {
+        let mut bytes = value.to_le_bytes()[..len].to_vec();
+        if !little_endian {
+            bytes.reverse();
+        }
+        bytes
+    };
+    let mut elf = b"\x7fELF".to_vec();
+    elf.extend([1 + u8::from(is64), 2 - u8::from(little_endian), 1]);
+    elf.resize(16, 0);
+    for (value, len) in [
+        (2, 2), // ET_EXEC
+        (u64::from(machine), 2),
+        (1, 4),
+        (0, word),
+        (ehsize, word), // e_phoff
+        (0, word),
+        (0, 4),
+        (ehsize, 2),
+        (phentsize, 2),
+        (segments.len() as u64, 2),
+    ] {
+        elf.extend(number(value, len));
+    }
+    elf.resize(ehsize as usize, 0);
+    for &segment in segments {
+        let end = elf.len() + phentsize as usize;
+        elf.extend(number(u64::from(segment), 4));
+        elf.resize(end, 0);
+    }
+    elf
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn det_exec_reads_elf_headers_of_every_class_and_leaves_other_machines_to_the_kernel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const LOAD: u32 = 1;
+    const INTERP: u32 = 3;
+    const PPC64: u16 = 21;
+    const X86_64: u16 = 62;
+    const AARCH64: u16 = 183;
+    let (native64, native32, other64) = if cfg!(target_arch = "aarch64") {
+        (AARCH64, 40, X86_64)
+    } else {
+        (X86_64, 3, AARCH64)
+    };
+    let mut truncated = elf_headers(true, true, native64, &[LOAD, LOAD]);
+    truncated.truncate(100);
+    // What UPX makes of a dynamic PIE: ET_DYN, with neither PT_INTERP nor PT_DYNAMIC.
+    let mut packed = elf_headers(true, true, native64, &[LOAD]);
+    packed[16] = 3;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = dir.path();
+    for (name, refused, elf) in [
+        ("static64", true, elf_headers(true, true, native64, &[LOAD])),
+        (
+            "static32",
+            true,
+            elf_headers(false, true, native32, &[LOAD]),
+        ),
+        (
+            "interp64",
+            false,
+            elf_headers(true, true, native64, &[LOAD, INTERP]),
+        ),
+        (
+            "interp32",
+            false,
+            elf_headers(false, true, native32, &[LOAD, INTERP]),
+        ),
+        (
+            "other-machine",
+            false,
+            elf_headers(true, true, other64, &[LOAD]),
+        ),
+        (
+            "big-endian",
+            false,
+            elf_headers(true, false, PPC64, &[LOAD]),
+        ),
+        ("truncated", false, truncated),
+        ("packed", false, packed),
+    ] {
+        std::fs::write(dir.join(name), elf).expect("write elf");
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755))
+            .expect("make elf executable");
+        let program = format!("./{name}");
+        for args in [&[program.as_str()][..], &["sh", "-c", &program]] {
+            let (code, _, stderr) = det_exec_in(dir, args);
+            assert_eq!(
+                stderr.contains(STATIC_REFUSAL),
+                refused,
+                "{args:?} exited {code:?}: {stderr}"
+            );
+        }
+    }
+}
