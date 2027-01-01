@@ -37,7 +37,7 @@ function frame(data: string | ArrayBuffer | ArrayBufferView): Body {
 export type BinaryType = "arraybuffer" | "blob";
 
 /** What a new socket starts with: the open trial's Worker decides (`installPlatformGlobals`). */
-const NEWEST = { binaryType: "blob" as BinaryType, halfOpen: false };
+const NEWEST = { binaryType: "blob" as BinaryType, halfOpen: false, throwStops: false };
 let defaults = NEWEST;
 
 /** An incoming frame: text, or an `ArrayBuffer`. */
@@ -94,6 +94,12 @@ function defineConstants(target: object, constants: Record<string, number>): voi
   for (const [name, value] of Object.entries(constants)) Object.defineProperty(target, name, { value, enumerable: true, configurable: true });
 }
 
+/**
+ * The sockets whose connection ended without a close by the app or the platform: `send()` and
+ * `close()` do nothing on them. Kept here, where nothing the app puts on a socket can replace it.
+ */
+const gone = new WeakSet<TearWebSocket>();
+
 /** One end of a WebSocket. */
 export class TearWebSocket extends EventTarget {
   readyState = READY_CONNECTING;
@@ -111,6 +117,8 @@ export class TearWebSocket extends EventTarget {
   private binary = defaults.binaryType;
   /** The peer's close is left to the app to answer: the Worker's date says, or `accept({ allowHalfOpen })`. */
   halfOpen = defaults.halfOpen;
+  /** A listener that throws keeps the event from those after it, and its error goes to whoever dispatched the event. */
+  readonly throwStops = defaults.throwStops;
   /** The peer closed it and the platform left the answer to the app, which can still send and close. */
   private unanswered = false;
   private localAttachment: unknown = null;
@@ -251,6 +259,7 @@ export class TearWebSocket extends EventTarget {
           void Promise.resolve(result).then(undefined, rejected);
         }
       } catch (err) {
+        if (this.throwStops) ev.stopImmediatePropagation();
         this.listenerFailed(err);
       }
     };
@@ -296,6 +305,20 @@ export class TearWebSocket extends EventTarget {
     if (at === -1) return;
     entries.splice(at, 1);
     if (entries.length === 0) this.registered.delete(entry.listener);
+  }
+
+  /** The app's own dispatch: what a listener throws is thrown here (`throwStops`), or only reported. */
+  override dispatchEvent(ev: Event): boolean {
+    const outer = this.listenerErrors;
+    const threw: unknown[] = [];
+    this.listenerErrors = this.throwStops ? threw : null;
+    try {
+      const result = super.dispatchEvent(ev);
+      if (threw.length > 0) throw threw[0];
+      return result;
+    } finally {
+      this.listenerErrors = outer;
+    }
   }
 
   /** How many registrations the socket keeps, for tests: one the target dropped must not linger. */
@@ -379,6 +402,7 @@ export class TearWebSocket extends EventTarget {
   }
 
   send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
+    if (gone.has(this)) return;
     if (this.done) throw new TypeError("Can't call WebSocket send() after close().");
     if (data instanceof Blob) {
       const waiting = { reading: data };
@@ -429,7 +453,7 @@ export class TearWebSocket extends EventTarget {
   receive(body: Body): void {
     const data = frameData(body);
     const ev = new MessageEvent("message", { data: typeof data !== "string" && this.binary === "blob" ? new Blob([data]) : data });
-    this.dispatchEvent(ev);
+    super.dispatchEvent(ev);
   }
 
   /**
@@ -441,12 +465,14 @@ export class TearWebSocket extends EventTarget {
     this.unanswered = unanswered;
     const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };
     Object.assign(ev, { code, reason, wasClean });
-    this.dispatchEvent(ev);
+    super.dispatchEvent(ev);
   }
 
   /** A listener threw `err`, which ends the connection: `error` listeners run, as workerd's. */
   errored(err: unknown): void {
-    this.dispatchEvent(new ErrorEvent("error", { message: `Uncaught ${String(err)}`, error: err }));
+    if (!this.done) gone.add(this);
+    this.readyState = READY_CLOSED;
+    super.dispatchEvent(new ErrorEvent("error", { message: `Uncaught ${String(err)}`, error: err }));
   }
 }
 

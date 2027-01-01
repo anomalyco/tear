@@ -294,3 +294,33 @@ for (const first of ["the platform", "the hooks"]) {
     expect(members()).toEqual(before);
   });
 }
+
+test.each([true, false])("what a listener throws on the app's own dispatch goes to the app before the date, and is only reported from it (throwStops: %s)", (throwStops) => {
+  installPlatformGlobals(() => 0n, { binaryType: "blob", halfOpen: false, throwStops });
+  try {
+    const ws = new TearWebSocket("pair");
+    const ran: string[] = [];
+    const reported: unknown[] = [];
+    const err = new Error("planned");
+    ws.addEventListener("app", () => { throw err; }, { once: true });
+    ws.addEventListener("app", () => void ran.push("next"));
+    ws.addEventListener("message", () => {
+      for (let i = 0; i < 2; i += 1) {
+        try {
+          ran.push(String(ws.dispatchEvent(new Event("app"))));
+        } catch (e) {
+          ran.push(e === err ? "threw" : "another error");
+        }
+      }
+      throw "its own";
+    });
+    ws.captureListenerErrors((e) => reported.push(e));
+    ws.receive({ text: "x" });
+    expect(ran).toEqual(throwStops ? ["threw", "next", "true"] : ["next", "true", "next", "true"]);
+    expect(reported).toEqual(throwStops ? [] : [err]);
+    // Only what the message's own listener threw ends its connection.
+    expect(ws.takeListenerErrors()).toEqual(["its own"]);
+  } finally {
+    uninstallPlatformGlobals();
+  }
+});

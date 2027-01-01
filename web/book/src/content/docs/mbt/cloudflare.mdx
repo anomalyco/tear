@@ -178,18 +178,21 @@ A WebSocket the Worker accepted with `ws.accept()` keeps its request running whi
 
 ## Compatibility date
 
-tear follows `compatibility_date` and `compatibility_flags` for two things, both on WebSockets the app holds with `ws.accept()`:
+tear follows `compatibility_date` and `compatibility_flags` for three things, all on WebSockets the app holds with `ws.accept()`:
 
 | On from | On / off whatever the date | What it does |
 |---|---|---|
 | 2026-03-17 | `websocket_standard_binary_type` / `no_websocket_standard_binary_type` | `binaryType` starts as `"blob"`, so a binary message's `data` is a `Blob`. Before, it starts as `"arraybuffer"`. |
-| 2026-04-07 | `web_socket_auto_reply_to_close` / `web_socket_manual_reply_to_close` | The platform answers a close from the other side. Before, that's left to the app, which calls `close()`: until then the other side waits, and a Worker's socket counts as open. If its `close` listener throws, the connection ends with 1006. workerd does that only for dates before 2026-09-15; tear doesn't follow the later change. |
+| 2026-04-07 | `web_socket_auto_reply_to_close` / `web_socket_manual_reply_to_close` | The platform answers a close from the other side. Before, that's left to the app, which calls `close()`: until then the other side waits, and a Worker's socket counts as open. |
+| 2026-09-15 | `spec_compliant_dispatch_exceptions` / `no_spec_compliant_dispatch_exceptions` | When a listener throws, the event's other listeners still run. Before, those after it are skipped, a `close` listener that throws gets the socket an `error` event and ends the connection if it isn't closed yet, and the app's own `dispatchEvent` throws the error. |
+
+A `message` listener that throws gets the socket an `error` event and ends the connection with 1006, whatever the date; the app can still call `send()` on that socket, which then does nothing. A rejection ends nothing. tear records both as an event in `w.events`, `webSocketMessage.failed` or `webSocketClose.failed`, but a trial can pass with one: check for it if your test should have none. The third flag changes only WebSockets here: on workerd it covers every `EventTarget` and `AbortSignal`.
 
 `ws.accept({ allowHalfOpen })` overrides the second for one socket: `true` leaves the answer to the app, `false` to the platform.
 
-With no date, both are on: `wrangler dev` then uses its newest date too. The rest of the emulation is the same for every date.
+With no date, all three are on: `wrangler dev` then uses its newest date too. The rest of the emulation is the same for every date.
 
-Neither applies to a socket accepted with `ctx.acceptWebSocket`. Its `webSocketMessage` always gets an `ArrayBuffer`, and its close is always the app's to answer.
+None of this changes the handlers of a socket accepted with `ctx.acceptWebSocket`. Its `webSocketMessage` always gets an `ArrayBuffer`, and its close is always the app's to answer.
 
 **If `webSocketClose` doesn't call `ws.close()`, the client waits.** As on workerd, nothing answers for the app, at any date or with no `webSocketClose` at all. The client gets its `close` event when the app does call `ws.close()`, or a 1006 when the object is evicted or reset. In production that takes about 10 s with the object idle. tear evicts only when the test does (`env.evict`), so a client action that waits for the close can fail as [`pending-act`](/tear-docs/mbt/systems/). If `webSocketClose` ends without closing the socket, the object emits `webSocketClose.unanswered`, whose data names the peer's connection: the client's, or the Worker's if it relays between two sockets. When a trial fails, `tear test` prints it under the step it happened in. It's also in `w.events`, in `tear test --json` and in a recording (`--record`, then `tear view`). It fails nothing by itself: an app may close the socket later, or its client may not wait.
 

@@ -1,9 +1,10 @@
 /**
- * What a WebSocket does by the Worker's compatibility date and flags: `binaryType`'s default, and
- * who answers the peer's close. The expectations were recorded from workerd 1.20261216.1, except
- * that a socket whose connection is lost after the peer's close ends here (`readyState` 3, not 2).
+ * What a WebSocket does by the Worker's compatibility date and flags: `binaryType`'s default, who
+ * answers the peer's close, and what a listener that throws stops. The expectations were recorded
+ * from workerd 1.20261216.1, except that a socket whose connection is lost after the peer's close
+ * ends here (`readyState` 3, not 2).
  */
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,10 +18,12 @@ import { MS, Rig, T0 } from "./helpers.ts";
 
 const BLOB = ["websocket_standard_binary_type", "no_websocket_standard_binary_type"] as const;
 const REPLY = ["web_socket_auto_reply_to_close", "web_socket_manual_reply_to_close"] as const;
+const REPORT = ["spec_compliant_dispatch_exceptions", "no_spec_compliant_dispatch_exceptions"] as const;
 
 test.each([
   ["blobMessages", "2026-03-16", "2026-03-17", BLOB],
   ["autoReplyToClose", "2026-04-06", "2026-04-07", REPLY],
+  ["reportThrows", "2026-09-14", "2026-09-15", REPORT],
 ] as const)("%s is off up to %s and on from %s, unless a flag says; without a date it's on", (behaviour, before, since, [on, off]) => {
   const has = (compatibilityDate: string | null, ...compatibilityFlags: string[]) => compatible({ compatibilityDate, compatibilityFlags }, behaviour);
   expect([has(before), has(since), has(null)]).toEqual([false, true, true]);
@@ -35,6 +38,7 @@ const dir = mkdtempSync(join(tmpdir(), "tear-cf-ws-compat-"));
 writeFileSync(
   join(dir, "worker.js"),
   `const log = [];
+  const room = new Set();
   function listen(ws, ctx) {
     ws.addEventListener("message", async ({ data }) => {
       if (data === "timer") return void setTimeout(() => log.push("timer"), 2000);
@@ -44,15 +48,39 @@ writeFileSync(
       ws.send(data);
       ws.send("sent");
     });
-    ws.addEventListener("error", (e) => log.push("error:" + e.error.message + ":" + ws.readyState));
+    ws.addEventListener("message", ({ data }) => {
+      if (data === "abort") ctx.abort("planned");
+      if (data === "fail") {
+        // The second write is unconfirmed when the object fails: what it sends from there is held.
+        ctx.storage.put("k", 1).then(() => {
+          ctx.storage.put("k", 2);
+          const aborter = new AbortController();
+          fetch("http://payments.tear.test/", { signal: aborter.signal }).catch(() => {});
+          aborter.abort();
+        });
+        ctx.blockConcurrencyWhile(async () => { throw new Error("failed"); });
+      }
+      if (data === "block") ctx.blockConcurrencyWhile(() => fetch("http://payments.tear.test/"));
+      if (data === "throw undefined") throw undefined;
+      if (data === "join") room.add(ws);
+      if (data === "hi") for (const member of room) member.send("B:" + data);
+      if (data.startsWith?.("closed")) ws.close(4100, "mine");
+      if (data.endsWith?.("then throws")) setTimeout(() => {
+        try { ws.send("late"); log.push("ignored:" + ws.readyState); } catch (e) { log.push(e.name + ":" + ws.readyState); }
+      }, 1000);
+      if (data === "fail" || data.endsWith?.("throw") || data.endsWith?.("throws")) throw new Error("planned");
+    });
+    ws.addEventListener("error", (e) => log.push("error:" + e.error?.message + ":" + ws.readyState));
     ws.addEventListener("close", (e) => {
       log.push("close:" + e.code + ":" + e.reason + ":" + ws.readyState);
       if (e.reason === "answer") (ws.send("late"), ws.close(4100, "mine"), log.push("answered:" + ws.readyState));
       if (e.reason === "lost") setTimeout(() => { log.push("lost:" + ws.readyState); try { ws.send("late"); } catch {} }, 1000);
       if (e.reason === "answer later") setTimeout(() => ws.close(4100, "later"), 1000);
-      if (e.reason === "throw") throw new Error("planned");
       if (e.reason === "abort") (ctx.storage.put("x", 1), ws.close(4100, "mine"), ctx.abort("planned"));
+      if (e.reason === "throw undefined") throw undefined;
+      if (e.reason === "throw" || e.code === 1006) throw new Error("planned");
     });
+    for (const type of ["message", "close"]) ws.addEventListener(type, (e) => void ((e.data ?? e.reason) === "throw" && log.push("next:" + type)));
   }
   // ?half=<JSON>: accept()'s allowHalfOpen.
   const half = ({ url }) => {
@@ -70,6 +98,10 @@ writeFileSync(
     fetch(request) {
       const path = new URL(request.url).pathname;
       if (path === "/object/log") return Response.json(log);
+      if (path === "/object/say") {
+        for (const member of room) member.send("http");
+        return new Response("said");
+      }
       if (path === "/object" || path === "/relay") return serve(half(request), this.ctx);
       const [client, server] = Object.values(new WebSocketPair());
       if (path === "/hibernatable") (this.ctx.acceptWebSocket(server), server.serializeAttachment(["kept"]));
@@ -320,13 +352,111 @@ test("with a manual reply, what a Worker's socket left runs until the app answer
   }
 });
 
-test.each(owners)("with a manual reply, a close listener that throws ends the connection (%s)", async (owner) => {
-  await boot(REPLY[1]);
-  const ws = await open(`/${owner}`);
-  rig.wsClose(ws, 4002, "throw");
+describe.each(owners)("a listener that throws (%s)", (owner) => {
+  test.each([
+    ["before", [REPORT[1]], []],
+    ["from", [REPORT[0]], ["next:message"]],
+  ] as const)("in a message ends the connection, %s the date the listeners after it run", async (_, flags, next) => {
+    await boot(...flags);
+    const ws = await open(`/${owner}`);
+    rig.wsSend(ws, "throw");
+    rig.wsSend(ws, "crossing");
+    await settled();
+    expect(rig.frames(ws)).toEqual(["ws-accept", "throw", "reset"]);
+    expect(await log(owner)).toEqual([...next, "error:planned:3"]);
+  });
+
+  test.each([
+    ["before its date it gets an error event and ends the connection", [REPORT[1], REPLY[1]], ["reset"], ["close:4002:throw:2", "error:planned:3"]],
+    ["before its date it gets an error event after the platform's answer", [REPORT[1]], ["close:4002:throw"], ["close:4002:throw:3", "error:planned:3"]],
+    ["from its date the connection waits for the app", [REPORT[0], REPLY[1]], [], ["close:4002:throw:2", "next:close"]],
+  ] as const)("in a close: %s", async (_, flags, frames, logged) => {
+    await boot(...flags);
+    const ws = await open(`/${owner}`);
+    rig.wsClose(ws, 4002, "throw");
+    await settled();
+    expect(rig.frames(ws)).toEqual(["ws-accept", ...frames]);
+    expect(await log(owner)).toEqual([...logged]);
+  });
+
+  test.each(["wsReset", "wsClose"] as const)("in a close ends nothing more when the connection was lost (%s)", async (how) => {
+    await boot(REPORT[1], REPLY[1]);
+    const ws = await open(`/${owner}`);
+    if (how === "wsReset") rig.wsReset(ws);
+    else rig.wsClose(ws, 1006);
+    await settled();
+    expect(rig.frames(ws)).toEqual(["ws-accept"]);
+    expect((await log(owner)).map((l) => l.split(":")[0])).toEqual(["close"]);
+  });
+
+  test("afterwards send() does nothing, or throws if the app had closed the socket", async () => {
+    await boot();
+    for (const [message, end, later] of [["then throws", "reset", "ignored:3"], ["closed, then throws", "close:4100:mine", "TypeError:3"]] as const) {
+      const ws = await open(`/${owner}`);
+      const other = await open(`/${owner}`);
+      rig.wsSend(ws, message);
+      await settled();
+      await rig.timers(owner === "worker" ? "worker" : "do:Room/a", rig.T + 1000n * MS);
+      await settled();
+      expect(rig.frames(ws)).toEqual(["ws-accept", message, end]);
+      expect((await log(owner)).at(-1)).toBe(later);
+      rig.wsClose(other, 4002, "bye");
+      await settled();
+    }
+  });
+
+  test("undefined still throws", async () => {
+    await boot(REPORT[1], REPLY[1]);
+    const [message, close] = [await open(`/${owner}`), await open(`/${owner}`)];
+    rig.wsSend(message, "throw undefined");
+    rig.wsClose(close, 4002, "throw undefined");
+    await settled();
+    expect([message, close].map((ws) => rig.frames(ws).at(-1))).toEqual(["reset", "reset"]);
+    expect(rig.replies.flatMap((r) => r.events).filter((e) => e.name.endsWith(".failed")).map((e) => [e.name, e.data])).toEqual([
+      ["webSocketMessage.failed", "undefined"],
+      ["webSocketClose.failed", "undefined"],
+    ]);
+  });
+});
+
+test("one client's message that makes the listener throw leaves a room's other clients connected", async () => {
+  await boot();
+  const [a, b] = [await open("/object"), await open("/object")];
+  rig.wsSend(a, "join");
+  rig.wsSend(b, "join");
+  rig.wsSend(a, "throw");
   await settled();
-  expect(rig.frames(ws)).toEqual(["ws-accept", "reset"]);
-  expect(await log(owner)).toEqual(["close:4002:throw:2", "error:planned:3"]);
+  rig.wsSend(b, "hi");
+  await settled();
+  expect(await get("/object/say")).toBe("said");
+  expect(rig.frames(a)).toEqual(["ws-accept", "join", "throw", "reset"]);
+  expect(rig.frames(b)).toEqual(["ws-accept", "join", "hi", "B:hi", "http"]);
+});
+
+test("an object's listener that throws sends nothing on a connection lost while the message waited", async () => {
+  await boot(REPORT[0]);
+  const ws = await open("/object");
+  rig.wsSend(ws, "block");
+  rig.wsSend(ws, "throw");
+  rig.wsReset(ws);
+  await settled();
+  rig.pay(rig.payments[0]!);
+  await settled();
+  const sent = rig.replies.flatMap((r) => r.out).filter((m) => m.from === "do:Room/a" && m.to === "worker");
+  expect(sent.map((m) => m.kind)).toEqual(["ws-accept", "ws-message", "ws-message"]);
+  expect(await log("object")).toEqual(["next:message", "error:planned:3"]);
+});
+
+test.each([
+  ["abort", "close:1006:Connection ended"],
+  ["fail", "reset"],
+])("an object reset by the listener that throws (%s) ends its connection once", async (how, end) => {
+  await boot();
+  const ws = await open("/object");
+  rig.wsSend(ws, how);
+  await settled();
+  expect(rig.frames(ws)).toEqual(["ws-accept", how, end]);
+  expect(rig.payments).toEqual([]);
 });
 
 test.each([

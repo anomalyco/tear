@@ -267,6 +267,8 @@ const COMPATIBILITY = {
   blobMessages: { since: "2026-03-17", on: "websocket_standard_binary_type", off: "no_websocket_standard_binary_type" },
   /** The platform answers the peer's close of a WebSocket the app holds with `accept()`; before, only the app did. */
   autoReplyToClose: { since: "2026-04-07", on: "web_socket_auto_reply_to_close", off: "web_socket_manual_reply_to_close" },
+  /** What a WebSocket's listener throws doesn't keep the event from the others, and in a `close` listener doesn't end the connection. */
+  reportThrows: { since: "2026-09-15", on: "spec_compliant_dispatch_exceptions", off: "no_spec_compliant_dispatch_exceptions" },
 } as const;
 
 /** A date as workerd reads one: from 2000, and any day up to 31 in any month. */
