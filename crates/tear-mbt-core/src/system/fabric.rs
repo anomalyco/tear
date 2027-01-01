@@ -50,6 +50,20 @@ struct Framing {
     buf: Vec<u8>,
 }
 
+impl Framing {
+    /// What a send of `sent` bytes left waiting to be a whole head or chunk, so an export can carry
+    /// it over. Only its own bytes: an earlier send exported the ones before them.
+    fn partial(&self, sent: usize) -> Option<ExportServiceFrame> {
+        let left = &self.buf[self.buf.len().saturating_sub(sent)..];
+        (!left.is_empty()).then(|| ExportServiceFrame {
+            kind: "partial",
+            status: None,
+            headers: Headers::default(),
+            body: Some(Body::from_bytes(left)),
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Queued {
     pub msg: Message,
@@ -1013,7 +1027,7 @@ impl<'c> Fabric<'c> {
 
     /// Queues a fake service's reply part back to the caller: the stand-in codec's HTTP/1.1
     /// bytes become a `response`, de-chunked `chunk`s, and `end` or `reset`, returning the
-    /// de-framed wire parts produced for this step.
+    /// de-framed wire parts produced for this step, with the bytes of it left buffered last.
     pub fn service_reply(
         &mut self,
         conn: u64,
@@ -1054,7 +1068,7 @@ impl<'c> Fabric<'c> {
                 framing.buf.extend_from_slice(bytes);
                 if !framing.head_sent {
                     let Some(end) = framing.buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        return Ok(Vec::new());
+                        return Ok(framing.partial(bytes.len()).into_iter().collect());
                     };
                     let (status, headers) = parse_head(&framing.buf[..end])?;
                     framing.chunked = is_chunked(&headers);
@@ -1100,6 +1114,12 @@ impl<'c> Fabric<'c> {
         {
             self.framing.remove(&conn);
         }
+        let partial = match part {
+            ReplyPart::Send { bytes } => {
+                self.framing.get(&conn).and_then(|f| f.partial(bytes.len()))
+            }
+            _ => None,
+        };
         let frames: Vec<ExportServiceFrame> = out
             .iter()
             .filter_map(|m| match &m.kind {
@@ -1145,6 +1165,7 @@ impl<'c> Fabric<'c> {
                 }),
                 _ => None,
             })
+            .chain(partial)
             .collect();
         for m in out {
             self.enqueue(m, generation);
@@ -1827,10 +1848,30 @@ mod status_tests {
     #[test]
     fn a_stand_in_reply_needs_a_status_in_range() {
         assert_eq!(parse_head(b"HTTP/1.1 200 OK\r\nA: b").unwrap().0, 200);
+        // `openSystem` reads the same lines the same way (`dst-system.test.ts`).
+        for ok in [
+            "HTTP/1.1 200",
+            "HTTP/1.1 200 ",
+            "XYZ 200 OK",
+            " 200 OK",
+            "HTTP/1.1 0200 OK",
+            "HTTP/1.1 +200 OK",
+        ] {
+            assert_eq!(parse_head(ok.as_bytes()).unwrap().0, 200, "{ok:?}");
+        }
         for bad in [
             &b"HTTP/1.1 600 Odd"[..],
+            b"HTTP/1.1 999 OK",
             b"HTTP/1.1 99 Low",
             b"HTTP/1.1 0 Zero",
+            b"HTTP/1.1 -200 OK",
+            b"HTTP/1.1 2e2 OK",
+            b"HTTP/1.1 200x OK",
+            b"HTTP/1.1  200 OK",
+            b"HTTP/1.1\t200 OK",
+            b"HTTP/1.1 200\tOK",
+            b"HTTP/1.1",
+            b"HTTP/1.1 200 OK\r\nX: \xff",
         ] {
             assert!(parse_head(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
@@ -2022,6 +2063,43 @@ mod reused_conn_tests {
             f.purge_dynamic("server");
             f.cut("server", None, true);
         });
+    }
+
+    /// A send's exported frames end with the bytes of it left buffered, if any: each byte once.
+    #[test]
+    fn a_send_exports_the_bytes_it_leaves_buffered() {
+        let cfg = cfg();
+        let mut f = Fabric::new(&cfg);
+        let conn = send(&mut f, "server", "server", vec![llm_call("server/0")]).requests[0].conn;
+        for (sent, expected) in [
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-",
+                vec![("partial", Some("HTTP/1.1 200 OK\r\nTransfer-"))],
+            ),
+            ("Encoding: chunked\r\n\r\n", vec![("head", None)]),
+            (
+                "1\r\nh\r\n4\r\nel",
+                vec![("chunk", Some("h")), ("partial", Some("4\r\nel"))],
+            ),
+            ("l", vec![("partial", Some("l"))]),
+            ("", vec![]),
+            (
+                "o\r\n2",
+                vec![("chunk", Some("ello")), ("partial", Some("2"))],
+            ),
+            ("\r\n!!\r\n", vec![("chunk", Some("!!"))]),
+            ("0\r\n\r\n", vec![("end", None)]),
+        ] {
+            let part = ReplyPart::Send {
+                bytes: sent.as_bytes().to_vec(),
+            };
+            let frames = f.service_reply(conn, &part).unwrap();
+            let got: Vec<_> = frames
+                .iter()
+                .map(|f| (f.kind, f.body.as_ref().and_then(Body::as_text)))
+                .collect();
+            assert_eq!(got, expected, "{sent:?}");
+        }
     }
 
     /// A client that cancels a call drops its framing, and a later call isn't framed with it.

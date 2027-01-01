@@ -1577,6 +1577,13 @@ class SystemSessionImpl implements DstSystemSession {
 
   service(name: string): ServiceController {
     if (!this.sw.isService(name)) throw new Error('service("' + name + '"): not a declared fake service');
+    // The frames are already taken out of HTTP/1.1 (what `tear export` writes for a streamed step):
+    // sent as they are, so a body is never read as HTTP/1.1 bytes and de-chunked again.
+    const stream: ServiceController["deliver"] = async (method, reqPath, frames, opts) => {
+      const call = this.callFor(name, method, reqPath, opts?.occurrence ?? 0);
+      const part = this.test?.act === undefined ? { kind: "frames", frames } : this.sw.sendPart(call, frames);
+      await this.runStep({ [name]: { call, part } }, opts);
+    };
     return {
       respond: async (method, reqPath, reply, opts) => {
         const occurrence = opts?.occurrence ?? 0;
@@ -1585,20 +1592,8 @@ class SystemSessionImpl implements DstSystemSession {
           opts,
         );
       },
-      head: async (method, reqPath, reply, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        await this.runStep(
-          { [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "head", ...reply } } },
-          opts,
-        );
-      },
-      send: async (method, reqPath, chunk, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        // The chunk is already the body (what `tear export` writes for a streamed step): sent as a
-        // wire frame, so it is never read as HTTP/1.1 bytes and de-chunked again.
-        const part = { kind: "frames", frames: [{ kind: "chunk", body: chunk }] };
-        await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part } }, opts);
-      },
+      head: (method, reqPath, reply, opts) => stream(method, reqPath, [{ kind: "head", ...reply }], opts),
+      send: (method, reqPath, chunk, opts) => stream(method, reqPath, [{ kind: "chunk", body: chunk }], opts),
       end: async (method, reqPath, opts) => {
         const occurrence = opts?.occurrence ?? 0;
         await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "end" } } }, opts);
@@ -1607,10 +1602,7 @@ class SystemSessionImpl implements DstSystemSession {
         const occurrence = opts?.occurrence ?? 0;
         await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "cut" } } }, opts);
       },
-      deliver: async (method, reqPath, frames, opts) => {
-        const occurrence = opts?.occurrence ?? 0;
-        await this.runStep({ [name]: { call: this.callFor(name, method, reqPath, occurrence), part: { kind: "frames", frames } } }, opts);
-      },
+      deliver: stream,
       assertNoOpenRequests: () => {
         this.ensureOpen();
         this.sw.assertNoOpenRequests(name);

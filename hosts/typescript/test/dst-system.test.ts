@@ -541,35 +541,38 @@ describe("ReplaySwitch helpers", () => {
 // HTTP/1.1 chunk framing. `openSystem()` (and so every exported test) replays the same parts
 // through `ReplaySwitch.replyService`, so the app must read the same bytes there.
 describe("ReplaySwitch replays a fake service's reply parts as tear test delivers them", () => {
-  /** A switch with one open call, `llm#1`, from host `server` to fake service `llm`. */
-  function openCall(): ReplaySwitch {
-    const sw = new ReplaySwitch({
+  const newSwitch = (): ReplaySwitch =>
+    new ReplaySwitch({
       hosts: [{ name: "server", nodes: ["server"] }],
       services: ["llm"],
       links: { server: ["llm"] },
       epochNs: 1_000n,
       horizonNs: 0n,
     });
-    sw.beginStep();
+
+  /** `sw` with one more open call, `llm#1` if it's new, from host `server` to fake service `llm`. */
+  function openCall(sw = newSwitch(), conn = "s1", headers: Record<string, string> = {}): ReplaySwitch {
+    const open = sw.openCalls().length;
+    if (open === 0) sw.beginStep();
     sw.absorb(
       "server",
       "server",
       replyOf({
         out: [
           {
-            conn: "s1",
+            conn,
             from: "server",
             to: "llm",
             kind: "request",
             method: "POST",
             url: "http://llm.tear.test/v1/chat",
-            headers: {},
+            headers,
             body: { text: "hi" },
           },
         ],
       }),
     );
-    expect(sw.openCalls().map((c) => c.id)).toEqual(["llm#1"]);
+    expect(sw.openCalls()).toHaveLength(open + 1);
     return sw;
   }
 
@@ -636,6 +639,217 @@ describe("ReplaySwitch replays a fake service's reply parts as tear test deliver
     expect(appReceives(sw)).toEqual([{ kind: "response", status: 200, body: undefined, stream: true }]);
     sw.replyService("llm", "llm#1", { kind: "send", text: part.text.slice(9) });
     expect(appReceives(sw)).toEqual(streamed(200, 'data: {"d":"é"}\n\n'));
+  });
+
+  test("a head split across sends reaches the app once it is whole", () => {
+    const sw = openCall();
+    sw.replyService("llm", "llm#1", { kind: "send", text: "HTTP/1.1 200 OK\r\nTransfer-" });
+    sw.replyService("llm", "llm#1", { kind: "send", text: "Encoding: chunked\r\n\r" });
+    expect(appReceives(sw)).toEqual([]);
+    sw.replyService("llm", "llm#1", { kind: "send", text: "\n3\r\na" });
+    expect(appReceives(sw)).toEqual([{ kind: "response", status: 200, body: undefined, stream: true }]);
+    sw.replyService("llm", "llm#1", { kind: "send", text: "bc\r\n" });
+    expect(appReceives(sw)).toEqual(streamed(200, "abc"));
+  });
+
+  test("a raw send goes on from the bytes the wire frames before it left partial", () => {
+    // `tear export` writes the steps before a failing one as wire frames, and that one as a raw send.
+    const head = { kind: "head", status: 200, headers: { "transfer-encoding": "chunked" } } as const;
+    const replay = (frames: Parameters<ReplaySwitch["enqueueServiceFrames"]>[3][], text: string) => {
+      const sw = openCall();
+      for (const step of frames) sw.enqueueServiceFrames("llm", "POST", "/v1/chat", step);
+      sw.replyService("llm", "llm#1", { kind: "send", text });
+      return appReceives(sw);
+    };
+    expect(replay([[head], [{ kind: "partial", body: "5\r\nhel" }]], "lo\r\n")).toEqual(streamed(200, "hello"));
+    expect(replay([[{ kind: "partial", body: "HTTP/1.1 200 OK\r\nX-" }]], "Id: 7\r\n\r\nhi")).toEqual(streamed(200, "hi"));
+    // "\u00e9" cut in half: the bytes left are not text.
+    const cut = new Uint8Array([0x32, 0x0d, 0x0a, 0xc3]);
+    const sw = openCall();
+    sw.enqueueServiceFrames("llm", "POST", "/v1/chat", [head, { kind: "partial", body: cut }]);
+    sw.replyService("llm", "llm#1", { kind: "send", bytes: Buffer.from([0xa9, 0x0d, 0x0a]).toString("base64") });
+    expect(appReceives(sw)).toEqual(streamed(200, "\u00e9"));
+    // Alone, this send is a whole chunk.
+    expect(() => replay([[head], [{ kind: "partial", body: "5\r\nhel" }]], "3\r\nabc\r\n")).toThrow(/llm#1.*isn't followed by CRLF/);
+    // Each partial adds to the ones before it, and a step that leaves nothing adds nothing.
+    const added = ["5\r", "\nhe", "l"].map((body) => [{ kind: "partial", body }] as const);
+    expect(replay([[head], ...added, []], "lo\r\n")).toEqual(streamed(200, "hello"));
+    // A decoded frame has used them up, and only what follows it in its step is left.
+    const chunk = { kind: "chunk", body: "hello" } as const;
+    const more = [...streamed(200, "hello"), { kind: "chunk", text: "!" }];
+    expect(replay([[head], ...added, [chunk]], "1\r\n!\r\n")).toEqual(more);
+    expect(replay([[head], ...added, [chunk, { kind: "partial", body: "1\r" }]], "\n!\r\n")).toEqual(more);
+    expect(replay([[{ kind: "partial", body: "HTTP/1.1 200" }], [head, { kind: "partial", body: "5\r\nhel" }]], "lo\r\n")).toEqual(
+      streamed(200, "hello"),
+    );
+  });
+
+  test("a response, an end or a cut drops the call's partial bytes, and another call keeps its own", () => {
+    const partial = [{ kind: "partial", body: "HTTP/1.1 200 OK\r\nX-" }] as const;
+    const whole = { kind: "respond", text: "HTTP/1.1 200 OK\r\n\r\nhi" };
+    const last = { end: { kind: "end" }, reset: { kind: "cut" }, response: whole };
+    for (const [kind, part] of Object.entries(last)) {
+      const sw = openCall();
+      openCall(sw, "s2");
+      sw.enqueueServiceFrames("llm", "POST", "/v1/chat", partial);
+      sw.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "partial", body: "HTTP/1.1 201 Created\r\nY-" }], 1);
+      sw.replyService("llm", "llm#1", part);
+      expect(appReceives(sw)).toMatchObject([{ kind }]);
+      // The second call is the only one open now, with its own bytes.
+      sw.replyService("llm", "llm#2", { kind: "send", text: "Id: 7\r\n\r\nyes" });
+      expect(appReceives(sw).slice(1)).toEqual(streamed(201, "yes"));
+    }
+  });
+
+  test("a part's bytes are base64 or byte values, as in the fabric", () => {
+    const text = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n\u00e9\r\n";
+    const bytes = Buffer.from(text);
+    for (const given of [[...bytes], bytes.toString("base64"), bytes.toString("base64").replace(/=+$/, "")]) {
+      const whole = openCall();
+      whole.replyService("llm", "llm#1", { kind: "respond", bytes: given });
+      expect(appReceives(whole)).toEqual([{ kind: "response", status: 200, body: { text: "\u00e9" }, stream: undefined }]);
+      const sent = openCall();
+      sent.replyService("llm", "llm#1", { kind: "send", bytes: given });
+      expect(appReceives(sent)).toEqual(streamed(200, "\u00e9"));
+    }
+    // "\u00e9" cut in half.
+    const split = openCall();
+    split.replyService("llm", "llm#1", reply.sseHead());
+    split.replyService("llm", "llm#1", { kind: "send", bytes: [50, 13, 10, 195] });
+    split.replyService("llm", "llm#1", { kind: "send", bytes: [169, 13, 10] });
+    expect(appReceives(split)).toEqual(streamed(200, "\u00e9"));
+    for (const kind of ["respond", "send"]) {
+      const refused = (part: object, error: RegExp) => expect(() => openCall().replyService("llm", "llm#1", { kind, ...part })).toThrow(error);
+      for (const bad of [[256], [-1], [1.5], ["50"]]) refused({ bytes: bad }, /llm#1.*whole numbers in 0\.\.255/);
+      refused({ bytes: "SFR_" }, /llm#1.*not base64/);
+      refused({ text, bytes: [...bytes] }, /llm#1.*not both/);
+      refused({ bytes: [50], extra: true }, /llm#1.*unknown field "extra"/);
+    }
+    expect(() => openCall().replyService("llm", "llm#1", { kind: "respond", status: 200, bytes: [256] })).toThrow(
+      /llm#1.*unknown field "status"/,
+    );
+    expect(() => openCall().replyService("llm", "llm#1", { kind: "respond", status: 200, extra: true })).toThrow(
+      /llm#1.*unknown field "extra"/,
+    );
+    expect(() => openCall().replyService("llm", "llm#1", { kind: "end", bytes: [1] })).toThrow(
+      /llm#1.*unknown field "bytes"/,
+    );
+    expect(() => openCall().replyService("llm", "llm#1", { kind: "cut", text: "x" })).toThrow(
+      /llm#1.*unknown field "text"/,
+    );
+  });
+
+  test("a head that isn't UTF-8 is refused, as in the fabric", () => {
+    const sw = openCall();
+    // "HTTP/1.1 200 OK\r\nX: " and the byte 0xff.
+    sw.replyService("llm", "llm#1", { kind: "send", bytes: "SFRUUC8xLjEgMjAwIE9LDQpYOiD/" });
+    expect(() => sw.replyService("llm", "llm#1", { kind: "send", text: "\r\n\r\n" })).toThrow(/llm#1.*head isn't UTF-8/);
+    expect(appReceives(sw)).toEqual([]);
+  });
+
+  test("a status line is read as the fabric reads it: its second word, in 100..599", () => {
+    // The Rust side of this table is `a_stand_in_reply_needs_a_status_in_range` in fabric.rs.
+    const status = (line: string) => {
+      const sw = openCall();
+      sw.replyService("llm", "llm#1", { kind: "send", text: line.slice(0, 12) });
+      sw.replyService("llm", "llm#1", { kind: "send", text: line.slice(12) + "\r\n\r\n" });
+      return appReceives(sw)[0]!["status"];
+    };
+    for (const line of ["HTTP/1.1 200 OK", "HTTP/1.1 200", "HTTP/1.1 200 ", "XYZ 200 OK", " 200 OK", "HTTP/1.1 0200 OK", "HTTP/1.1 +200 OK"]) {
+      expect(status(line)).toBe(200);
+    }
+    for (const line of [
+      "HTTP/1.1 200x OK",
+      "HTTP/1.1  200 OK",
+      "HTTP/1.1\t200 OK",
+      "HTTP/1.1 200\tOK",
+      "HTTP/1.1 999 OK",
+      "HTTP/1.1 600 Odd",
+      "HTTP/1.1 99 Low",
+      "HTTP/1.1 -200 OK",
+      "HTTP/1.1 2e2 OK",
+      "HTTP/1.1",
+    ]) {
+      expect(() => status(line)).toThrow(/llm#1.*bad status line/);
+    }
+  });
+
+  test("a header can be named constructor, and loses only the white space the fabric takes off", () => {
+    const sw = openCall();
+    sw.replyService("llm", "llm#1", { kind: "send", text: "HTTP/1.1 200 OK\r\nconstructor: a\r\nConstructor: b\r\n" });
+    sw.replyService("llm", "llm#1", { kind: "send", text: "X-Bom: \ufeffa\ufeff\r\nX-Nel: \u0085\u00a0b\t\r\n\r\n" });
+    appReceives(sw);
+    const sent = sw.currentDeliveries().find((d) => d.from === "llm")!.payload as { headers: object };
+    expect(Object.entries(sent.headers)).toEqual([
+      ["constructor", ["a", "b"]],
+      ["x-bom", "\ufeffa\ufeff"],
+      ["x-nel", "b"],
+    ]);
+  });
+
+  test("a header named __proto__ fails the step that delivers it, as in tear test", () => {
+    const text = "HTTP/1.1 200 OK\r\n__proto__: a\r\n\r\nhi";
+    for (const part of [{ kind: "send", text }, { kind: "respond", text }]) {
+      const sw = openCall();
+      sw.replyService("llm", "llm#1", part);
+      expect(() => appReceives(sw)).toThrow("'__proto__' key is forbidden in protocol values");
+    }
+    const sw = openCall();
+    sw.enqueueServiceFrames("llm", "POST", "/v1/chat", [{ kind: "head", headers: { ["__proto__"]: "a" } }]);
+    expect(() => appReceives(sw)).toThrow("'__proto__' key is forbidden in protocol values");
+  });
+
+  test("a request's header can be named constructor", () => {
+    const sw = openCall(undefined, "s1", { Constructor: "a", constructor: "b" });
+    expect(sw.openCalls()[0]!.headers).toEqual({ constructor: ["a", "b"] });
+  });
+
+  test("a byte order mark before chunked names another coding, so the body is not de-chunked", () => {
+    const sw = openCall();
+    sw.replyService("llm", "llm#1", { kind: "send", text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: " });
+    sw.replyService("llm", "llm#1", { kind: "send", text: "\ufeffchunked\r\n\r\n" });
+    sw.replyService("llm", "llm#1", { kind: "send", text: "5\r\nhello\r\n0\r\n\r\n" });
+    expect(appReceives(sw)).toEqual(streamed(200, "5\r\nhello\r\n0\r\n\r\n"));
+  });
+
+  test("a test's own act gets one send part for a step's frames, or the frames when no send makes them", () => {
+    const head = { kind: "head", status: 200, headers: { "transfer-encoding": "chunked" } } as const;
+    const sw = openCall();
+    expect(sw.sendPart("llm#1", [{ kind: "partial", body: "HTTP/1.1 2" }])).toEqual({ kind: "send", text: "HTTP/1.1 2" });
+    expect(sw.sendPart("llm#1", [head, { kind: "chunk", body: new Uint8Array([0xc3]) }, { kind: "end" }])).toEqual({
+      kind: "send",
+      bytes: [...Buffer.from("HTTP/1.1 200 \r\ntransfer-encoding: chunked\r\n\r\n1\r\n"), 0xc3, ...Buffer.from("\r\n0\r\n\r\n")],
+    });
+    const chunk = { kind: "chunk", body: "a" } as const;
+    for (const frames of [[chunk], [head, chunk, chunk], [head, { kind: "chunk", body: "" }], [{ kind: "head" }, chunk, { kind: "end" }]] as const) {
+      expect(sw.sendPart("llm#1", frames)).toEqual({ kind: "frames", frames });
+    }
+    // A second head would be read as the body.
+    sw.enqueueServiceFrames("llm", "POST", "/v1/chat", [head]);
+    expect(sw.sendPart("llm#1", [head])).toEqual({ kind: "frames", frames: [head] });
+  });
+
+  test("a header line needs a colon and a valid name, as in the fabric", () => {
+    for (const kind of ["respond", "send"]) {
+      const answer = (line: string) => {
+        const sw = openCall();
+        sw.replyService("llm", "llm#1", { kind, text: "HTTP/1.1 200 OK\r\n" + line + "\r\n\r\n" });
+        return appReceives(sw);
+      };
+      for (const line of ["X-Id:  7 ", "x.y!z:"]) expect(answer(line)).toHaveLength(1);
+      for (const line of ["BrokenHeader", "X-Id: 7\r\nBrokenHeader"]) {
+        expect(() => answer(line)).toThrow(/llm#1.*"BrokenHeader" has no colon/);
+      }
+      for (const line of ["X-Space : 1", " X-Fold: 1", "X Y: 1", ": 1", "X\u00e9: 1"]) {
+        expect(() => answer(line)).toThrow(/llm#1.*bad header name/);
+      }
+    }
+  });
+
+  test("a whole response whose head never ends is refused, as in the fabric", () => {
+    const sw = openCall();
+    expect(() => sw.replyService("llm", "llm#1", { kind: "respond", text: "HTTP/1.1 200 OK\r\nX-Id: 7" })).toThrow(/llm#1.*no head/);
+    expect(appReceives(sw)).toEqual([]);
   });
 
   test("the terminating chunk in a send ends the response", () => {
@@ -1327,6 +1541,50 @@ describe("openSystem() replays a streamed fake-service step as tear test deliver
       await sys.service("llm").send("POST", "/v1/chat", new TextEncoder().encode("3\r\nabc\r\n"));
       await sys.service("llm").end("POST", "/v1/chat");
       expect(await sys.observe<{ text: string; done: boolean }>("app")).toEqual({ text: FRAME + "3\r\nabc\r\n", done: true });
+    } finally {
+      await sys.close();
+    }
+  });
+});
+
+describe("openSystem() replays a streamed step through a test's own act", () => {
+  const replySystem = path.join(import.meta.dir, "fixtures/reply-act.system.ts");
+  const chunked = { kind: "head", status: 200, headers: { "transfer-encoding": "chunked", constructor: "a" } } as const;
+
+  test("act gets only documented reply parts, and the app gets every byte and header", async () => {
+    const sys = await openSystem(replySystem, { seed: 1n });
+    try {
+      await sys.act("app", "ask");
+      const llm = sys.service("llm");
+      const deliver = (...frames: Parameters<typeof llm.deliver>[2]) => llm.deliver("GET", "/v1/chat", frames);
+      // Two sends buffer the head, and the third ends inside a chunk.
+      await deliver({ kind: "partial", body: "HTTP/1.1 200 OK\r\nTransfer-" });
+      await deliver({ kind: "partial", body: "Encoding: chunked\r" });
+      await deliver(chunked, { kind: "partial", body: "5\r\nhe" });
+      await deliver({ kind: "partial", body: "ll" });
+      await deliver({ kind: "chunk", body: "hello" }, { kind: "partial", body: "2\r\n" });
+      await deliver({ kind: "partial", body: new Uint8Array([0xc3]) });
+      await sys.act("llm", { call: "llm#1", part: { kind: "send", bytes: [0xa9, 13, 10] } });
+      await llm.send("GET", "/v1/chat", "1\r\n!\r\n");
+      await llm.end("GET", "/v1/chat");
+      expect(await sys.observe<object>("app")).toEqual({
+        headers: { "transfer-encoding": "chunked", constructor: "a" },
+        text: "hello\u00e91\r\n!\r\n",
+      });
+    } finally {
+      await sys.close();
+    }
+  });
+
+  test("a body that isn't chunked is sent as it is", async () => {
+    const sys = await openSystem(replySystem, { seed: 1n });
+    try {
+      await sys.act("app", "ask");
+      const llm = sys.service("llm");
+      await llm.head("GET", "/v1/chat", { headers: { "content-type": "text/plain" } });
+      await llm.send("GET", "/v1/chat", "5\r\nhello\r\n");
+      await llm.end("GET", "/v1/chat");
+      expect(await sys.observe<object>("app")).toEqual({ headers: { "content-type": "text/plain" }, text: "5\r\nhello\r\n" });
     } finally {
       await sys.close();
     }

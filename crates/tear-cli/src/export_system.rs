@@ -19,6 +19,7 @@ use tear_mbt_core::schedule::ReplayDecision;
 use tear_mbt_core::system::{
     Body, ExportServiceFrame, ExportServiceStep, Headers, SystemExportStep, SystemFailureKind,
 };
+use tear_mbt_core::test::ReplyPart;
 
 const TICK: char = '\u{60}';
 
@@ -488,55 +489,51 @@ fn emit_service_step(
     };
 
     match svc.frames.as_slice() {
-        [] => {
-            let _ = writeln!(
-                out,
-                "    // service {} ({} {}): buffered partial frame",
-                sanitize_line_comment(&svc.service),
-                sanitize_line_comment(&svc.method),
-                sanitize_line_comment(&svc.path)
-            );
+        [frame]
+            if frame.kind != "partial"
+                && !(frame.kind == "end" && matches!(svc.part, ReplyPart::Send { .. })) =>
+        {
+            match frame.kind {
+                "respond" => {
+                    let spec = format_respond_spec(frame);
+                    let _ = writeln!(
+                        out,
+                        "    await sys.service({sq}).respond({mq}, {pq}, {spec}{opt_suffix});"
+                    );
+                }
+                "head" => {
+                    let spec = format_head_spec(frame);
+                    let _ = writeln!(
+                        out,
+                        "    await sys.service({sq}).head({mq}, {pq}, {spec}{opt_suffix});"
+                    );
+                }
+                "chunk" => {
+                    let chunk_expr = format_body_expr(frame.body.as_ref());
+                    let _ = writeln!(
+                        out,
+                        "    await sys.service({sq}).send({mq}, {pq}, {chunk_expr}{opt_suffix});"
+                    );
+                }
+                "end" => {
+                    let _ = writeln!(
+                        out,
+                        "    await sys.service({sq}).end({mq}, {pq}{opt_suffix});"
+                    );
+                }
+                "cut" => {
+                    let _ = writeln!(
+                        out,
+                        "    await sys.service({sq}).cut({mq}, {pq}{opt_suffix});"
+                    );
+                }
+                other => {
+                    return Err(CliError::new(format!(
+                        "unsupported service frame kind {other:?}"
+                    )));
+                }
+            }
         }
-        [frame] => match frame.kind {
-            "respond" => {
-                let spec = format_respond_spec(frame);
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).respond({mq}, {pq}, {spec}{opt_suffix});"
-                );
-            }
-            "head" => {
-                let spec = format_head_spec(frame);
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).head({mq}, {pq}, {spec}{opt_suffix});"
-                );
-            }
-            "chunk" => {
-                let chunk_expr = format_body_expr(frame.body.as_ref());
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).send({mq}, {pq}, {chunk_expr}{opt_suffix});"
-                );
-            }
-            "end" => {
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).end({mq}, {pq}{opt_suffix});"
-                );
-            }
-            "cut" => {
-                let _ = writeln!(
-                    out,
-                    "    await sys.service({sq}).cut({mq}, {pq}{opt_suffix});"
-                );
-            }
-            other => {
-                return Err(CliError::new(format!(
-                    "unsupported service frame kind {other:?}"
-                )));
-            }
-        },
         many => {
             let items: Vec<String> = many
                 .iter()
@@ -663,8 +660,9 @@ fn format_wire_frame(frame: &ExportServiceFrame) -> CliResult<String> {
             }
             Ok(format!("{{ {} }}", fields.join(", ")))
         }
-        "chunk" => Ok(format!(
-            "{{ kind: \"chunk\", body: {} }}",
+        "chunk" | "partial" => Ok(format!(
+            "{{ kind: {}, body: {} }}",
+            quote_ts(frame.kind),
             format_body_expr(frame.body.as_ref())
         )),
         "end" => Ok("{ kind: \"end\" }".to_owned()),

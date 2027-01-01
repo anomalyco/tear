@@ -13,6 +13,7 @@
 import { deriveSubseed } from "../effect/prng.ts";
 import type { ReplayDecision, ScheduleLog } from "../protocol.ts";
 import { StepScheduler, type TaskRef } from "../schedule.ts";
+import { headerValues } from "../system/headers.ts";
 import {
   type Body,
   type Delivery,
@@ -322,6 +323,11 @@ export interface ServiceReplySpec {
 export type ServiceWireFrame =
   | { readonly kind: "head"; readonly status?: number; readonly headers?: HeaderMap }
   | { readonly kind: "chunk"; readonly body: string | Uint8Array }
+  /**
+   * HTTP/1.1 bytes of a head or chunk still to be finished: kept for the call's next raw `send`,
+   * after the ones kept before, and not delivered. Any other frame has used them up.
+   */
+  | { readonly kind: "partial"; readonly body: string | Uint8Array }
   | { readonly kind: "end" }
   | { readonly kind: "cut" };
 
@@ -421,34 +427,33 @@ function extractUrlPath(url: string): string {
   return cut === -1 ? "/" : after.slice(cut);
 }
 
+// Header names come from outside, and `constructor` and `__proto__` are on every object: headers are
+// collected in a `Map`, and `Object.fromEntries` gives each name a property of its own.
+
 function normalizeHeaders(headers?: Readonly<Record<string, HeaderValue>>): Record<string, HeaderValue> {
-  const out: Record<string, HeaderValue> = {};
-  if (!headers) return out;
-  for (const [k, v] of Object.entries(headers)) {
-    out[k.toLowerCase()] = Array.isArray(v) ? [...v] : v;
-  }
-  return out;
+  const entries = Object.entries(headers ?? {});
+  return Object.fromEntries(entries.map(([k, v]): [string, HeaderValue] => [k.toLowerCase(), Array.isArray(v) ? [...v] : v]));
 }
 
 function normalizeRequestHeaders(headers: HeaderMap): Record<string, string | string[]> {
-  const out: Record<string, string | string[]> = {};
+  const out = new Map<string, string | string[]>();
   for (const k of Object.keys(headers).sort()) {
     const v = headers[k];
     if (v === undefined) continue;
     const key = k.toLowerCase();
     const values = typeof v === "string" ? [v] : v;
     for (const item of values) {
-      const existing = out[key];
+      const existing = out.get(key);
       if (existing === undefined) {
-        out[key] = item;
+        out.set(key, item);
       } else if (typeof existing === "string") {
-        out[key] = [existing, item];
+        out.set(key, [existing, item]);
       } else {
         existing.push(item);
       }
     }
   }
-  return out;
+  return Object.fromEntries(out);
 }
 
 export function encodeBody(body: string | Uint8Array): Body {
@@ -464,24 +469,44 @@ function jsonBody(value: unknown, headers: Record<string, HeaderValue>): Body {
   return { text };
 }
 
-function parseHttpResponse(bytes: Buffer): { status: number; headers: Record<string, HeaderValue>; body: Buffer } | null {
-  const split = bytes.indexOf("\r\n\r\n");
-  const head = (split === -1 ? bytes : bytes.subarray(0, split)).toString("utf8");
-  const body = split === -1 ? Buffer.alloc(0) : bytes.subarray(split + 4);
-  const lines = head.split("\r\n");
+/** Reads a response head, without the empty line that ends it. Mirrors `parse_head` in the Rust fabric. */
+function parseHead(head: Buffer): { status: number; headers: Record<string, HeaderValue> } {
+  const text = utf8(head);
+  if (text === undefined) throw new Error("response head isn't UTF-8");
+  const lines = text.split("\r\n");
   const first = lines.shift() ?? "";
-  const status = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(first);
-  if (status === null) return null;
-  const headers: Record<string, HeaderValue> = {};
+  // The second of the line's space-separated words, read as Rust parses a `u16`.
+  const word = first.split(" ")[1] ?? "";
+  const status = /^\+?\d+$/.test(word) ? Number(word) : 0;
+  if (status < 100 || status > 599) throw new Error(`bad status line ${JSON.stringify(first)}`);
+  const headers = new Map<string, HeaderValue>();
   for (const line of lines) {
     const at = line.indexOf(":");
-    if (at <= 0) continue;
-    const name = line.slice(0, at).trim().toLowerCase();
-    const value = line.slice(at + 1).trim();
-    const before = headers[name];
-    headers[name] = before === undefined ? value : Array.isArray(before) ? [...before, value] : [before, value];
+    if (at === -1) throw new Error(`header line ${JSON.stringify(line)} has no colon`);
+    const given = line.slice(0, at);
+    if (!/^[\w!#$%&'*+.^`|~-]+$/.test(given)) throw new Error(`bad header name ${JSON.stringify(given)}`);
+    const name = given.toLowerCase();
+    // What Rust's `str::trim` takes off. `String.trim` differs: it takes U+FEFF and leaves U+0085.
+    const value = line.slice(at + 1).replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+    const before = headers.get(name);
+    headers.set(name, before === undefined ? value : typeof before === "string" ? [before, value] : [...before, value]);
   }
-  return { status: Number(status[1]), headers, body };
+  return { status, headers: Object.fromEntries(headers) };
+}
+
+/** Reads a whole response, its body de-chunked. Mirrors `parse_response` in the Rust fabric. */
+function parseResponse(bytes: Buffer): { status: number; headers: Record<string, HeaderValue>; body: Buffer } {
+  const split = bytes.indexOf("\r\n\r\n");
+  if (split === -1) throw new Error("response has no head");
+  const head = parseHead(bytes.subarray(0, split));
+  const body = bytes.subarray(split + 4);
+  if (!isChunked(head.headers)) return { ...head, body };
+  const { data, rest, ended } = dechunk(body);
+  // Nothing follows a whole reply, so what's left is a cut-off chunk or bytes after the last.
+  if (rest.length > 0) {
+    throw new Error(ended ? `${rest.length} bytes after the last chunk` : `response ends inside a chunk (${rest.length} bytes left)`);
+  }
+  return { ...head, body: data };
 }
 
 function isChunked(headers: Readonly<Record<string, HeaderValue>>): boolean {
@@ -497,13 +522,60 @@ function isChunked(headers: Readonly<Record<string, HeaderValue>>): boolean {
   return last !== undefined && /^[Cc][Hh][Uu][Nn][Kk][Ee][Dd]$/.test(last);
 }
 
-/** Body bytes as the fabric sends them: text when they are UTF-8, bytes otherwise. */
-function bodyOf(bytes: Buffer): string | Uint8Array {
+/** `bytes` as text, a byte order mark included, or `undefined` when they aren't UTF-8. */
+function utf8(bytes: Buffer): string | undefined {
   try {
     return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch {
-    return bytes;
+    return undefined;
   }
+}
+
+/** Body bytes as the fabric sends them: text when they are UTF-8, bytes otherwise. */
+function bodyOf(bytes: Buffer): string | Uint8Array {
+  return utf8(bytes) ?? bytes;
+}
+
+const RAW_PART_KEYS = new Set(["kind", "text", "bytes"]);
+const EMPTY_PART_KEYS = new Set(["kind"]);
+const RESPOND_SPEC_KEYS = new Set(["kind", "status", "headers", "json", "body", "text"]);
+
+function assertReplyKeys(
+  call: string,
+  part: Readonly<Record<string, unknown>>,
+  allowed: ReadonlySet<string>,
+  allowNullHeaders = false,
+): void {
+  for (const key of Object.keys(part)) {
+    if (part[key] === undefined) continue;
+    if (allowNullHeaders && key === "headers" && part[key] === null) continue;
+    if (!allowed.has(key)) throw new Error(`service call ${call}: unknown field ${JSON.stringify(key)} in reply part`);
+  }
+}
+
+/**
+ * The bytes of a `respond` or `send` part for `call`: its `text`, or its `bytes` in base64 or as
+ * byte values. `undefined` if it has neither. Mirrors `ReplyPart`'s `Deserialize` in Rust.
+ */
+function partBytes(call: string, part: Readonly<Record<string, unknown>>): Buffer | undefined {
+  const text = part["text"] ?? undefined;
+  const bytes = part["bytes"] ?? undefined;
+  if (text !== undefined && bytes !== undefined) {
+    throw new Error(`service call ${call}: a reply part has either 'text' or 'bytes', not both`);
+  }
+  if (typeof text === "string") return Buffer.from(text, "utf8");
+  if (typeof bytes === "string") {
+    const digits = bytes.replace(/[\t\n\f\r =]/g, "");
+    if (!/^[A-Za-z0-9+/]*$/.test(digits)) throw new Error(`service call ${call}: a reply part's 'bytes' is not base64`);
+    return Buffer.from(digits, "base64");
+  }
+  if (Array.isArray(bytes)) {
+    if (!bytes.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)) {
+      throw new Error(`service call ${call}: a reply part's 'bytes' must be whole numbers in 0..255`);
+    }
+    return Buffer.from(bytes);
+  }
+  return undefined;
 }
 
 /**
@@ -600,8 +672,8 @@ export class ReplaySwitch {
   private nextServiceConnId = 1;
   private readonly openServiceReqs: OpenServiceRequest[] = [];
   private readonly serviceCallCounts = new Map<string, number>();
-  /** Per streamed call, once its head is sent: whether it is chunked, and bytes not yet a whole chunk. */
-  private readonly framing = new Map<string, { readonly chunked: boolean; buf: Buffer }>();
+  /** Per streamed call: whether it is chunked, once its head is sent, and bytes not yet a whole head or chunk. */
+  private readonly framing = new Map<string, { readonly chunked?: boolean; buf: Buffer }>();
 
   private readonly scheduler = new StepScheduler();
   /** What the switch delivered this step, in delivery order. */
@@ -712,10 +784,7 @@ export class ReplaySwitch {
     const out: OpenCall[] = [];
     for (const req of this.openServiceReqs) {
       if (!req.open) continue;
-      const headers: Record<string, string | string[]> = {};
-      for (const [name, value] of Object.entries(req.headers)) {
-        headers[name] = typeof value === "string" ? value : [...value];
-      }
+      const headers = normalizeHeaders(req.headers);
       out.push({
         id: req.id,
         service: req.service,
@@ -946,6 +1015,10 @@ export class ReplaySwitch {
 
   /** Notes that the switch delivered `m` with its stable `label`. */
   private recordDelivery(m: Message | WireMessage, label: string): void {
+    // The protocol forbids this key, so `tear test` fails a step that delivers it.
+    if ("headers" in m && m.headers !== undefined && Object.hasOwn(m.headers, "__proto__")) {
+      throw new Error("$.headers.__proto__: '__proto__' key is forbidden in protocol values");
+    }
     const payload = { ...m } as Record<string, unknown>;
     delete payload["seq"];
     delete payload["conn"];
@@ -1369,11 +1442,21 @@ export class ReplaySwitch {
     }
   }
 
-  /** Enqueues frames for an open service request. */
+  /**
+   * Enqueues frames for an open service request. A `partial` adds to the call's buffered bytes, and
+   * any other frame is made of them, so it empties the buffer.
+   */
   private enqueueFramesFor(req: OpenServiceRequest, frames: readonly ServiceWireFrame[]): void {
     const c = this.conns.get(req.generation)!;
     let closed = false;
     for (const frame of frames) {
+      const framing = this.framing.get(req.id);
+      if (frame.kind === "partial") {
+        const buf = Buffer.concat([framing?.buf ?? Buffer.alloc(0), Buffer.from(frame.body)]);
+        this.framing.set(req.id, { ...framing, buf });
+        continue;
+      }
+      if (framing !== undefined) framing.buf = Buffer.alloc(0);
       if (frame.kind === "head") {
         req.streaming = true;
         this.framing.set(req.id, { chunked: isChunked(normalizeHeaders(frame.headers)), buf: Buffer.alloc(0) });
@@ -1407,42 +1490,73 @@ export class ReplaySwitch {
   }
 
   /**
-   * Streams one `send` part's HTTP/1.1 bytes to the caller as the Rust fabric does: a head first
-   * (it says whether the body is chunked), then the body, de-chunked when it is, ending the call
-   * at the terminating chunk.
+   * Streams one `send` part's HTTP/1.1 bytes to the caller as the Rust fabric does: a head first,
+   * once it is whole (it says whether the body is chunked), then the body, de-chunked when it is,
+   * ending the call at the terminating chunk. What isn't a whole head or chunk yet waits for more.
    */
   private replySend(req: OpenServiceRequest, raw: Buffer): void {
-    let framing = this.framing.get(req.id);
-    let body = raw;
-    if (framing === undefined) {
-      const parsed = parseHttpResponse(raw);
-      if (parsed === null) {
-        // No head yet and none in this part: forwarded as it is.
-        this.enqueueFramesFor(req, [{ kind: "chunk", body: bodyOf(raw) }]);
-        return;
-      }
-      this.enqueueFramesFor(req, [{ kind: "head", status: parsed.status, headers: parsed.headers }]);
-      framing = this.framing.get(req.id)!;
-      body = parsed.body;
-    }
-    if (!framing.chunked) {
-      if (body.length > 0) this.enqueueFramesFor(req, [{ kind: "chunk", body: bodyOf(body) }]);
-      return;
-    }
-    let out: ReturnType<typeof dechunk>;
+    const framing = this.framing.get(req.id);
+    let chunked = framing?.chunked;
+    let buf = framing === undefined ? raw : Buffer.concat([framing.buf, raw]);
+    const frames: ServiceWireFrame[] = [];
     try {
-      out = dechunk(Buffer.concat([framing.buf, body]));
-      if (out.ended && out.rest.length > 0) {
-        throw new Error(`${out.rest.length} bytes after the last chunk`);
+      const split = chunked === undefined ? buf.indexOf("\r\n\r\n") : -1;
+      if (split !== -1) {
+        const head = parseHead(buf.subarray(0, split));
+        frames.push({ kind: "head", ...head });
+        chunked = isChunked(head.headers);
+        buf = buf.subarray(split + 4);
+      }
+      if (chunked !== undefined) {
+        const out = chunked ? dechunk(buf) : { data: buf, rest: Buffer.alloc(0), ended: false };
+        if (out.ended && out.rest.length > 0) throw new Error(`${out.rest.length} bytes after the last chunk`);
+        if (out.data.length > 0) frames.push({ kind: "chunk", body: bodyOf(out.data) });
+        if (out.ended) frames.push({ kind: "end" });
+        buf = out.rest;
       }
     } catch (err) {
       throw new Error(`service call ${req.id}: ${(err as Error).message}`);
     }
-    framing.buf = out.rest;
-    this.enqueueFramesFor(req, [
-      ...(out.data.length > 0 ? [{ kind: "chunk" as const, body: bodyOf(out.data) }] : []),
-      ...(out.ended ? [{ kind: "end" as const }] : []),
-    ]);
+    // Only this part's own bytes, as in `Framing::partial`: the ones before them are buffered.
+    const left = buf.subarray(Math.max(0, buf.length - raw.length));
+    if (left.length > 0) frames.push({ kind: "partial", body: left });
+    this.enqueueFramesFor(req, frames);
+  }
+
+  /**
+   * The part a test's own `act` gets for `frames`: the one `send` that streams them, since `act`
+   * knows only the parts `tear test` gives it. Frames that no one send can stream, which only a
+   * handwritten test has, stay as they are.
+   */
+  sendPart(call: string, frames: readonly ServiceWireFrame[]): unknown {
+    const asFrames = { kind: "frames", frames };
+    if (!/^(head )?(chunk )?(end |partial )?$/.test(frames.map((f) => f.kind + " ").join(""))) return asFrames;
+    const framing = this.framing.get(call);
+    let chunked = framing?.chunked;
+    const out: Buffer[] = [];
+    for (const frame of frames) {
+      if (frame.kind === "head") {
+        if (chunked !== undefined) return asFrames;
+        const headers = normalizeHeaders(frame.headers);
+        chunked = isChunked(headers);
+        const lines = Object.entries(headers).flatMap(([k, v]) => headerValues(v).map((one) => `${k}: ${one}\r\n`));
+        out.push(Buffer.from(`HTTP/1.1 ${frame.status ?? 200} \r\n${lines.join("")}\r\n`));
+      } else if (frame.kind === "chunk") {
+        const body = Buffer.from(frame.body);
+        if (chunked === undefined || body.length === 0) return asFrames;
+        out.push(chunked ? Buffer.concat([Buffer.from(body.length.toString(16) + "\r\n"), body, Buffer.from("\r\n")]) : body);
+      } else if (frame.kind === "partial") {
+        if (chunked === false) return asFrames;
+        out.push(Buffer.from(frame.body));
+      } else {
+        if (!chunked) return asFrames;
+        out.push(Buffer.from("0\r\n\r\n"));
+      }
+    }
+    // The bytes of a decoded frame are all in the part, so the ones buffered for it must not come first.
+    if (framing !== undefined && frames.length > 0 && frames[0]!.kind !== "partial") framing.buf = Buffer.alloc(0);
+    const body = bodyOf(Buffer.concat(out));
+    return typeof body === "string" ? { kind: "send", text: body } : { kind: "send", bytes: [...body] };
   }
 
   /** Answers the open service call `call` with one reply part, through the service that owns it. */
@@ -1457,15 +1571,16 @@ export class ReplaySwitch {
     }
     const p = part as Record<string, unknown>;
     const kind = p["kind"];
-    const raw = typeof p["text"] === "string" ? Buffer.from(p["text"], "utf8") : typeof p["bytes"] === "string" ? Buffer.from(p["bytes"], "base64") : undefined;
     if (kind === "respond") {
       if (
-        typeof p["json"] !== "undefined" ||
-        typeof p["status"] === "number" ||
-        (typeof p["headers"] === "object" && p["headers"] !== null) ||
-        typeof p["body"] === "string" ||
-        p["body"] instanceof Uint8Array
+        p["bytes"] === undefined &&
+        (typeof p["json"] !== "undefined" ||
+          typeof p["status"] === "number" ||
+          (typeof p["headers"] === "object" && p["headers"] !== null) ||
+          typeof p["body"] === "string" ||
+          p["body"] instanceof Uint8Array)
       ) {
+        assertReplyKeys(call, p, RESPOND_SPEC_KEYS);
         const headers = normalizeHeaders(
           typeof p["headers"] === "object" && p["headers"] !== null
             ? (p["headers"] as Readonly<Record<string, HeaderValue>>)
@@ -1482,37 +1597,34 @@ export class ReplaySwitch {
         this.enqueueResponseFor(req, typeof p["status"] === "number" ? p["status"] : 200, headers, body);
         return;
       }
+      assertReplyKeys(call, p, RAW_PART_KEYS, p["bytes"] === undefined);
+      const raw = partBytes(call, p);
       if (raw !== undefined) {
-        const parsed = parseHttpResponse(raw);
-        if (parsed === null) throw new Error(`service call ${call}: a respond part needs an HTTP response`);
-        let body = parsed.body;
-        if (isChunked(parsed.headers)) {
-          try {
-            const { data, rest, ended } = dechunk(body);
-            // As the fabric: what's left of a whole reply is a cut-off chunk or bytes after the last.
-            if (rest.length > 0) {
-              throw new Error(ended ? `${rest.length} bytes after the last chunk` : `response ends inside a chunk (${rest.length} bytes left)`);
-            }
-            body = data;
-          } catch (err) {
-            throw new Error(`service call ${call}: ${(err as Error).message}`);
-          }
+        let parsed: ReturnType<typeof parseResponse>;
+        try {
+          parsed = parseResponse(raw);
+        } catch (err) {
+          throw new Error(`service call ${call}: ${(err as Error).message}`);
         }
-        this.enqueueResponseFor(req, parsed.status, parsed.headers, encodeBody(bodyOf(body)));
+        this.enqueueResponseFor(req, parsed.status, parsed.headers, encodeBody(bodyOf(parsed.body)));
         return;
       }
       throw new Error(`service call ${call}: a respond part needs text, json or bytes`);
     }
     if (kind === "send") {
+      assertReplyKeys(call, p, RAW_PART_KEYS);
+      const raw = partBytes(call, p);
       if (raw === undefined) throw new Error(`service call ${call}: a send part needs text or bytes`);
       this.replySend(req, raw);
       return;
     }
     if (kind === "end") {
+      assertReplyKeys(call, p, EMPTY_PART_KEYS);
       this.enqueueFramesFor(req, [{ kind: "end" }]);
       return;
     }
     if (kind === "cut") {
+      assertReplyKeys(call, p, EMPTY_PART_KEYS);
       this.enqueueFramesFor(req, [{ kind: "cut" }]);
       return;
     }

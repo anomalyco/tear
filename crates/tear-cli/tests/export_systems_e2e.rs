@@ -3,6 +3,7 @@
 
 mod support;
 
+use serde_json::{json, Value};
 use support::{fixtures, json, said, Project};
 
 #[test]
@@ -107,35 +108,225 @@ fn sends_the_recorded_json_reply(system: &str, exported_as: &str) {
 
 #[test]
 fn a_reply_with_a_malformed_chunk_size_fails_its_exported_test_too() {
-    let project = Project::new();
-    project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
     let system = JSON_REPLY.replace(
         r"content-length: ${body.length}\r\n\r\n${body}",
         r"transfer-encoding: chunked\r\n\r\n+2\r\n{}\r\n0\r\n\r\n",
     );
     assert_ne!(system, JSON_REPLY);
-    project.install("json.system.ts", &system);
-    let run = json(&project.tear(&["test", "json.system.ts", "--runs", "1"]), 1);
-    assert_eq!(run["failure"]["origin"]["operator"], "error:act", "{run}");
-    let token = run["failure"]["replayToken"].as_str().unwrap();
-    let args = ["export", "json.system.ts", "--replay", token];
-    let export = json(
-        &project.tear(&[&args[..], &["--out", "json.test.ts"]].concat()),
-        0,
+    fails_its_exported_test_too("json.system.ts", &system, "bad chunk size");
+}
+
+#[test]
+fn a_header_line_without_a_colon_fails_its_exported_test_too() {
+    let system = JSON_REPLY.replace(r"content-type: ${type}\r\n", r"BrokenHeader\r\n");
+    assert_ne!(system, JSON_REPLY);
+    fails_its_exported_test_too("json.system.ts", &system, "has no colon");
+}
+
+const SPLIT_SEND: &str = include_str!("fixtures/export-split/split.system.ts");
+
+/// The fixture with its sends and the body they make replaced.
+fn split_send(sends: &[Value], body: &str) -> String {
+    let (before, rest) = SPLIT_SEND.split_once("const sends = ").unwrap();
+    let (_, after) = rest.split_once("const body = \"hello\";").unwrap();
+    let (sends, body) = (Value::from(sends), Value::from(body));
+    format!("{before}const sends = {sends};\nconst body = {body};{after}")
+}
+
+/// One send of each text.
+fn texts(sends: &[&str]) -> Vec<Value> {
+    sends.iter().map(|text| json!({ "text": text })).collect()
+}
+
+/// The fixture with an `act` of its own, which takes only documented reply parts.
+fn with_own_act(system: &str) -> String {
+    let act = "  act(w, a) {\n    w.services.api.reply(a.api.call, normalizeReplyPart(a.api.part));\n  },\n  check(w) {";
+    let own = system.replace("  check(w) {", act).replace(
+        "{ assert, choice, test }",
+        "{ assert, choice, normalizeReplyPart, test }",
     );
-    let result = project.bun("json.test.ts");
+    assert_eq!(own.matches("normalizeReplyPart").count(), 2);
+    own
+}
+
+const CHUNKED_HEAD: &str = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+
+#[test]
+fn a_malformed_reply_split_across_sends_fails_its_exported_test_too() {
+    for (sends, error) in [
+        // Alone, the last send is a whole chunk: only the bytes before it make it malformed.
+        (
+            texts(&[CHUNKED_HEAD, "5\r\nhel", "3\r\nabc\r\n"]),
+            "isn't followed by CRLF",
+        ),
+        // The second send leaves part of a chunk behind the whole one it delivers.
+        (
+            texts(&[CHUNKED_HEAD, "1\r\nh\r\n5\r\nel", "2\r\nlo\r\n"]),
+            "isn't followed by CRLF",
+        ),
+        // The head itself is split, so the last send alone has no status line.
+        (
+            texts(&["HTTP/1.1 200 OK\r\n", "X-Id: 7\r\nBroken", "Header\r\n\r\n"]),
+            "has no colon",
+        ),
+        (
+            vec![
+                json!({ "bytes": b"HTTP/1.1 200 OK\r\nX: \xff" }),
+                json!({ "text": "\r\n\r\n" }),
+            ],
+            "response head isn't UTF-8",
+        ),
+        (texts(&["HTTP/1.1 200", "x OK\r\n\r\n"]), "bad status line"),
+        (texts(&["HTTP/1.1  ", "200 OK\r\n\r\n"]), "bad status line"),
+        (texts(&["HTTP/1.1 999 OK\r\n\r\n"]), "bad status line"),
+        // The host protocol forbids the name, so the step that delivers the head fails.
+        (
+            texts(&["HTTP/1.1 200 OK\r\n__proto__: a\r\n", "\r\nhello"]),
+            "'__proto__' key is forbidden",
+        ),
+    ] {
+        fails_its_exported_test_too("split.system.ts", &split_send(&sends, "hello"), error);
+    }
+}
+
+/// `tear test` refuses the service's last reply with `error`, and so does the exported test.
+fn fails_its_exported_test_too(file: &str, system: &str, error: &str) {
+    let project = Project::new();
+    project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
+    project.install(file, system);
+    let run = json(&project.tear(&["test", file, "--runs", "1"]), 1);
+    assert_eq!(run["failure"]["origin"]["verdict"], "error", "{run}");
+    assert!(run.to_string().contains(error), "{run}");
+    let token = run["failure"]["replayToken"].as_str().unwrap();
+    let args = ["export", file, "--replay", token, "--out", "out.test.ts"];
+    let export = json(&project.tear(&args), 0);
+    let result = project.bun("out.test.ts");
+    let said = said(&result);
     assert_eq!(
         result.status.code(),
         Some(1),
-        "{}\n{}",
-        export["code"],
-        said(&result)
+        "{}\n{said}",
+        export["code"].as_str().unwrap()
     );
+    assert!(said.contains(error), "{said}");
+}
+
+#[test]
+fn a_reply_split_across_sends_reaches_the_app_in_its_exported_test() {
+    for (sends, body) in [
+        (texts(&[CHUNKED_HEAD, "5\r\nhel", "lo\r\n"]), "hello"),
+        (
+            texts(&[CHUNKED_HEAD, "1\r\nh\r\n4\r\nel", "lo\r\n"]),
+            "hello",
+        ),
+        (
+            texts(&[
+                "HTTP/1.1 200 OK\r\nTransfer-",
+                "Encoding: chunked\r\n\r\n5",
+                "\r\nhello\r\n",
+            ]),
+            "hello",
+        ),
+        // A character cut in half, as byte values.
+        (
+            vec![
+                json!({ "text": CHUNKED_HEAD }),
+                json!({ "bytes": [50, 13, 10, 195] }),
+                json!({ "bytes": [169, 13, 10] }),
+            ],
+            "\u{e9}",
+        ),
+        // The fabric reads only the second word of a status line.
+        (texts(&["XYZ 2", "00 OK\r\n\r\nhello"]), "hello"),
+        // A header name that every JavaScript object already has.
+        (
+            texts(&["HTTP/1.1 200 OK\r\nconstructor: a\r\n", "\r\nhello"]),
+            "hello",
+        ),
+        // A byte order mark is not white space, so this isn't the chunked coding.
+        (
+            texts(&[
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: ",
+                "\u{feff}chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ]),
+            "5\r\nhello\r\n0\r\n\r\n",
+        ),
+    ] {
+        reaches_the_app_in_its_exported_test(&split_send(&sends, body));
+    }
+}
+
+#[test]
+fn a_split_reply_reaches_the_app_through_the_exported_tests_own_act() {
+    for sends in [
+        &["HTTP/1.1 200 OK\r", "\n\r\nhello"][..],
+        &["HTTP/1.1 200 OK\r", "\n\r\nhel", "lo"],
+        &[CHUNKED_HEAD, "5\r\nhello\r\n", "0\r\n\r\n"],
+        &[
+            "HTTP/1.1 200 OK\r\nTransfer-",
+            "Encoding: chunked\r\n\r\n5",
+            "\r\nhe",
+            "llo\r\n1",
+            "\r\n!\r\n",
+        ],
+    ] {
+        let body = if sends.len() == 5 { "hello!" } else { "hello" };
+        let own = with_own_act(&split_send(&texts(sends), body));
+        let checked = own.replace(
+            "w.services.api.reply(a.api.call, normalizeReplyPart(a.api.part));",
+            "if (a.api.part.kind !== \"send\") throw new Error(\"expected send, got \" + a.api.part.kind);\n    w.services.api.reply(a.api.call, normalizeReplyPart(a.api.part));",
+        );
+        reaches_the_app_in_its_exported_test(&checked);
+    }
+}
+
+/// Each send is in the exported test once, however many it takes to finish a chunk.
+#[test]
+fn a_chunk_split_across_many_sends_is_exported_once() {
+    let part = "x".repeat(1024);
+    let mut sends = vec![CHUNKED_HEAD, "10001\r\n"];
+    sends.extend([part.as_str(); 64]);
+    sends.push("y\r\n0\r\n\r\n");
+    let body = part.repeat(64) + "y";
+    let code = reaches_the_app_in_its_exported_test(&split_send(&texts(&sends), &body));
+    assert!(code.len() < 2 * body.len(), "{} bytes", code.len());
+}
+
+/// The planted bug, found at the last send, fails the exported test; without the bug it passes.
+fn reaches_the_app_in_its_exported_test(system: &str) -> String {
+    let project = Project::new();
+    project.install("kit.ts", include_str!("fixtures/systems/hosts/kit.ts"));
+    project.install("split.system.ts", system);
+    let args = ["test", "split.system.ts", "--plant-bug", "--runs", "1"];
+    let run = json(&project.tear(&args), 1);
+    assert_eq!(
+        run["failure"]["origin"]["operator"], "assert:whole-body",
+        "{run}"
+    );
+    let token = run["failure"]["replayToken"].as_str().unwrap();
+    let export = |extra: &[&str]| {
+        let args = [
+            "export",
+            "split.system.ts",
+            "--plant-bug",
+            "--replay",
+            token,
+        ];
+        let args = [&args[..], &["--out", "out.test.ts"], extra].concat();
+        let export = json(&project.tear(&args), 0);
+        let code = export["code"].as_str().unwrap().to_owned();
+        let result = project.bun("out.test.ts");
+        (result.status.code(), said(&result), code)
+    };
+    let (status, said, code) = export(&["--include-bug"]);
+    assert_eq!(status, Some(1), "{code}\n{said}");
     assert!(
-        said(&result).contains("bad chunk size"),
-        "{}",
-        said(&result)
+        said.contains("the app got the whole body"),
+        "{code}\n{said}"
     );
+    let (status, said, code) = export(&[]);
+    assert_eq!(status, Some(0), "{code}\n{said}");
+    code
 }
 
 fn capture_token(project: &Project) -> String {
