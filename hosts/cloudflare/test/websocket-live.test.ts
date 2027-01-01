@@ -430,3 +430,37 @@ test("close codes match workerd's range", () => {
     expect(() => validateCloseCode(code)).toThrow(RangeError);
   }
 });
+
+test("handler properties hold what workerd's do", () => {
+  const ws = new TearWebSocket("pair") as TearWebSocket & Record<"onopen" | "onmessage" | "onclose" | "onerror", unknown>;
+  expect([ws.onopen, ws.onmessage, ws.onclose, ws.onerror]).toEqual([null, null, null, null]);
+  const ran: string[] = [];
+  const handler = function (this: unknown) {
+    ran.push(this === globalThis ? "handler" : "handler with another this");
+  };
+  ws.onmessage = handler;
+  expect(ws.onmessage).toBe(handler);
+  ws.addEventListener("message", () => ran.push("listener"));
+  // Cleared and set again, it goes after the listener.
+  ws.onmessage = "not an object";
+  expect(ws.onmessage).toBeNull();
+  ws.onmessage = handler;
+  ws.receive({ text: "hi" });
+  expect(ran.splice(0)).toEqual(["listener", "handler"]);
+  // An object is kept, and never called.
+  const object = { handleEvent: handler };
+  ws.onmessage = object;
+  expect(ws.onmessage).toBe(object);
+  ws.receive({ text: "hi" });
+  expect(ran).toEqual(["listener"]);
+});
+
+test("close() without a code is 1005, also before the 101; a reason without a code, or 1005 itself, is refused", () => {
+  const closes: unknown[] = [];
+  const ws = new TearWebSocket("pair");
+  expect(() => ws.close(undefined, "why")).toThrow("If you specify a WebSocket close reason, you must also specify a code.");
+  expect(() => ws.close(1005)).toThrow(RangeError);
+  ws.close();
+  ws.bind("c", { send: () => {}, close: (...args) => closes.push(args) });
+  expect(closes).toEqual([[1005, ""]]);
+});

@@ -41,6 +41,9 @@ export function validateCloseCode(code: number): void {
   }
 }
 
+/** A close without a code: what its `close` event says, and its `ws-close` message, as in tear's clients. */
+const NO_CLOSE_CODE = 1005;
+
 /** `new WebSocketRequestResponsePair(request, response)` for Durable Object auto-response (T74). */
 export class WebSocketRequestResponsePair {
   readonly request: string;
@@ -97,6 +100,17 @@ export class TearWebSocket extends EventTarget {
    * callback (and its closures) per one-shot registration.
    */
   private readonly registered = new Map<SocketListener, RegisteredListener[]>();
+  /** The values of `onopen`, `onmessage`, `onclose` and `onerror`, by event type; none is `null`. */
+  private readonly handlers = new Map<string, object>();
+  /**
+   * The one listener behind those properties: it's registered like any other, so a handler keeps its
+   * place among the listeners when it's replaced, and what it throws goes where theirs does.
+   * Its `this` is `globalThis`, as on workerd.
+   */
+  private readonly runHandler = (ev: Event): unknown => {
+    const handler = this.handlers.get(ev.type);
+    return typeof handler === "function" ? Reflect.apply(handler, globalThis, [ev]) : undefined;
+  };
   /** What the listeners threw since `captureListenerErrors`; `null` reports it as Bun would. */
   private listenerErrors: unknown[] | null = null;
   /**
@@ -111,6 +125,28 @@ export class TearWebSocket extends EventTarget {
   static readonly CLOSED = READY_CLOSED;
 
   readonly role: "pair" | "proxy" | "hibernated";
+
+  static {
+    for (const type of ["open", "message", "close", "error"]) {
+      Object.defineProperty(this.prototype, `on${type}`, {
+        configurable: true,
+        enumerable: true,
+        get(this: TearWebSocket): object | null {
+          return this.handlers.get(type) ?? null;
+        },
+        // As workerd's: an object that isn't a function is kept but never called, and a primitive is `null`.
+        set(this: TearWebSocket, value: unknown) {
+          if (typeof value === "function" || (typeof value === "object" && value !== null)) {
+            this.handlers.set(type, value);
+            this.addEventListener(type, this.runHandler);
+          } else {
+            this.handlers.delete(type);
+            this.removeEventListener(type, this.runHandler);
+          }
+        },
+      });
+    }
+  }
 
   constructor(role: "pair" | "proxy" | "hibernated") {
     super();
@@ -295,12 +331,13 @@ export class TearWebSocket extends EventTarget {
     else this.sink.send(body);
   }
 
-  close(code = 1000, reason = ""): void {
-    validateCloseCode(code);
+  close(code?: number, reason?: string): void {
+    if (code !== undefined) validateCloseCode(code);
+    else if (reason !== undefined) throw new DOMException("If you specify a WebSocket close reason, you must also specify a code.", "InvalidAccessError");
     if (this.readyState === READY_CLOSED || this.readyState === READY_CLOSING) return;
     this.readyState = READY_CLOSING;
-    if (this.sink === null) this.pending.push({ close: [code, reason] });
-    else this.sink.close(code, reason);
+    if (this.sink === null) this.pending.push({ close: [code ?? NO_CLOSE_CODE, reason ?? ""] });
+    else this.sink.close(code ?? NO_CLOSE_CODE, reason ?? "");
   }
 
   serializeAttachment(value: unknown): void {

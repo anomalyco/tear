@@ -32,9 +32,27 @@ writeFileSync(
     });
     return new Response(null, { status: 101, webSocket: client });
   }
+  function properties() {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.onmessage = () => log.push("replaced");
+    server.addEventListener("message", ({ data }) => {
+      log.push("listener:" + data);
+      if (data === "close") server.close();
+    });
+    server.onmessage = ({ data }) => {
+      log.push("onmessage:" + data);
+      if (data === "throw") throw new Error("planned");
+    };
+    server.onclose = (e) => log.push("onclose:" + e.code + ":" + e.reason + ":" + e.wasClean);
+    server.onerror = (e) => log.push("onerror:" + e.message);
+    return new Response(null, { status: 101, webSocket: client });
+  }
   export class Room {
     fetch(request) {
       const path = new URL(request.url).pathname;
+      if (path === "/object-log") return Response.json(log);
+      if (path === "/object-properties") return properties();
       if (path === "/room") return new Response("room");
       return upgrade(path === "/object" ? "/unaccepted" : "/");
     }
@@ -52,12 +70,13 @@ writeFileSync(
     fetch(request, env, ctx) {
       const path = new URL(request.url).pathname;
       if (path === "/log") return Response.json(log);
+      if (path === "/properties") return properties();
       if (path === "/refused") return new Response("no", { status: 403 });
       if (path === "/relay") return relay(request, env);
       if (path === "/pay") return fetch(env.PAYMENTS_URL);
       if (path === "/stream") return new Response(new ReadableStream());
       if (path === "/left") return void fetch(env.PAYMENTS_URL), new Response("left");
-      if (path === "/object" || path === "/proxied" || path === "/room") return env.ROOM.getByName("a").fetch(request);
+      if (path.startsWith("/object") || path === "/proxied" || path === "/room") return env.ROOM.getByName("a").fetch(request);
       return upgrade(path, env, ctx);
     },
   };`,
@@ -88,8 +107,8 @@ async function settled(): Promise<void> {
   expect(replies.flatMap((r) => r.decisions.platform?.decisions ?? [])).toEqual([]);
 }
 
-async function log(): Promise<string[]> {
-  const c = rig.send("/log", "GET");
+async function log(path = "/log"): Promise<string[]> {
+  const c = rig.send(path, "GET");
   await settled();
   return JSON.parse(rig.response(c)!.text) as string[];
 }
@@ -138,6 +157,25 @@ test("a close listener's waitUntil work completes, as on workerd", async () => {
   rig.pay(rig.payments[0]!);
   await settled();
   expect(await log()).toEqual(["close:1000:true", "waited"]);
+});
+
+test.each(["", "object-"])("onmessage and onclose run in their place among the listeners, and close() gives both ends 1005, as on workerd (/%sproperties)", async (owner) => {
+  const ws = await open(`/${owner}properties`);
+  rig.wsSend(ws, "close");
+  await settled();
+  expect(rig.frames(ws)).toEqual(["ws-accept", "close:1005:"]);
+  rig.wsClose(ws, 1005);
+  await settled();
+  expect(await log(`/${owner}log`)).toEqual(["onmessage:close", "listener:close", "onclose:1005::true"]);
+});
+
+test("an onmessage that throws fails its event, runs onerror and ends the connection, as a listener does", async () => {
+  const ws = await open("/properties");
+  rig.wsSend(ws, "throw");
+  const replies = await rig.run();
+  expect(replies.flatMap((r) => r.events).map((e) => [e.name, e.data])).toEqual([["webSocketMessage.failed", "Error: planned"]]);
+  expect(rig.frames(ws)).toEqual(["ws-accept", "reset"]);
+  expect(await log()).toContain("onerror:Uncaught Error: planned");
 });
 
 test("a connection the client lost closes with 1006, and nothing answers it", async () => {
