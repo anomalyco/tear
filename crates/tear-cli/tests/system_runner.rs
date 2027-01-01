@@ -486,6 +486,19 @@ fn bun_hosts_reading_process_pid_run_twice_the_same() {
 }
 
 #[test]
+fn a_bun_host_calling_bun_gc_starts_and_runs_twice_the_same() {
+    let p = project_with("systems-gc");
+    // The server calls Bun.gc() at start-up, and Bun.gc(true) before it answers with what its
+    // WeakRef still holds. A real collection returns the heap's size instead of 0.
+    let (code, r) = tear(
+        p.path(),
+        &["test", "chat/gc.system.ts", "--runs", "3", "--twice"],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    assert_eq!(r["twice"]["same"], true, "{}", r["twice"]);
+}
+
+#[test]
 fn env_restart_respawns_the_host_keeping_its_data() {
     let p = project();
     // The test checks, after the restart, a module-level counter back at 0 and the file the old

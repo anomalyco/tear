@@ -1780,7 +1780,9 @@ function install(s: HookState): Saved[] {
       set(bun, "gc", function gc(this: unknown, ...args: unknown[]) {
         const c = h();
         if (c === null) return rawGc.apply(bun, args);
-        throw escapeOn(c, "unhooked-time", "Bun.gc()");
+        // Only a request to free memory, and an app can't see one: WeakRef targets are pinned (T56)
+        // and FinalizationRegistry never fires. The real one returns the heap's size, which varies.
+        return 0;
       });
     }
     if (typeof bun["sleepSync"] === "function") {
