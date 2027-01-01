@@ -6,8 +6,11 @@
  */
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { forgetAppModules, loadedModules } from "../system/app-modules.ts";
 import { type ActOutcome, type PlatformAdapter, type Ran, type RuntimeAdapter, SystemFailure, type VirtualClock } from "../system/contract.ts";
+import { libuvErrno } from "../system/errno.ts";
 import { importApp } from "../system/preload.ts";
 import { nodeLoader } from "../system/runtime-state.ts";
 import { raw, rawMacrotask } from "../system/raw.ts";
@@ -16,8 +19,8 @@ import { thrownMessage } from "../system/thrown.ts";
 import { type HeaderMap, type Message, type NodeInfo, type Schedule, type ScheduleLog, type SystemEvent, type SystemOpenRequest, type WireMessage, emptyLog } from "../system/protocol.ts";
 import { serveSystem, SystemHostDispatcher } from "../system/dispatcher.ts";
 import { headerMapOf, headerOf, webHeaders } from "../system/headers.ts";
-import { NULL_BODY, bodyOf, bytesOf, concat } from "./body.ts";
-import { fetchResetError } from "./http-reset.ts";
+import { NULL_BODY, bodyOf, bufferBytes, bytesOf, concat } from "./body.ts";
+import { fetchRefusedError, fetchResetError } from "./http-reset.ts";
 import { type InterceptTarget, installIntercept, uninstallIntercept } from "./intercept.ts";
 import { type SpawnApi, currentNetTarget, isBunRuntime, trackLocalIo, withNetTarget, wrapWs } from "../system/hooks.ts";
 import { type SpawnPort, type TrackedProcess, spawnThrough } from "./spawn.ts";
@@ -27,6 +30,7 @@ import { type HttpPort, TearHttpServer, clientRequest, incoming } from "./node-h
 import { builtins } from "../builtins/runtime.ts";
 import {
   type BunWebSocketHandlers,
+  type SocketArguments,
   type WsPort,
   type WsServerHost,
   WsServer,
@@ -171,6 +175,7 @@ type Slot = () => Message[];
 interface ClientConn {
   readonly conn: string;
   readonly to: string;
+  readonly url: string;
   /** Whether it's a `HEAD` request: its response has no body, whatever the server sent. */
   readonly head: boolean;
   state: "waiting" | "streaming" | "closed";
@@ -263,20 +268,6 @@ function mainPath(main: string | URL): string {
   return main instanceof URL || main.startsWith("file:") ? fileURLToPath(main) : isAbsolute(main) ? main : resolve(main);
 }
 
-/**
- * Bun's module registry: in Bun it holds ESM modules as well as CommonJS ones, by path, so
- * deleting an entry makes the next import evaluate that module afresh.
- */
-const moduleCache = createRequire(import.meta.url).cache as Record<string, unknown>;
-
-/** tear's own sources: never reset with the app (their state is per process by design). */
-const HOST_SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-
-/** Whether a module loaded during a trial belongs to the app, and is reset with it. */
-function appModule(path: string): boolean {
-  return !path.endsWith(".node") && !path.includes("/node_modules/") && !path.startsWith(HOST_SRC);
-}
-
 export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> implements PlatformAdapter, InterceptTarget {
   readonly runtime: RuntimeAdapter;
   private node: string | null;
@@ -290,6 +281,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   private readonly wsClients = new Map<string, TearClientWebSocket>();
   private readonly wsServers = new Map<string, TearServerWebSocket>();
   private readonly upgrades = new WeakMap<Request, PendingUpgrade>();
+  /** The connection of each inbound request; a WebSocket upgrade has one once refused. */
+  private readonly requestConns = new WeakMap<Request, ServerConn>();
   /** Upgrades the fetch handler hasn't answered yet, by connection. */
   private readonly pendingUpgrades = new Map<string, PendingUpgrade>();
   private topics = new Topics();
@@ -337,7 +330,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const self = this;
     this.wsPort = {
       node: () => this.nodeName(),
-      send: (m) => this.send(m),
+      trial: () => this.trial,
+      send: (m) => (m instanceof Promise ? this.sendRead(m) : this.send(m)),
       fail: (err) => this.lateFailures.push(err),
     };
     this.httpPort = {
@@ -425,7 +419,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     let n = 0;
     for (const c of this.clientConns.values()) if (c.state === "streaming") n++;
     for (const s of this.serverConns.values()) if (s.state === "streaming") n++;
-    for (const w of this.wsClients.values()) if (w.readyState === 1 || w.readyState === 2) n++;
+    for (const w of this.wsClients.values()) if (w.readyState !== 0 && !w.closed) n++;
     for (const w of this.wsServers.values()) if (!w.closed) n++;
     return n;
   }
@@ -481,7 +475,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const { main, start } = this.options;
     if (main === undefined && start === undefined) throw new Error("js() needs main or start");
     const trial = this.trial;
-    this.moduleBaseline = new Set(Object.keys(moduleCache));
+    this.moduleBaseline = loadedModules();
     const loader = nodeLoader();
     if (loader !== undefined) {
       // Node: app modules first resolved from here on load afresh, unless the host keeps them.
@@ -747,6 +741,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.bodies.clear();
     for (const s of this.serverConns.values()) s.state = "closed";
     this.serverConns.clear();
+    this.trial += 1; // a message still being read belongs to the trial that ended
     this.outbox = [];
     this.events = [];
     this.escapes = [];
@@ -809,7 +804,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const baseline = this.moduleBaseline;
     this.moduleBaseline = null;
     if (baseline === null || this.options.keepModules === true) return;
-    for (const key of Object.keys(moduleCache)) if (!baseline.has(key) && appModule(key)) delete moduleCache[key];
+    forgetAppModules(baseline);
   }
 
   // -------------------------------------------------------------------------------------------
@@ -880,7 +875,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     };
     let c!: ClientConn;
     const response = new Promise<Response>((resolve, reject) => {
-      c = { conn, to: route.name, head: req.method === "HEAD", state: "waiting", resolve, reject, sent: () => entry.msg !== null };
+      c = { conn, to: route.name, url: req.url, head: req.method === "HEAD", state: "waiting", resolve, reject, sent: () => entry.msg !== null };
     });
     this.clientConns.set(conn, c);
     if (signal !== undefined && signal !== null) {
@@ -920,7 +915,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       return true;
     }
     if (this.exitedPids.has(target)) {
-      throw Object.assign(new Error(`kill ESRCH ${pid}`), { code: "ESRCH", errno: -3, syscall: "kill" });
+      throw Object.assign(new Error(`kill ESRCH ${pid}`), { code: "ESRCH", errno: libuvErrno("ESRCH"), syscall: "kill" });
     }
     return false;
   }
@@ -989,8 +984,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   }
 
   /** The app's answer to `req`: from the route that matches, as in Bun, else from `fetch`. */
-  private answer({ options, routes, server }: BunHandler, req: Request): unknown {
-    const handler = matchRoute(routes, req) || options.fetch;
+  private answer({ options, routes, server }: BunHandler, req: Request, upgrade = false): unknown {
+    const handler = matchRoute(routes, req, upgrade) || options.fetch;
     return handler ? handler.call(server, req, server) : new Response(null, { status: 404 });
   }
 
@@ -1018,7 +1013,14 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         if (self.handler?.server === server) self.handler = current = self.bunHandler(next, server, current);
         return server;
       },
-      requestIP: () => null,
+      requestIP(req: Request) {
+        if (!(req instanceof Request)) throw new TypeError("server.requestIP() expects a Request object");
+        const s = self.requestConns.get(req);
+        const up = self.upgrades.get(req);
+        const open = s !== undefined ? s.state !== "closed" && !s.ended && !s.failed : up !== undefined && !up.cancelled && up.upgraded === null;
+        // The address and port `node:http`'s stand-in gives for a client.
+        return open ? { address: "127.0.0.1", family: "IPv4", port: 0 } : null;
+      },
       timeout: () => {},
       /** The stand-in `server.upgrade()`: accepts the `ws-open` this request carries. */
       upgrade(req: Request, opts: { data?: unknown; headers?: ConstructorParameters<typeof Headers>[0] } = {}) {
@@ -1065,17 +1067,15 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.handler = { kind: "node", server };
   }
 
-  /** `new WebSocket(url, protocols)` in-band, or an escape for a destination outside the system. */
-  webSocket(url: string, protocols: string[]): object {
-    const route = this.route(url);
-    if (route === undefined || !/^wss?:/.test(url)) throw this.escape("WebSocket", url);
+  /** `new WebSocket()` in-band, or an escape for a destination outside the system. */
+  webSocket(asked: SocketArguments): object {
+    const route = this.route(asked.url);
+    if (route === undefined || !/^wss?:/.test(asked.url)) throw this.escape("WebSocket", asked.url);
     const conn = `${this.nodeName()}/${this.nextConn++}`;
-    // The configured engine's default; without one, that of the runtime this host runs on.
-    const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
     const ws =
-      engine === "node"
-        ? new TearClientWebSocket(this.wsPort, conn, route.name, url, protocols, "blob")
-        : new TearBunClientWebSocket(this.wsPort, conn, route.name, url, protocols, "nodebuffer");
+      this.engine() === "node"
+        ? new TearClientWebSocket(this.wsPort, conn, route.name, asked, "blob")
+        : new TearBunClientWebSocket(this.wsPort, conn, route.name, asked, "nodebuffer");
     this.wsClients.set(conn, ws);
     return ws;
   }
@@ -1087,7 +1087,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
 
   /** The `ws` package's `WebSocket` client, as the shim over the in-band `WebSocket`. */
   wsClient(args: unknown[]): object {
-    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined);
+    return new WsSocket(args[0] as string, args[1] as string | string[] | undefined, args[2] as ConstructorParameters<typeof WsSocket>[2], this.engine());
+  }
+
+  /** The configured engine; without one, that of the runtime this host runs on. */
+  engine(): "bun" | "node" {
+    return this.options.engine ?? (isBunRuntime ? "bun" : "node");
   }
 
   captureWsServer(server: WsServer): void {
@@ -1228,6 +1233,28 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     this.outbox.push(() => [m]);
   }
 
+  /**
+   * Keeps a place for a message still being read, which is the node's local I/O. Its sender handles
+   * a failed read. One read after its turn ended early goes out in a later turn of the same trial.
+   */
+  private sendRead(m: Promise<Message | null>): void {
+    const { trial } = this;
+    let read: Message | null = null;
+    let drained = false;
+    this.outbox.push(() => {
+      drained = true;
+      return read === null ? [] : [read];
+    });
+    trackLocalIo(m).then(
+      (msg) => {
+        if (msg === null) return;
+        read = msg;
+        if (drained && this.trial === trial) this.send(msg);
+      },
+      () => {},
+    );
+  }
+
   private abortClient(c: ClientConn, reason: unknown): void {
     if (c.state === "closed") return;
     const was = c.state;
@@ -1281,9 +1308,12 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         }
         return;
       case "reset": {
-        const engine = this.options.engine ?? (isBunRuntime ? "bun" : "node");
-        const err = fetchResetError(`fetch failed: ${c.to} reset the connection (${m.reason})`, engine);
+        const engine = this.engine();
         const was = c.state;
+        const err =
+          was === "waiting" && m.refused === true
+            ? fetchRefusedError(`fetch failed: ${c.to} refused the connection (${m.reason})`, c.url, engine)
+            : fetchResetError(`fetch failed: ${c.to} reset the connection (${m.reason})`, engine);
         c.state = "closed";
         c.detach?.();
         if (was === "waiting") c.reject(err);
@@ -1305,48 +1335,49 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     s.reader?.cancel(m.reason).catch(() => {});
   }
 
+  /** A connection a peer opened, now being handled. */
+  private serverConn(m: WireMessage, abort: AbortController): ServerConn {
+    const s: ServerConn = { conn: m.conn, peer: m.from, abort, state: "handling", status: 0, headers: {}, parts: [], ended: false, error: undefined, failed: false };
+    this.serverConns.set(m.conn, s);
+    return s;
+  }
+
+  /** What `Bun.serve` answers when its handler throws: the `error` handler's response, else a 500. */
+  private async answerError({ options, server }: Extract<Handler, { kind: "bun" }>, req: Request, err: unknown): Promise<Response> {
+    try {
+      const res: unknown = await options.error?.call(server, err);
+      if (res instanceof Response) return withCookies(req, res);
+    } catch {
+      // As without `error`.
+    }
+    return new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 });
+  }
+
   private async inbound(m: Extract<WireMessage, { kind: "request" }>): Promise<void> {
     const node = this.nodeName();
     const handler = this.handler;
-    const s: ServerConn = {
-      conn: m.conn,
-      peer: m.from,
-      abort: new AbortController(),
-      state: "handling",
-      status: 0,
-      headers: {},
-      parts: [],
-      ended: false,
-      error: undefined,
-      failed: false,
-    };
-    this.serverConns.set(m.conn, s);
+    const s = this.serverConn(m, new AbortController());
     if (handler === null) {
       s.state = "closed";
       this.serverConns.delete(m.conn);
-      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason: `${node} isn't serving (no Bun.serve)` });
+      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason: `${node} isn't serving (no Bun.serve)`, refused: true });
       return;
     }
     const init: RequestInit = { method: m.method, headers: webHeaders(m.headers), signal: s.abort.signal };
     if (m.body !== null && m.method !== "GET" && m.method !== "HEAD") init.body = bytesOf(m.body);
     const req = new Request(m.url, init);
+    this.requestConns.set(req, s);
     const ran = await this.run(async () => {
       let res: unknown;
       if (handler.kind === "node") {
         res = await handler.server.handle(m.conn, req);
       } else {
-        const { options, server } = handler;
         try {
           res = await this.answer(handler, req);
+          if (res instanceof Response) res = withCookies(req, res);
         } catch (err) {
-          try {
-            res = await options.error?.call(server, err);
-          } catch {
-            // Answered below, as without `error`.
-          }
-          if (!(res instanceof Response)) return this.respond(s, new Response(`Internal Server Error: ${messageOf(err)}`, { status: 500 }));
+          res = await this.answerError(handler, req, err);
         }
-        if (res instanceof Response) res = withCookies(req, res);
       }
       this.respond(s, res);
     });
@@ -1356,25 +1387,25 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   /**
    * A `ws-open` from a peer: a `ws` `WebSocketServer` takes it if one listens on its path, else
    * `Bun.serve`'s route or fetch handler gets it as an upgrade request; `server.upgrade()` accepts it
-   * (`ws-accept`, then the `open` handler), and any other answer refuses it (a `reset`).
+   * (`ws-accept`, then the `open` handler), and any other answer refuses it (a `response`).
+   * Nothing serving is a `reset`.
    */
   private async inboundWs(m: Extract<WireMessage, { kind: "ws-open" }>): Promise<void> {
     const node = this.nodeName();
-    const refuse = (reason: string) => {
+    const reset = (reason: string, refused?: true) => {
       this.closedConns.add(m.conn);
-      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason });
+      this.send({ conn: m.conn, from: node, to: m.from, kind: "reset", reason, ...(refused && { refused }) });
     };
     const httpUrl = m.url.replace(/^ws(s?):/, "http$1:");
     const key = Buffer.from(m.conn.padEnd(16, "=").slice(0, 16)).toString("base64");
     const parsedUrl = new URL(httpUrl);
-    const headers: Record<string, string> = {
-      upgrade: "websocket",
-      connection: "Upgrade",
-      "sec-websocket-version": "13",
-      "sec-websocket-key": key,
-      host: parsedUrl.host,
-    };
-    if (m.protocols.length > 0) headers["sec-websocket-protocol"] = m.protocols.join(", ");
+    const headers = webHeaders(m.headers ?? {});
+    if (!headers.has("host")) headers.set("host", parsedUrl.host);
+    headers.set("upgrade", "websocket");
+    headers.set("connection", "Upgrade");
+    headers.set("sec-websocket-version", "13");
+    headers.set("sec-websocket-key", key);
+    if (m.protocols.length > 0) headers.set("sec-websocket-protocol", m.protocols.join(", "));
     const shim = this.wsShimServers.find((w) => w.accepts(parsedUrl));
     if (shim !== undefined) {
       const check = shim.ownCheck();
@@ -1382,7 +1413,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       const req = incoming({
         method: "GET",
         url: parsedUrl.pathname + parsedUrl.search,
-        headers: new Headers(headers),
+        headers,
       });
       (req.socket as { encrypted: boolean }).encrypted = parsedUrl.protocol === "https:";
       req.complete = true;
@@ -1399,8 +1430,19 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const abort = new AbortController();
     const req = new Request(httpUrl, { method: "GET", headers, signal: abort.signal });
     const handler = this.handler;
-    if (handler === null || handler.kind !== "bun" || handler.options.websocket === undefined) {
-      refuse(`${node} serves no WebSockets`);
+    if (handler?.kind !== "bun") {
+      // Another path than its WebSocketServer's: ws refuses with a 400. No upgrade listener: Node
+      // answers as any request.
+      const other = this.wsShimServers.some((w) => w.ownCheck() === null);
+      if (!other) {
+        if (handler === null) return reset(`${node} isn't serving`, true);
+        if (handler.server.listenerCount("upgrade") > 0) return reset(`${node} serves no WebSockets`);
+      }
+      const s = this.serverConn(m, abort);
+      const ran = await this.run(async () => {
+        this.respond(s, other || handler === null ? new Response("Bad Request", { status: 400 }) : await handler.server.handle(m.conn, req));
+      });
+      if (!ran.done) ran.result.catch(() => {});
       return;
     }
     const { options } = handler;
@@ -1410,9 +1452,10 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const ran = await this.run(async () => {
       let res: unknown;
       try {
-        res = await this.answer(handler, req);
+        res = await this.answer(handler, req, true);
+        if (res instanceof Response) res = withCookies(req, res);
       } catch (err) {
-        res = err;
+        if (pending.upgraded === null) res = await this.answerError(handler, req, err);
       } finally {
         if (this.pendingUpgrades.get(m.conn) === pending) this.pendingUpgrades.delete(m.conn);
       }
@@ -1420,7 +1463,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       if (pending.cancelled) return;
       const up = pending.upgraded;
       if (up === null) {
-        refuse(`${node} refused the upgrade${res instanceof Response ? ` (${res.status})` : res instanceof Error ? ` (${res.message})` : ""}`);
+        const s = this.serverConn(m, abort);
+        this.requestConns.set(req, s);
+        this.respond(s, res);
         return;
       }
       if (res instanceof Response) this.checkFailed("response-twice", `${m.conn}: the fetch handler upgraded the request and also returned a Response`);
@@ -1533,7 +1578,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
             s.ended = true;
             return;
           }
-          s.parts.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBuffer));
+          s.parts.push(typeof chunk === "string" ? encoder.encode(chunk) : chunk instanceof Uint8Array ? chunk : ArrayBuffer.isView(chunk) || types.isAnyArrayBuffer(chunk) ? bufferBytes(chunk) : new Uint8Array(chunk as ArrayBuffer));
           pump();
         },
         (err: unknown) => {

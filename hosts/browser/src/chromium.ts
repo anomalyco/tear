@@ -37,6 +37,15 @@ export function beginFrameControlEnabled(): boolean {
   return process.platform !== "darwin";
 }
 
+/** Chromium reads only the last `--disable-features`, so tear's has to repeat Playwright's. */
+const PLAYWRIGHT_DISABLED_FEATURES = [
+  "AvoidUnnecessaryBeforeUnloadCheckSync", "DestroyProfileOnBrowserClose", "HttpsUpgrades",
+  "HttpsFirstBalancedModeAutoEnable", "LensOverlay", "MediaRouter", "PaintHolding",
+  "SuppressFullscreenFromUnfocusedView", "ThirdPartyStoragePartitioning", "AvoidCorsURLLoaderRestartOnRedirect",
+  "TcpPortRandomizationWin", "OptimizationHints", "NetworkTimeServiceQuerying", "AimEnabled", "PreconnectToSearch",
+  "msForceBrowserSignIn", "msEdgeUpdateLaunchServicesPreferredVersion",
+];
+
 /**
  * Ring-2 launch arguments for stock `chrome-headless-shell`: deterministic compositor, single
  * raster thread, SwiftShader software WebGL, unhinted/non-LCD sRGB text, canonical V8
@@ -66,7 +75,13 @@ export function chromiumArgs(): string[] {
   ];
   if (beginFrameControlEnabled()) {
     args.push("--enable-begin-frame-control", "--run-all-compositor-stages-before-draw");
+    // During a scroll Chromium would hold a frame until the page's clock, which is paused, passes the frame's time.
+    args.push(`--disable-features=${[...PLAYWRIGHT_DISABLED_FEATURES, "WaitForLateScrollEvents"].join(",")}`);
   }
+  // macOS bounces a page that is scrolled past its edge. Chromium animates that on the clock that tear pauses, so it never
+  // ends, and blocks frames and input. Only this macOS setting turns it off. Its value is an argument of its own: an empty
+  // one means no, and is the only one that Playwright lets through without a "-", which macOS wouldn't read.
+  if (process.platform === "darwin") args.push("-NSScrollViewRubberbanding", "");
   return args;
 }
 

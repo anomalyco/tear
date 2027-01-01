@@ -8,7 +8,8 @@ mod single;
 use serde_json::{json, Value};
 use single::{choice, mismatch, runtime_log, Did, FakeApp};
 use tear_mbt_core::run::{HostCaps, HostError, Idle, Opened};
-use tear_mbt_core::schedule::ScheduleStrategy;
+use tear_mbt_core::schedule::{decisions_from_log, ScheduleLog, ScheduleStrategy};
+use tear_mbt_core::system::shrink_streams;
 use tear_mbt_core::tape::{decode_token, StatefulTape, StepFrame, StepPhase, Tape, HOST_STREAM};
 use tear_mbt_core::test::{ChoiceWire, FailureWire, OpenCall, TestInfo};
 use tear_mbt_core::{
@@ -886,4 +887,646 @@ fn pct_sends_the_choice_points_of_the_last_step_that_had_any() {
         host.0.points_seen,
         vec![None, None, Some(6), Some(6), Some(5), Some(5)]
     );
+}
+
+fn begin(schedule: Option<&Schedule>) -> StepScheduler {
+    let mut sched = StepScheduler::new(StepSchedulerOptions::default());
+    sched.begin(schedule.cloned());
+    sched
+}
+
+/// Evicts the cache and fills it again. Returns whether it ends up warm: not when the fill runs
+/// first.
+fn refresh(schedule: Option<&Schedule>) -> (ScheduleLog, bool) {
+    let mut sched = begin(schedule);
+    let first = sched.pick(&[
+        Task::new("1").labeled("evict"),
+        Task::new("2").labeled("fill"),
+    ]);
+    (sched.log(), first == 0)
+}
+
+/// The operations a save that starts cold has on top.
+const COLD_LOADS: usize = 8;
+
+/// Saves a draft of `pages` pages while a prefetch warms the cache and a sync comes in. Returns
+/// whether the sync was lost: it is when it lands between the save's last two operations, which
+/// read the draft's version and write the next one. In the default order one deviation does that,
+/// at choice point `pages + 2`. A cold start adds [`COLD_LOADS`] operations, so that point
+/// moves.
+fn save(schedule: Option<&Schedule>, mut warm: bool, pages: usize) -> (ScheduleLog, bool) {
+    let mut sched = begin(schedule);
+    let mut tasks = vec![
+        Task::new("1").labeled("prefetch"),
+        Task::new("2").labeled("save"),
+        Task::new("3").labeled("sync"),
+    ];
+    let mut left = pages + 2;
+    let mut started = false;
+    let mut lost = false;
+    while !tasks.is_empty() {
+        let i = sched.pick(&tasks);
+        match tasks[i].id.as_str() {
+            "1" => warm = true,
+            "2" => {
+                if !started && !warm {
+                    left += COLD_LOADS;
+                }
+                started = true;
+                left -= 1;
+                if left > 0 {
+                    continue;
+                }
+            }
+            _ => lost = left == 1,
+        }
+        tasks.remove(i);
+    }
+    (sched.log(), lost)
+}
+
+/// The save starts first and so cold, then the sync lands in the window that moved.
+fn lost_sync(pages: usize) -> Vec<ReplayDecision> {
+    [0, pages + 1 + COLD_LOADS]
+        .map(|at| ReplayDecision {
+            at: at as u32,
+            pick: 1,
+            among: None,
+            nth: None,
+        })
+        .to_vec()
+}
+
+fn frame(decisions: Vec<ReplayDecision>) -> StepFrame {
+    let mut f = StepFrame::new(
+        StepPhase::Fuzz,
+        ChoiceAtom::new(0, 1, 0),
+        PlainTape::default(),
+        Vec::new(),
+    );
+    f.set_stream(HOST_STREAM, decisions);
+    f
+}
+
+fn deviates_at(f: &StepFrame) -> Vec<u32> {
+    f.stream(HOST_STREAM).iter().map(|d| d.at).collect()
+}
+
+/// More pages than the first pass of single deviations covers.
+const LONG_DRAFT: usize = 150;
+
+/// A host that saves a long draft from a cold cache.
+#[derive(Default)]
+struct LongSave {
+    lost: bool,
+}
+
+impl FakeApp for LongSave {
+    fn test(&self) -> TestInfo {
+        single::info("save", 1)
+    }
+
+    fn caps(&self) -> HostCaps {
+        HostCaps { schedules: true }
+    }
+
+    fn open(&mut self, _test: &str, _seed: u64, _bug: Option<&str>) -> Result<Opened, HostError> {
+        self.lost = false;
+        Ok(Opened {
+            caps: self.caps(),
+            ..Opened::default()
+        })
+    }
+
+    fn choices(&mut self, _now_ns: u64, _calls: &[OpenCall]) -> Result<Vec<ChoiceWire>, HostError> {
+        Ok(vec![choice(json!({ "kind": "save" }))])
+    }
+
+    fn act(&mut self, _action: &Value, schedule: Option<&Schedule>) -> Result<Did, HostError> {
+        let (log, lost) = save(schedule, false, LONG_DRAFT);
+        self.lost = lost;
+        Ok(Did {
+            log: Some(log),
+            ..Did::default()
+        })
+    }
+
+    fn check(&mut self) -> Vec<FailureWire> {
+        let lost = self
+            .lost
+            .then(|| single::named("sync-kept", "a sync was lost"));
+        lost.into_iter().collect()
+    }
+}
+
+#[test]
+fn a_race_late_in_a_long_step_shrinks_to_one_deviation() {
+    let config = GuidedConfig::new().with_test("save").with_max_steps(1);
+    let token = encode_token(
+        1,
+        &Tape::Stateful(StatefulTape {
+            steps: vec![frame(lost_sync(LONG_DRAFT))],
+            ..StatefulTape::default()
+        }),
+    );
+    let mut host = single::Adapter::new(LongSave::default());
+    let failure = shrink_token(&mut host, &token, &config)
+        .expect("a token")
+        .expect("the sync is lost");
+    let Tape::Stateful(tape) = decode_token(&failure.replay_token).expect("a token").tape else {
+        panic!("a stateful token");
+    };
+    assert_eq!(deviates_at(&tape.steps[0]), [LONG_DRAFT as u32 + 2]);
+    assert!(
+        failure.shrink_trials <= 200,
+        "{} shrink trials",
+        failure.shrink_trials
+    );
+
+    let mut replay = single::Adapter::new(LongSave::default());
+    let again = replay_guided(&mut replay, &failure.replay_token, &config).expect("a token");
+    assert_eq!(again.failure.map(|f| f.origin), Some(failure.origin));
+}
+
+#[test]
+fn a_systems_steps_are_cleared_again_after_a_detour_in_a_later_one() {
+    for pages in [4, LONG_DRAFT] {
+        // As recorded, the save also needs the refresh to leave the cache cold.
+        let refresh_cold = lost_sync(pages)[..1].to_vec();
+        let tape = StatefulTape {
+            steps: vec![frame(refresh_cold), frame(lost_sync(pages))],
+            ..StatefulTape::default()
+        };
+        let (best, (), _) = tear_pbt_core::shrink::ready(shrink_streams(
+            tape,
+            (),
+            1000,
+            async |cand: &StatefulTape| {
+                let replay = |i: usize| Schedule::Replay {
+                    replay: cand.steps[i].stream(HOST_STREAM).to_vec(),
+                    calls: None,
+                };
+                let (refreshed, warm) = refresh(Some(&replay(0)));
+                let (saved, lost) = save(Some(&replay(1)), warm, pages);
+                let mut ran = cand.clone();
+                ran.steps[0].set_stream(HOST_STREAM, decisions_from_log(&refreshed));
+                ran.steps[1].set_stream(HOST_STREAM, decisions_from_log(&saved));
+                lost.then_some((ran, ()))
+            },
+        ));
+        let at: Vec<Vec<u32>> = best.steps.iter().map(deviates_at).collect();
+        assert_eq!(at, [vec![], vec![pages as u32 + 2]]);
+    }
+}
+
+#[test]
+fn tail_probes_on_an_earlier_stream_level_do_not_starve_a_later_stream_level() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let mut step = frame(vec![]);
+    step.streams.clear();
+    step.set_stream("switch", vec![dec(40), dec(400)]);
+    step.set_stream("node:app", vec![dec(2), dec(5)]);
+    let tape = StatefulTape {
+        steps: vec![step],
+        ..StatefulTape::default()
+    };
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        250,
+        async |cand: &StatefulTape| {
+            let sw = cand.steps[0].stream("switch");
+            let rt = cand.steps[0].stream("node:app");
+            let sw_ok = sw.iter().any(|d| d.at == 40) && sw.iter().any(|d| d.at == 400);
+            let rt_ok = rt.iter().any(|d| d.at == 5);
+            (sw_ok && rt_ok).then_some((cand.clone(), ()))
+        },
+    ));
+    let sw_at: Vec<u32> = best.steps[0]
+        .stream("switch")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    let rt_at: Vec<u32> = best.steps[0]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(sw_at, [40, 400]);
+    assert_eq!(rt_at, [5]);
+    assert!(trials <= 250);
+}
+
+#[test]
+fn shrink_streams_does_not_probe_past_cap_after_phase1_drops_late_deviations() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let run_case = |start: Vec<ReplayDecision>| {
+        let mut step = frame(vec![]);
+        step.streams.clear();
+        step.set_stream("node:app", start);
+        let tape = StatefulTape {
+            steps: vec![step],
+            ..StatefulTape::default()
+        };
+        let mut probed_past_cap = false;
+        let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+            tape,
+            (),
+            1000,
+            async |cand: &StatefulTape| {
+                let rt = cand.steps[0].stream("node:app");
+                if rt.len() == 1 && rt[0].at > 128 {
+                    probed_past_cap = true;
+                }
+                let ok = rt.iter().any(|d| d.at == 2) && rt.iter().any(|d| d.at == 5);
+                ok.then_some((cand.clone(), ()))
+            },
+        ));
+        let at: Vec<u32> = best.steps[0]
+            .stream("node:app")
+            .iter()
+            .map(|d| d.at)
+            .collect();
+        (at, trials, probed_past_cap)
+    };
+
+    let (at, trials, probed) = run_case(vec![dec(2), dec(5), dec(500)]);
+    assert_eq!(at, [2, 5]);
+    assert!(!probed, "Phase 4 probed past 128 after Phase 1 dropped 500");
+    assert_eq!(trials, 15);
+
+    let mut many = vec![dec(2), dec(5)];
+    for k in 0..200u32 {
+        many.push(dec(300 + k * 20));
+    }
+    let (at_many, trials_many, probed_many) = run_case(many);
+    assert_eq!(at_many, [2, 5]);
+    assert!(!probed_many);
+    assert!(trials_many <= 25, "spent {trials_many} trials");
+}
+
+#[test]
+fn shrink_streams_ignores_stale_carried_horizon_across_truncations() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:app", vec![dec(2), dec(5), dec(500)]);
+    let mut s1 = frame(vec![]);
+    s1.streams.clear();
+    s1.set_stream("node:app", vec![dec(1)]);
+    let mut s2 = frame(vec![]);
+    s2.streams.clear();
+    let mut s3 = frame(vec![]);
+    s3.streams.clear();
+    let tape = StatefulTape {
+        steps: vec![s0, s1, s2, s3],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:app");
+            let b = cand.steps[1].stream("node:app");
+            if a.len() == 1 && a[0].at > 128 {
+                probed_past_cap = true;
+            }
+            // Pass 1 reaches Phase 3 with a=[2, 5, 500], then shifting b from [1] to [0] truncates
+            // the tape to 3 steps. Pass 2 drops 500 in Phase 1 and truncates to 2 steps before
+            // Phase 3. Pass 3 must ignore the stale 500 horizon.
+            let ok = (b == [dec(1)] && a == [dec(2), dec(5), dec(500)])
+                || (b == [dec(0)] && (a == [dec(2), dec(5), dec(500)] || a == [dec(2), dec(5)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if b == [dec(0)] && a == [dec(2), dec(5)] && eff.steps.len() > 2 {
+                eff.steps.truncate(2);
+            } else if b == [dec(0)] && eff.steps.len() > 3 {
+                eff.steps.truncate(3);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let a: Vec<u32> = best.steps[0]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    let b: Vec<u32> = best.steps[1]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(best.steps.len(), 2);
+    assert_eq!(a, [2, 5]);
+    assert_eq!(b, [0]);
+    assert!(!probed_past_cap);
+    assert!(trials < 1000, "spent {trials} trials");
+}
+
+#[test]
+fn shrink_streams_post_detour_reclear_truncation_does_not_probe_dropped_horizon() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:app", vec![dec(0), dec(3)]);
+    let mut s1 = frame(vec![]);
+    s1.streams.clear();
+    s1.set_stream("node:app", vec![dec(2), dec(40), dec(500)]);
+    let mut s2 = frame(vec![]);
+    s2.streams.clear();
+    let tape = StatefulTape {
+        steps: vec![s0, s1, s2],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:app");
+            let b = cand.steps[1].stream("node:app");
+            if b.len() == 1 && b[0].at > 128 {
+                probed_past_cap = true;
+            }
+            // Phase 2 finds detour a=[1]; Phase 3 runs while b=[2, 40, 500]. In post-detour
+            // re-clear, dropping 500 from b also truncates the tape from 3 steps to 2, triggering
+            // LayoutChanged before the end of Stage::AfterPhase2Detour.
+            let ok = (a == [dec(0), dec(3)] && b == [dec(2), dec(40), dec(500)])
+                || (a == [dec(1)] && (b == [dec(2), dec(40), dec(500)] || b == [dec(2), dec(40)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if a == [dec(1)] && b == [dec(2), dec(40)] && eff.steps.len() > 2 {
+                eff.steps.truncate(2);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let a: Vec<u32> = best.steps[0]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    let b: Vec<u32> = best.steps[1]
+        .stream("node:app")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(best.steps.len(), 2);
+    assert_eq!(a, [1]);
+    assert_eq!(b, [2, 40]);
+    assert!(!probed_past_cap);
+    assert!(trials < 1000, "spent {trials} trials");
+}
+
+#[test]
+fn shrink_streams_drops_stale_horizon_when_sibling_shift_lowers_max_at_same_length() {
+    let dec = |at: u32| ReplayDecision {
+        at,
+        pick: 1,
+        among: None,
+        nth: None,
+    };
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:a", vec![dec(2), dec(500)]);
+    s0.set_stream("node:b", vec![dec(1)]);
+    let mut s1 = frame(vec![]);
+    s1.streams.clear();
+    let tape = StatefulTape {
+        steps: vec![s0, s1],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:a");
+            let b = cand.steps[0].stream("node:b");
+            if b == [dec(0)] && a.len() == 1 && a[0].at > 128 {
+                probed_past_cap = true;
+            }
+            // Before node:b shifts [1] -> [0], node:a needs [2, 500], so Phase 3 records 500.
+            // Once node:b shifts to [0], the effective tape moves node:a from [2, 500] to [2, 10]
+            // (same length 2, lower max) and truncates from 2 steps to 1. Phase 4 must ignore 500.
+            let ok = (b == [dec(1)] && a == [dec(2), dec(500)])
+                || (b == [dec(0)] && (a == [dec(2), dec(500)] || a == [dec(2), dec(10)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if b == [dec(0)] {
+                eff.steps[0].set_stream("node:a", vec![dec(2), dec(10)]);
+                if eff.steps.len() > 1 {
+                    eff.steps.truncate(1);
+                }
+            }
+            Some((eff, ()))
+        },
+    ));
+    let a: Vec<u32> = best.steps[0]
+        .stream("node:a")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    let b: Vec<u32> = best.steps[0]
+        .stream("node:b")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(best.steps.len(), 1);
+    assert_eq!(a, [2, 10]);
+    assert_eq!(b, [0]);
+    assert!(
+        !probed_past_cap,
+        "Phase 4 must not probe past 128 once node:a dropped from [2, 500] to [2, 10]"
+    );
+    assert!(trials < 250, "spent {trials} trials");
+}
+
+#[test]
+fn shrink_streams_drops_stale_horizon_when_earlier_step_lowers_later_step_before_polish() {
+    let dec = |at: u32, pick: u32| ReplayDecision {
+        at,
+        pick,
+        among: None,
+        nth: None,
+    };
+
+    // Case 1: earlier stream shifts [1] -> [0], lowering later stream [2, 500] -> [2, 10],
+    // then the later stream polishes itself ([2, 10] -> [1, 10] -> [0, 10] / [2, 9]).
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:a", vec![dec(1, 1)]);
+    s0.set_stream("node:b", vec![dec(2, 1), dec(500, 1)]);
+    let tape = StatefulTape {
+        steps: vec![s0],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:a");
+            let b = cand.steps[0].stream("node:b");
+            if a == [dec(0, 1)] && b.len() == 1 && b[0].at > 128 {
+                probed_past_cap = true;
+            }
+            let ok = (a == [dec(1, 1)] && b == [dec(2, 1), dec(500, 1)])
+                || (a == [dec(0, 1)]
+                    && (b == [dec(2, 1), dec(500, 1)]
+                        || b == [dec(2, 1), dec(10, 1)]
+                        || b == [dec(1, 1), dec(10, 1)]
+                        || b == [dec(1, 1), dec(9, 1)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if a == [dec(0, 1)] && b == [dec(2, 1), dec(500, 1)] {
+                eff.steps[0].set_stream("node:b", vec![dec(2, 1), dec(10, 1)]);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let b_ats: Vec<u32> = best.steps[0]
+        .stream("node:b")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(b_ats, [1, 9]);
+    assert!(
+        !probed_past_cap,
+        "Phase 4 must not probe past 128 after node:a shift lowered node:b"
+    );
+    assert!(trials < 200, "spent {trials} trials");
+
+    // Case 2: earlier stream lowers pick 2 -> 1, lowering later stream [2, 500] -> [2, 10],
+    // then the later stream polishes itself.
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:a", vec![dec(0, 2)]);
+    s0.set_stream("node:b", vec![dec(2, 1), dec(500, 1)]);
+    let tape = StatefulTape {
+        steps: vec![s0],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let a = cand.steps[0].stream("node:a");
+            let b = cand.steps[0].stream("node:b");
+            if a == [dec(0, 1)] && b.len() == 1 && b[0].at > 128 {
+                probed_past_cap = true;
+            }
+            let ok = (a == [dec(0, 2)] && b == [dec(2, 1), dec(500, 1)])
+                || (a == [dec(0, 1)]
+                    && (b == [dec(2, 1), dec(500, 1)]
+                        || b == [dec(2, 1), dec(10, 1)]
+                        || b == [dec(1, 1), dec(10, 1)]
+                        || b == [dec(1, 1), dec(9, 1)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if a == [dec(0, 1)] && b == [dec(2, 1), dec(500, 1)] {
+                eff.steps[0].set_stream("node:b", vec![dec(2, 1), dec(10, 1)]);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let b_ats: Vec<u32> = best.steps[0]
+        .stream("node:b")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(b_ats, [1, 9]);
+    assert!(
+        !probed_past_cap,
+        "Phase 4 must not probe past 128 after node:a pick drop lowered node:b"
+    );
+    assert!(trials < 200, "spent {trials} trials");
+
+    // Case 3: one stream with two steps; step 0 shifts [1] -> [0], lowering step 1 [2, 500] ->
+    // [2, 10], then step 1 polishes itself.
+    let mut s0 = frame(vec![]);
+    s0.streams.clear();
+    s0.set_stream("node:a", vec![dec(1, 1)]);
+    let mut s1 = frame(vec![]);
+    s1.streams.clear();
+    s1.set_stream("node:a", vec![dec(2, 1), dec(500, 1)]);
+    let tape = StatefulTape {
+        steps: vec![s0, s1],
+        ..StatefulTape::default()
+    };
+    let mut probed_past_cap = false;
+    let (best, (), trials) = tear_pbt_core::shrink::ready(shrink_streams(
+        tape,
+        (),
+        1000,
+        async |cand: &StatefulTape| {
+            let first = cand.steps[0].stream("node:a");
+            let second = cand.steps[1].stream("node:a");
+            if first == [dec(0, 1)] && second.len() == 1 && second[0].at > 128 {
+                probed_past_cap = true;
+            }
+            let ok = (first == [dec(1, 1)] && second == [dec(2, 1), dec(500, 1)])
+                || (first == [dec(0, 1)]
+                    && (second == [dec(2, 1), dec(500, 1)]
+                        || second == [dec(2, 1), dec(10, 1)]
+                        || second == [dec(1, 1), dec(10, 1)]
+                        || second == [dec(1, 1), dec(9, 1)]));
+            if !ok {
+                return None;
+            }
+            let mut eff = cand.clone();
+            if first == [dec(0, 1)] && second == [dec(2, 1), dec(500, 1)] {
+                eff.steps[1].set_stream("node:a", vec![dec(2, 1), dec(10, 1)]);
+            }
+            Some((eff, ()))
+        },
+    ));
+    let s1_ats: Vec<u32> = best.steps[1]
+        .stream("node:a")
+        .iter()
+        .map(|d| d.at)
+        .collect();
+    assert_eq!(s1_ats, [1, 9]);
+    assert!(
+        !probed_past_cap,
+        "Phase 4 must not probe past 128 after step 0 shift lowered step 1"
+    );
+    assert!(trials < 200, "spent {trials} trials");
 }

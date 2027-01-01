@@ -21,6 +21,7 @@ use crate::wire::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// One message the switch delivered during a step, in delivery order.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -234,7 +235,7 @@ const MESSAGE_KINDS: [&str; 14] = [
     "enqueue",
 ];
 
-fn check_delivery(delivery: &Delivery, at: &str) -> Result<(), ProtocolError> {
+fn check_delivery(delivery: &Delivery, at: fmt::Arguments<'_>) -> Result<(), ProtocolError> {
     for (field, value) in [
         ("from", &delivery.from),
         ("to", &delivery.to),
@@ -281,7 +282,7 @@ fn check_world(world: &World) -> Result<(), ProtocolError> {
             .map_err(|e| malformed(format!("world.snapshots.{node}: {e}")))?;
     }
     for (i, call) in world.calls.iter().enumerate() {
-        check_open_call(call, &format!("world.calls[{i}]"))?;
+        check_open_call(call, format_args!("world.calls[{i}]"))?;
     }
     for (i, event) in world.events.iter().enumerate() {
         if event.node.is_empty() || event.name.is_empty() {
@@ -294,7 +295,7 @@ fn check_world(world: &World) -> Result<(), ProtocolError> {
         }
     }
     for (i, delivery) in world.deliveries.iter().enumerate() {
-        check_delivery(delivery, &format!("world.deliveries[{i}]"))?;
+        check_delivery(delivery, format_args!("world.deliveries[{i}]"))?;
     }
     Ok(())
 }

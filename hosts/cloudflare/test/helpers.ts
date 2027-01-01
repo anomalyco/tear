@@ -98,9 +98,9 @@ export class Rig {
   }
 
   /** Opens a WebSocket from `client` to the Worker. */
-  wsOpen(path: string): string {
+  wsOpen(path: string, headers?: Record<string, string>): string {
     const conn = `client/${++this.conn}`;
-    this.queue.push({ conn, from: "client", to: "worker", kind: "ws-open", url: `${URLS.worker}${path}`, protocols: [], seq: ++this.seq });
+    this.queue.push({ conn, from: "client", to: "worker", kind: "ws-open", url: `${URLS.worker}${path}`, protocols: [], ...(headers === undefined ? {} : { headers }), seq: ++this.seq });
     return conn;
   }
 

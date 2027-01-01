@@ -14,6 +14,7 @@ export {
   type VirtualClock,
   createVirtualClock,
 } from "./contract.ts";
+export { forgetAppModules, loadedModules } from "./app-modules.ts";
 export { SystemHostDispatcher, serveSystem, serveSystemOn } from "./dispatcher.ts";
 export { thrownCauses, thrownMessage, thrownStack, withCauses } from "./thrown.ts";
 export type {
@@ -113,7 +114,7 @@ export {
   encodeSystemRequest,
   messageToJson,
 } from "./protocol.ts";
-export { headerMapOf, headerOf, headerValues, webHeaders } from "./headers.ts";
+export { handshakeHeaders, headerMapOf, headerOf, headerValues, protocolsOf, webHeaders } from "./headers.ts";
 export { currentTimeHandler, setTimeHandler, suspendTimeHandler } from "./hooks.ts";
 export { type RawPrimitives, raw, rawMacrotask } from "./raw.ts";
 export {

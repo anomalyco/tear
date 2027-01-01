@@ -508,7 +508,7 @@ fn probe(tool_name: &str, program: &str, args: &[String], timeout: Duration) -> 
 }
 
 /// The first line `program` prints for its version, or `None` when it can't be run or times out.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn version_of_with_timeout(tool_name: &str, program: &str, timeout: Duration) -> Option<String> {
     let args = probe_args(tool_name, program);
     probe(tool_name, program, &args, timeout).flatten()

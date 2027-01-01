@@ -32,6 +32,7 @@ import {
   encodeChunkedFrame,
   encodeSystemReply,
   unencodable,
+  unicodeOnly,
 } from "./system/protocol.ts";
 import type { Schedule, ScheduleLog } from "./protocol.ts";
 import type { SchedulerProgress } from "./schedule.ts";
@@ -106,6 +107,13 @@ export interface HostScheduler {
   beginStep?(): void;
   /** Starts a request; `continuation` is true for a later request of the same step (its turn). */
   begin(schedule: Schedule | undefined, continuation?: boolean): void;
+  /**
+   * How many of a concurrent round's acts can still call this scheduler: those of the hosts that
+   * use it before the first act, then one fewer each time an act ends. Optional: only a scheduler
+   * that waits for a round's calls to start them together needs it, since the schedule's `calls`
+   * counts the actions of every host.
+   */
+  expectCalls?(calls: number): void;
   log(): ScheduleLog;
   /** Cheap scheduling progress counters; defaults to reading `log()` when absent. */
   progress?(): SchedulerProgress;
@@ -339,21 +347,632 @@ export function isTestFailure(err: unknown): err is TestFailure {
 
 const MAX_PREVIEW = 2_000;
 
+/** A web built-in's kind and what it holds: its entries in order, or a Blob's or File's fields. */
+type WebContent = { kind: "Headers" | "URLSearchParams" | "FormData"; held: [string, unknown][] } | { kind: "Blob" | "File"; held: object };
+
+const INSPECT_DEPTH = 6;
+const INSPECT_ARRAY_LIMIT = 100;
+
+const NATIVE_INSPECT = new Set(
+  [Headers, URLSearchParams, FormData, Blob, File]
+    .map((ctor) => (ctor.prototype as unknown as Record<PropertyKey, unknown>)[util.inspect.custom])
+    .filter((fn): fn is unknown => typeof fn === "function"),
+);
+const NATIVE_TO_JSON = new Set(
+  [Headers, URLSearchParams, FormData, Blob, File]
+    .map((ctor) => (ctor.prototype as unknown as Record<PropertyKey, unknown>)["toJSON"])
+    .filter((fn): fn is unknown => typeof fn === "function"),
+);
+const HAS_NATIVE_TO_JSON = NATIVE_TO_JSON.size > 0;
+const NATIVE_TO_JSON_KINDS = new Set(
+  ([
+    ["Headers", Headers],
+    ["URLSearchParams", URLSearchParams],
+    ["FormData", FormData],
+    ["Blob", Blob],
+    ["File", File],
+  ] as const)
+    .filter(([, ctor]) => typeof (ctor.prototype as unknown as Record<PropertyKey, unknown>)["toJSON"] === "function")
+    .map(([kind]) => kind),
+);
+
+const blobSizeGetter = Object.getOwnPropertyDescriptor(Blob.prototype, "size")?.get;
+const blobTypeGetter = Object.getOwnPropertyDescriptor(Blob.prototype, "type")?.get;
+const fileNameGetter = Object.getOwnPropertyDescriptor(File.prototype, "name")?.get;
+const lookupGetter = (Object.prototype as { __lookupGetter__?: (this: object, prop: string) => (() => unknown) | undefined }).__lookupGetter__;
+const FAST_SCAN_MAX_DEPTH = 32;
+const FAST_SCAN_MAX_STEPS = 200_000;
+
+/** Whether `proto` is one of the native web built-in prototypes (for cross-realm built-in methods). */
+function isBuiltinWebProto(proto: object, fn: unknown): boolean {
+  const parent = Object.getPrototypeOf(proto) as object | null;
+  if (parent === null || Object.getPrototypeOf(parent) !== null) return false;
+  const tag = Object.getOwnPropertyDescriptor(proto, Symbol.toStringTag)?.value;
+  if (tag !== "Headers" && tag !== "URLSearchParams" && tag !== "FormData" && tag !== "Blob") return false;
+  return typeof fn === "function" && Function.prototype.toString.call(fn).includes("[native code]");
+}
+
+/** Whether `value` has a user-defined override for `key` (not a built-in prototype method), without invoking getters. */
+function hasCustomMethod(value: object, key: PropertyKey, nativeMethods: ReadonlySet<unknown>): boolean {
+  try {
+    if (!(key in value)) return false;
+    let proto: object | null = value;
+    while (proto !== null) {
+      const desc = Object.getOwnPropertyDescriptor(proto, key);
+      if (desc !== undefined) {
+        if (!("value" in desc)) return true;
+        if (typeof desc.value !== "function" || nativeMethods.has(desc.value)) return false;
+        return proto === value || !isBuiltinWebProto(proto, desc.value);
+      }
+      proto = Object.getPrototypeOf(proto) as object | null;
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
+
+/** Whether `one` is a plain object or array without a custom `Symbol.toStringTag` (fast-path skip for web built-ins). */
+function isUntaggedPlain(one: object): boolean {
+  try {
+    const proto = Object.getPrototypeOf(one) as object | null;
+    return (proto === Object.prototype || proto === Array.prototype) && !(Symbol.toStringTag in one);
+  } catch {
+    return false;
+  }
+}
+
+/** Own enumerable data-and-accessor descriptors on `value` for preserving extra properties on web built-ins. */
+function ownEnumerableKeys(value: object): string[] {
+  try {
+    return Object.keys(value);
+  } catch {
+    return [];
+  }
+}
+
+/** What a Headers, URLSearchParams, FormData, Blob or File holds for failure display; undefined for anything else. */
+function webContent(value: unknown): WebContent | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  try {
+    // Not instanceof, which misses these from another realm.
+    const kind = Object.prototype.toString.call(value).slice(8, -1);
+    if (kind === "Headers" || kind === "URLSearchParams" || kind === "FormData") {
+      const held: [string, unknown][] = [];
+      for (const entry of value as Iterable<unknown>) {
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string") return undefined;
+        held.push([entry[0], entry[1]]);
+      }
+      return { kind, held };
+    }
+    // Node tags a File as File, Bun as Blob. Read via prototype getters so shadowing own properties don't mask them.
+    if (kind === "Blob" || kind === "File") {
+      const size = blobSizeGetter !== undefined ? blobSizeGetter.call(value) : (value as Blob).size;
+      const type = blobTypeGetter !== undefined ? blobTypeGetter.call(value) : (value as Blob).type;
+      if (typeof size !== "number" || typeof type !== "string") return undefined;
+      let name: unknown;
+      try {
+        name = fileNameGetter !== undefined ? fileNameGetter.call(value) : undefined;
+      } catch {
+        name = undefined;
+      }
+      return typeof name === "string" ? { kind: "File", held: { name, size, type } } : { kind: "Blob", held: { size, type } };
+    }
+  } catch {
+    // A prototype, a revoked Proxy, or an object that only claims the tag: shown by its keys.
+  }
+  return undefined;
+}
+
+/** Whether `one` is an object or array `printable` recurses into (skipping custom-inspect and built-ins). */
+function isPlainContainer(one: object): boolean {
+  try {
+    return (Array.isArray(one) || Object.prototype.toString.call(one) === "[object Object]") && !(util.inspect.custom in one);
+  } catch {
+    return false;
+  }
+}
+
+function isArrayIndex(key: PropertyKey): boolean {
+  if (typeof key !== "string") return false;
+  const n = Number(key);
+  return Number.isInteger(n) && n >= 0 && String(n) === key;
+}
+
+/** Fast read-only scan for any web built-in within what `util.inspect` prints, returning hits and their ancestor containers. */
+function findWebContent(value: unknown, maxDepth = INSPECT_DEPTH): { found: Map<object, WebContent>; ancestors: Set<object> } | null {
+  if (maxDepth < 0) return null;
+  const found = new Map<object, WebContent>();
+  const ancestors = new Set<object>();
+  const seen = new Map<object, number>();
+  const walk = (one: unknown, depth: number): boolean => {
+    if (typeof one !== "object" || one === null || depth > maxDepth + 1) return false;
+    if (found.has(one)) return true;
+    const prev = seen.get(one);
+    if (prev !== undefined && prev <= depth) return ancestors.has(one);
+    seen.set(one, depth);
+    const plain = isUntaggedPlain(one);
+    if (!plain && !hasCustomMethod(one, util.inspect.custom, NATIVE_INSPECT)) {
+      const web = webContent(one);
+      if (web !== undefined) {
+        found.set(one, web);
+        return true;
+      }
+    }
+    if (depth > maxDepth || (!plain && !isPlainContainer(one))) return false;
+    if (plain) {
+      try {
+        if (util.inspect.custom in one) return false;
+      } catch {
+        return false;
+      }
+    }
+    let hit = false;
+    try {
+      if (Array.isArray(one)) {
+        const keys = Reflect.ownKeys(one);
+        let items = 0;
+        if (util.types.isProxy(one)) {
+          // A Proxy's ownKeys trap can return keys in any order, so don't assume OrdinaryOwnPropertyKeys ordering.
+          for (const key of keys) {
+            if (isArrayIndex(key)) {
+              if (items >= INSPECT_ARRAY_LIMIT) continue;
+              items++;
+            } else if (key === "length") {
+              continue;
+            }
+            const desc = Object.getOwnPropertyDescriptor(one, key);
+            if (desc !== undefined && "value" in desc && walk(desc.value, depth + 1)) hit = true;
+          }
+        } else {
+          let idx = 0;
+          for (; idx < keys.length; idx++) {
+            const key = keys[idx]!;
+            if (key === "length") {
+              idx++;
+              break;
+            }
+            if (isArrayIndex(key)) {
+              if (items >= INSPECT_ARRAY_LIMIT) {
+                // OrdinaryOwnPropertyKeys orders array indices before "length" and any non-index properties after it.
+                if (keys[keys.length - 1] === "length") {
+                  idx = keys.length;
+                  break;
+                }
+                let end = keys.length - 1;
+                while (end > idx && keys[end] !== "length") end--;
+                idx = end + 1;
+                break;
+              }
+              items++;
+            }
+            const desc = Object.getOwnPropertyDescriptor(one, key);
+            if (desc !== undefined && "value" in desc && walk(desc.value, depth + 1)) hit = true;
+          }
+          for (; idx < keys.length; idx++) {
+            const desc = Object.getOwnPropertyDescriptor(one, keys[idx]!);
+            if (desc !== undefined && "value" in desc && walk(desc.value, depth + 1)) hit = true;
+          }
+        }
+      } else {
+        for (const key of Reflect.ownKeys(one)) {
+          const desc = Object.getOwnPropertyDescriptor(one, key);
+          if (desc !== undefined && "value" in desc && walk(desc.value, depth + 1)) hit = true;
+        }
+      }
+    } catch {
+      // A revoked Proxy or throwing trap: leave untouched.
+    }
+    if (hit) ancestors.add(one);
+    return hit;
+  };
+  walk(value, 0);
+  return found.size > 0 ? { found, ancestors } : null;
+}
+
+/** util.inspect on one line, with what web built-ins hold, respecting remaining inspect depth. */
+function inspected(value: unknown, visiting?: Set<object>, depth = INSPECT_DEPTH): string {
+  if (depth < 0) {
+    if (typeof value === "object" && value !== null) {
+      if (visiting?.has(value)) return "[Circular]";
+      if (!isUntaggedPlain(value) && !hasCustomMethod(value, util.inspect.custom, NATIVE_INSPECT)) {
+        const web = webContent(value);
+        if (web !== undefined) return `[${web.kind}]`;
+      }
+    }
+    return util.inspect(value, { depth: -1, maxArrayLength: INSPECT_ARRAY_LIMIT, breakLength: Infinity, compact: true });
+  }
+  return util.inspect(printable(value, visiting, depth), { depth, maxArrayLength: INSPECT_ARRAY_LIMIT, breakLength: Infinity, compact: true });
+}
+
+/** Formats own enumerable properties on a web built-in without invoking getters or recursing into cycles. */
+function extraPropsText(orig: object, visiting: Set<object>, depth: number): string[] {
+  const extras: string[] = [];
+  for (const key of ownEnumerableKeys(orig)) {
+    const desc = Object.getOwnPropertyDescriptor(orig, key);
+    if (desc === undefined) continue;
+    let shown: string;
+    if (!("value" in desc)) {
+      shown = "[Getter]";
+    } else if (typeof desc.value === "object" && desc.value !== null && visiting.has(desc.value)) {
+      shown = "[Circular]";
+    } else {
+      shown = inspected(desc.value, visiting, depth);
+    }
+    extras.push(`${key}: ${shown}`);
+  }
+  return extras;
+}
+
+/** A web built-in as a message shows it: FormData { 'a' => '1', 'b' => '2', 'a' => '3' }. */
+function webText(orig: object, web: WebContent, visiting: Set<object>, depth: number): string {
+  if (visiting.has(orig)) return "[Circular]";
+  if (depth < 0) return `[${web.kind}]`;
+  visiting.add(orig);
+  try {
+    const extras = extraPropsText(orig, visiting, depth - 1);
+    if (!Array.isArray(web.held)) {
+      if (extras.length === 0) return web.kind + " " + inspected(web.held, visiting, 0);
+      const base = Object.entries(web.held).map(([k, v]) => `${k}: ${inspected(v, visiting, 0)}`);
+      return `${web.kind} { ${[...base, ...extras].join(", ")} }`;
+    }
+    const entries = web.held.map(([key, one]) => inspected(key, visiting, 0) + " => " + inspected(one, visiting, depth - 1));
+    const parts = [...entries, ...extras];
+    return parts.length === 0 ? web.kind + " {}" : web.kind + " { " + parts.join(", ") + " }";
+  } finally {
+    visiting.delete(orig);
+  }
+}
+
+/**
+ * value, or a copy of only the containers holding web built-ins, with those replaced by their
+ * text: Bun inspects a Headers, FormData or Blob as empty, and Node groups a FormData's repeated keys.
+ */
+function printable(value: unknown, visiting = new Set<object>(), maxDepth = INSPECT_DEPTH): unknown {
+  const scan = findWebContent(value, maxDepth);
+  if (scan === null) return value;
+  const { found, ancestors } = scan;
+  const activeCopies = new Map<object, object>();
+  const copiesByDepth = new Map<object, Map<number, object>>();
+  const copy = (one: unknown, depth: number): unknown => {
+    if (typeof one !== "object" || one === null) return one;
+    const web = found.get(one);
+    if (web !== undefined) {
+      if (visiting.has(one)) return { [util.inspect.custom]: () => "[Circular]" };
+      const text = webText(one, web, visiting, maxDepth - depth);
+      return { [util.inspect.custom]: () => text };
+    }
+    if (!ancestors.has(one)) return one;
+    if (visiting.has(one)) return activeCopies.get(one) ?? { [util.inspect.custom]: () => "[Circular]" };
+    const cached = copiesByDepth.get(one)?.get(depth);
+    if (cached !== undefined) return cached;
+    if (depth > maxDepth) return one;
+    visiting.add(one);
+    const out: object = Array.isArray(one) ? [] : {};
+    activeCopies.set(one, out);
+    try {
+      const own = Object.getOwnPropertyDescriptors(one) as Record<PropertyKey, PropertyDescriptor>;
+      // A getter stays one, so it doesn't run.
+      for (const key of Reflect.ownKeys(own)) if ("value" in own[key]!) own[key]!.value = copy(own[key]!.value, depth + 1);
+      const built = Object.defineProperties(Object.setPrototypeOf(out, Object.getPrototypeOf(one)), own);
+      let byDepth = copiesByDepth.get(one);
+      if (byDepth === undefined) {
+        byDepth = new Map();
+        copiesByDepth.set(one, byDepth);
+      }
+      byDepth.set(depth, built);
+      return built;
+    } catch {
+      return one;
+    } finally {
+      activeCopies.delete(one);
+      visiting.delete(one);
+    }
+  };
+  return copy(value, 0);
+}
+
 /** A value as a failure message shows it: compact, and never longer than a screenful. */
 function preview(value: unknown): string {
   let text: string;
   try {
-    text = util.inspect(value, { depth: 6, breakLength: Infinity, compact: true });
+    text = inspected(value);
   } catch {
-    text = String(value);
+    try {
+      text = String(value);
+    } catch {
+      text = "[unprintable]";
+    }
   }
-  return text.length > MAX_PREVIEW ? text.slice(0, MAX_PREVIEW) + "…" : text;
+  // Half a character can't be sent to tear, so none is kept and the cut doesn't make one.
+  const clean = (text as string & { toWellFormed(): string }).toWellFormed();
+  if (clean.length <= MAX_PREVIEW) return clean;
+  const last = clean.charCodeAt(MAX_PREVIEW - 1);
+  return clean.slice(0, last >= 0xd800 && last <= 0xdbff ? MAX_PREVIEW - 1 : MAX_PREVIEW) + "…";
 }
 
-/** Whether a and b are the same JSON value: objects by keys, arrays in order. */
+/** Copies own enumerable properties of `orig` onto `target`, keeping `__proto__` as a data property and deferring getters. */
+function copyOwnEnumerable(target: Record<string, unknown>, orig: object, keys: string[]): Record<string, unknown> {
+  for (const key of keys) {
+    const desc = Object.getOwnPropertyDescriptor(orig, key);
+    if (desc === undefined || !desc.enumerable) continue;
+    Object.defineProperty(
+      target,
+      key,
+      "value" in desc
+        ? { value: desc.value, enumerable: true, writable: true, configurable: true }
+        : { get: desc.get ? () => desc.get!.call(orig) : undefined, enumerable: true, configurable: true },
+    );
+  }
+  return target;
+}
+
+/** Groups `[key, value]` entries into an object matching Bun's FormData/URLSearchParams toJSON shape. */
+function groupedEntries(held: [string, unknown][]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const repeated = new Set<string>();
+  for (const [key, val] of held) {
+    if (!Object.prototype.hasOwnProperty.call(out, key)) {
+      Object.defineProperty(out, key, { value: val, enumerable: true, writable: true, configurable: true });
+    } else if (repeated.has(key)) {
+      (out[key] as unknown[]).push(val);
+    } else {
+      repeated.add(key);
+      Object.defineProperty(out, key, { value: [out[key], val], enumerable: true, writable: true, configurable: true });
+    }
+  }
+  return out;
+}
+
+/** Builds the native Bun toJSON base shape for a web built-in (without own enumerable extras). */
+function webJsonBase(web: WebContent): Record<string, unknown> {
+  if (web.kind === "Headers") {
+    // The shape of Bun's own Headers.toJSON. Only set-cookie can repeat.
+    const cookies = web.held.filter(([name]) => name === "set-cookie").map(([, cookie]) => cookie);
+    return { ...Object.fromEntries(web.held), ...(cookies.length > 0 ? { "set-cookie": cookies } : {}) };
+  }
+  return Array.isArray(web.held) ? groupedEntries(web.held) : { ...(web.held as Record<string, unknown>) };
+}
+
+/** Compares two native Bun toJSON leaf values (handling fresh File wrappers that FormData.toJSON creates). */
+function sameNativeWebLeaf(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== "object" || a === null || typeof b !== "object" || b === null) return false;
+  const wa = webContent(a);
+  const wb = webContent(b);
+  if (wa === undefined || wb === undefined || wa.kind !== wb.kind || Array.isArray(wa.held) || Array.isArray(wb.held)) return false;
+  const ha = wa.held as { name?: string; size?: number; type?: string };
+  const hb = wb.held as { name?: string; size?: number; type?: string };
+  return ha.name === hb.name && ha.size === hb.size && ha.type === hb.type;
+}
+
+/** Whether `current` matches what Bun's native toJSON produces for `web` (false if a self-deleting custom toJSON ran). */
+function matchesNativeWebJson(current: object, web: WebContent, base: Record<string, unknown>): boolean {
+  try {
+    // Bun tags URLSearchParams (always) and non-empty FormData toJSON outputs, while an empty FormData.toJSON() is [object Object].
+    if (
+      (web.kind === "URLSearchParams" || (web.kind === "FormData" && Array.isArray(web.held) && web.held.length > 0)) &&
+      Object.prototype.toString.call(current) !== `[object ${web.kind}]`
+    ) {
+      return false;
+    }
+    const curKeys = Object.keys(current);
+    const baseKeys = Object.keys(base);
+    if (curKeys.length !== baseKeys.length) return false;
+    const curRec = current as Record<string, unknown>;
+    for (const k of baseKeys) {
+      if (!Object.prototype.hasOwnProperty.call(current, k)) return false;
+      const a = curRec[k];
+      const b = base[k];
+      if (Array.isArray(b)) {
+        if (!Array.isArray(a) || a.length !== b.length) return false;
+        for (let i = 0; i < b.length; i++) if (!sameNativeWebLeaf(a[i], b[i])) return false;
+      } else if (!sameNativeWebLeaf(a, b)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fast bounded read-only check for whether `root` can contain any non-plain object, getter, Proxy,
+ * custom `toJSON`, or cycle. When false, plain `JSON.stringify(root)` produces identical output on
+ * the engine's fast C++ path without invoking a JS replacer.
+ */
+function mayNeedWebReplacer(root: unknown): boolean {
+  if (lookupGetter === undefined) return true;
+  let steps = 0;
+  const walk = (one: unknown, depth: number): boolean => {
+    if (typeof one === "function" || typeof one === "bigint") return true;
+    if (typeof one !== "object" || one === null) return false;
+    if (depth > FAST_SCAN_MAX_DEPTH || ++steps > FAST_SCAN_MAX_STEPS || util.types.isProxy(one)) return true;
+    const proto = Object.getPrototypeOf(one) as object | null;
+    if (Array.isArray(one) && proto === Array.prototype) {
+      if (Symbol.toStringTag in one || "toJSON" in one) return true;
+      const arr = one as unknown[];
+      if (arr.length > FAST_SCAN_MAX_STEPS) return true;
+      for (let i = 0; i < arr.length; i++) {
+        if (++steps > FAST_SCAN_MAX_STEPS || lookupGetter.call(arr, i as unknown as string) !== undefined) return true;
+        const v = arr[i];
+        if (typeof v === "object" ? v !== null && walk(v, depth + 1) : typeof v === "function" || typeof v === "bigint") return true;
+      }
+      return false;
+    }
+    if (proto === Object.prototype) {
+      if (Symbol.toStringTag in one || "toJSON" in one) return true;
+      const rec = one as Record<string, unknown>;
+      for (const k in rec) {
+        if (!Object.prototype.hasOwnProperty.call(rec, k)) continue;
+        if (++steps > FAST_SCAN_MAX_STEPS || lookupGetter.call(rec, k) !== undefined) return true;
+        const v = rec[k];
+        if (typeof v === "object" ? v !== null && walk(v, depth + 1) : typeof v === "function" || typeof v === "bigint") return true;
+      }
+      return false;
+    }
+    return true;
+  };
+  try {
+    return walk(root, 0);
+  } catch {
+    return true;
+  }
+}
+
+/** Reads own data property `holder[key]` without invoking getters or Proxy get traps, avoiding descriptor allocations on plain objects. */
+function rawOwnValue(holder: object, key: string): unknown {
+  if (lookupGetter !== undefined && !util.types.isProxy(holder)) {
+    try {
+      if (!Object.prototype.hasOwnProperty.call(holder, key)) return undefined;
+      if (lookupGetter.call(holder, key) === undefined) return (holder as Record<string, unknown>)[key];
+    } catch {
+      // Fall through to descriptor lookup.
+    }
+  }
+  try {
+    return Object.getOwnPropertyDescriptor(holder, key)?.value;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Formats a web built-in's JSON payload in Bun's grouped object shape, preserving own enumerable properties (including `__proto__`). */
+function webJsonPayload(orig: object, web: WebContent, base = webJsonBase(web)): unknown {
+  const keys = ownEnumerableKeys(orig);
+  if (keys.length === 0) return base;
+  return keys.some((k) => Object.prototype.hasOwnProperty.call(base, k))
+    ? { [web.kind.toLowerCase()]: base, extra: copyOwnEnumerable({}, orig, keys) }
+    : copyOwnEnumerable(base, orig, keys);
+}
+
+/**
+ * A failed assertion's value as the failure carries it, serialized once so a toJSON or getter
+ * runs once: its preview when tear can't take it (a bigint, a cycle, half a character).
+ */
+function jsonSafe(value: unknown): unknown {
+  try {
+    if (HAS_NATIVE_TO_JSON && !mayNeedWebReplacer(value)) {
+      const fast = JSON.stringify(value);
+      return fast === undefined ? undefined : JSON.parse(unicodeOnly(fast));
+    }
+    const stack: object[] = [];
+    const stackWeb: (object | null)[] = [];
+    const activeWeb = new Set<object>();
+    const text = JSON.stringify(value, function (this: object, key: string, current: unknown): unknown {
+      if (typeof current !== "object" || current === null) return current;
+      if (activeWeb.size > 0) {
+        while (stack.length > 0 && stack[stack.length - 1] !== this) {
+          stack.pop();
+          const popped = stackWeb.pop();
+          if (popped !== null && popped !== undefined) activeWeb.delete(popped);
+        }
+      }
+      const plain = isUntaggedPlain(current);
+      if (plain && (!HAS_NATIVE_TO_JSON || Array.isArray(current))) {
+        if (activeWeb.size > 0) {
+          stack.push(current);
+          stackWeb.push(null);
+        }
+        return current;
+      }
+      // On Bun, Headers/FormData/URLSearchParams toJSON already ran on `current`: inspect the raw property on `this`.
+      const raw = rawOwnValue(this, key);
+      const orig = typeof raw === "object" && raw !== null ? raw : current;
+      if (plain && orig === current) {
+        if (activeWeb.size > 0) {
+          stack.push(current);
+          stackWeb.push(null);
+        }
+        return current;
+      }
+      let out: unknown = current;
+      let expandedWeb: object | null = null;
+      if (!hasCustomMethod(orig, "toJSON", NATIVE_TO_JSON)) {
+        const web = webContent(orig);
+        if (web !== undefined) {
+          if (orig !== current && !NATIVE_TO_JSON_KINDS.has(web.kind)) {
+            // A custom toJSON ran (and may have deleted itself) on a type with no native toJSON: keep its output.
+          } else if (orig !== current && ownEnumerableKeys(orig).length === 0) {
+            // Bun's native Headers/FormData/URLSearchParams toJSON already produced the grouped object (or a self-deleting custom toJSON did).
+          } else {
+            const base = webJsonBase(web);
+            if (orig !== current && !matchesNativeWebJson(current, web, base)) {
+              // A self-deleting custom toJSON ran on a Bun built-in that also carries own extra properties: keep its output.
+            } else {
+              if (activeWeb.has(orig)) throw new TypeError("Converting circular structure to JSON");
+              out = webJsonPayload(orig, web, base);
+              expandedWeb = orig;
+            }
+          }
+        }
+      }
+      if ((activeWeb.size > 0 || expandedWeb !== null) && typeof out === "object" && out !== null) {
+        stack.push(out);
+        stackWeb.push(expandedWeb);
+        if (expandedWeb !== null) activeWeb.add(expandedWeb);
+      }
+      return out;
+    });
+    return text === undefined ? undefined : JSON.parse(unicodeOnly(text));
+  } catch {
+    return preview(value);
+  }
+}
+
+/** A built-in's kind and what it holds where Object.keys can't see it; undefined for any other object. */
+function hiddenContent(value: object): unknown[] | undefined {
+  const { types } = util;
+  if (types.isMap(value)) return ["map"]; // their entries are compared by sameEntries
+  if (types.isSet(value)) return ["set"];
+  if (types.isDate(value)) return ["date", value.getTime()];
+  if (types.isRegExp(value)) return ["regexp", value.source, value.flags];
+  if (types.isNativeError(value)) return ["error", value.name, value.message];
+  if (types.isSharedArrayBuffer(value)) return ["sab", Buffer.from(value).toString("latin1")];
+  if (types.isArrayBuffer(value)) {
+    const { detached } = value as { detached?: boolean }; // ES2024. Reading a detached buffer throws.
+    return ["ab", detached || Buffer.from(value).toString("latin1")];
+  }
+  // Not instanceof, which misses these from another realm.
+  const tag = Object.prototype.toString.call(value);
+  if (tag === "[object URL]") return ["url", (value as URL).href];
+  try {
+    if (tag === "[object Headers]" || tag === "[object URLSearchParams]" || tag === "[object FormData]") return [tag, [...(value as Iterable<unknown>)]];
+    // Node tags a File as File, Bun as Blob. The bytes can't be read without waiting.
+    if (tag === "[object Blob]" || tag === "[object File]") {
+      const { size, type, name } = value as File;
+      if (typeof size === "number") return ["blob", size, type, name];
+    }
+  } catch {
+    // A prototype, or an object that only claims the tag: compared by its keys.
+  }
+  return undefined;
+}
+
+type Entries = ReadonlyMap<unknown, unknown> | ReadonlySet<unknown>;
+
+/** Whether two Maps, or two Sets, hold deeply equal entries, in any order. */
+function sameEntries(a: Entries, b: Entries): boolean {
+  if (a.size !== b.size) return false;
+  const x = new Map<unknown, unknown>(a.entries());
+  const y = new Map<unknown, unknown>(b.entries());
+  const unmatched = (from: typeof x, to: typeof x) => [...from].filter(([key, value]) => !to.has(key) || !deepEqual(value, to.get(key)));
+  // An object key or member has no lookup by content, so those are matched one by one.
+  const rest = unmatched(y, x);
+  return unmatched(x, y).every((entry) => {
+    const at = rest.findIndex((other) => deepEqual(entry, other));
+    if (at >= 0) rest.splice(at, 1);
+    return at >= 0;
+  });
+}
+
+/** Whether a and b are deeply equal: objects by keys, arrays in order, Maps, Sets, Dates and the like by content. */
 export function deepEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (!deepEqual(hiddenContent(a), hiddenContent(b))) return false;
+  if ((util.types.isMap(a) || util.types.isSet(a)) && !sameEntries(a, b as Entries)) return false;
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) if (!deepEqual(a[i], b[i])) return false;
@@ -371,7 +990,7 @@ export function deepEqual(a: unknown, b: unknown): boolean {
 
 /** Whether value matches pattern: every field the pattern names equals, others ignored. */
 export function matchesPattern(value: unknown, pattern: unknown): boolean {
-  if (pattern === null || typeof pattern !== "object") return deepEqual(value, pattern);
+  if (pattern === null || typeof pattern !== "object" || hiddenContent(pattern) !== undefined) return deepEqual(value, pattern);
   if (Array.isArray(pattern)) {
     if (!Array.isArray(value) || value.length !== pattern.length) return false;
     for (let i = 0; i < pattern.length; i++) if (!matchesPattern(value[i], pattern[i])) return false;
@@ -402,8 +1021,8 @@ export function expect<T>(actual: T, name: string): { toEqual(expected: T): void
       throw new TestFailure({
         name: assertion,
         message: "expected " + preview(expected) + ", observed " + preview(actual),
-        expected,
-        observed: actual,
+        expected: jsonSafe(expected),
+        observed: jsonSafe(actual),
       });
     },
     toMatch(pattern: DeepPartial<T>): void {
@@ -411,8 +1030,8 @@ export function expect<T>(actual: T, name: string): { toEqual(expected: T): void
       throw new TestFailure({
         name: assertion,
         message: "observed " + preview(actual) + " does not match pattern " + preview(pattern),
-        pattern,
-        observed: actual,
+        pattern: jsonSafe(pattern),
+        observed: jsonSafe(actual),
       });
     },
   };
@@ -534,7 +1153,12 @@ function servicePart(part: unknown): unknown {
     throw new Failed("defect", "a service reply part kind is respond, send, end or cut");
   }
   const status = typeof p["status"] === "number" ? p["status"] : 200;
-  const headers: Record<string, unknown> = typeof p["headers"] === "object" && p["headers"] !== null ? { ...(p["headers"] as Record<string, unknown>) } : {};
+  const own = p["headers"];
+  const headers: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(typeof own === "object" && own !== null && !Array.isArray(own) ? own : {})) {
+    // Framed below: HTTP clients refuse a second Content-Length, or a Transfer-Encoding beside it.
+    if (!["content-length", "transfer-encoding", "connection"].includes(name.toLowerCase())) headers[name] = value;
+  }
   let body = "";
   if (typeof p["json"] !== "undefined") {
     body = JSON.stringify(p["json"]);
@@ -777,6 +1401,7 @@ export class LocalTrial {
   private readonly seed: bigint;
   private readonly bug: string | undefined;
   private readonly entries: HostEntry[] = [];
+  private readonly openedEntries: HostEntry[] = [];
   private readonly byName = new Map<string, HostEntry>();
   private readonly executor: LocalExecutor;
   private readonly serviceNames: readonly string[];
@@ -808,6 +1433,9 @@ export class LocalTrial {
   /** How many decisions each stream has already reported. */
   private readonly reported = new Map<DecisionStream, { decisions: number; forced: number }>();
   private closed = false;
+  private closePromise: Promise<void> | null = null;
+  private pendingOpen: Promise<void> | null = null;
+  private lateCloseError: unknown;
   private readonly world: AnyCheckWorld;
 
   constructor(
@@ -897,12 +1525,37 @@ export class LocalTrial {
   async open(): Promise<void> {
     this.events = [];
     this.reportedEvents = 0;
-    const opened: HostEntry[] = [];
     try {
       for (const entry of this.entries) {
-        entry.app = await this.executor.run(entry.name, () => entry.host.open(entry.ctx), false);
-        opened.push(entry);
+        if (this.closed) return;
+        let donePending!: () => void;
+        this.pendingOpen = new Promise<void>((resolve) => {
+          donePending = resolve;
+        });
+        let openedOk = false;
+        try {
+          const app = await this.executor.run(entry.name, () => entry.host.open(entry.ctx), false);
+          if (this.closed) {
+            try {
+              await entry.host.close?.(app, entry.ctx);
+            } catch (closeErr) {
+              if (this.lateCloseError === undefined) this.lateCloseError = closeErr;
+            }
+            return;
+          }
+          entry.app = app;
+          this.openedEntries.push(entry);
+          openedOk = true;
+        } finally {
+          this.pendingOpen = null;
+          donePending();
+        }
+        if (!openedOk) return;
         const made = await this.executor.run(entry.name, () => entry.host.scheduler?.(entry.app), false);
+        if (this.closed) {
+          for (const scheduler of schedulersOf(made)) scheduler.teardown();
+          return;
+        }
         entry.schedulers = schedulersOf(made);
         // A db scheduler orders statements and runs none of the app's tasks, so it may share the
         // builtins runtime; a runtime scheduler runs the app itself and cannot.
@@ -910,19 +1563,15 @@ export class LocalTrial {
           throw new Failed("defect", 'host "' + entry.name + '": clock: "virtual" and a runtime scheduler are exclusive: use one or the other');
         }
       }
+      if (this.closed) return;
       await this.settleHosts();
+      if (this.closed) return;
       await this.observeHosts();
+      if (this.closed) return;
       await this.checkOn();
     } catch (err) {
-      for (const entry of opened.reverse()) {
-        try {
-          await this.executor.run(entry.name, () => entry.host.close?.(entry.app, entry.ctx), false);
-        } catch {
-          // The trial is over either way.
-        }
-        for (const scheduler of entry.schedulers) scheduler.teardown();
-      }
-      this.executor.teardown();
+      if (this.closed) return;
+      await this.close().catch(() => {});
       throw this.named(err, "open");
     }
   }
@@ -980,14 +1629,17 @@ export class LocalTrial {
         }
         await this.raceStall(stall, Promise.all(work));
       } catch (err) {
+        if (this.closed) return { commands: [], events: [], state: this.state, replies: [], results: [] };
         throw this.named(err, "act", actions.length === 1 ? actionTag(actions[0]) : "round");
       } finally {
         this.recording = null;
       }
+      if (this.closed) return { commands: [], events: [], state: this.state, replies: [], results: [] };
       if (this.hasState) this.replaceState(this.state);
 
       try {
         const performed = await this.raceStall(stall, this.perform(recorded, actions.length > 1));
+        if (this.closed) return { commands: [], events: [], state: this.state, replies: [], results: [] };
         // Report what the schedulers already observed before this act's reply is written: a wait
         // the app made belongs to this act, and a stuck one fails it as no-quiet here.
         await this.raceStall(stall, this.flushSchedulers());
@@ -1194,24 +1846,35 @@ export class LocalTrial {
     return labels;
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closePromise !== null) return this.closePromise;
     this.closed = true;
-    // Before any host closes: an app's `pool.end()` waits for a statement still blocked in the
-    // server, and only releasing the trial's connections ends it.
-    this.abortSchedulers();
-    let error: unknown;
-    for (const entry of [...this.entries].reverse()) {
-      try {
-        await this.executor.run(entry.name, () => entry.host.close?.(entry.app, entry.ctx), false);
-      } catch (err) {
-        if (error === undefined) error = err;
-      } finally {
-        for (const scheduler of entry.schedulers) scheduler.teardown();
+    const run = async (): Promise<void> => {
+      // Before any host closes: an app's `pool.end()` waits for a statement still blocked in the
+      // server, and only releasing the trial's connections ends it.
+      this.abortSchedulers();
+      let error: unknown;
+      for (const entry of [...this.openedEntries].reverse()) {
+        try {
+          await this.executor.run(entry.name, () => entry.host.close?.(entry.app, entry.ctx), false);
+        } catch (err) {
+          if (error === undefined) error = err;
+        } finally {
+          for (const scheduler of entry.schedulers) scheduler.teardown();
+        }
       }
-    }
-    this.executor.teardown();
-    if (error !== undefined) throw this.named(error, "close");
+      this.openedEntries.length = 0;
+      if (this.pendingOpen !== null) {
+        await this.pendingOpen;
+      }
+      if (error === undefined && this.lateCloseError !== undefined) {
+        error = this.lateCloseError;
+      }
+      this.executor.teardown();
+      if (error !== undefined) throw this.named(error, "close");
+    };
+    this.closePromise = run();
+    return this.closePromise;
   }
 
   // --- internals ---------------------------------------------------------------------------
@@ -1282,7 +1945,12 @@ export class LocalTrial {
   /** Lets each scheduler report the observations that are due when the act's work finished. */
   private async flushSchedulers(): Promise<void> {
     for (const entry of this.entries) {
-      for (const scheduler of entry.schedulers) await scheduler.flush?.();
+      if (this.closed) return;
+      for (const scheduler of entry.schedulers) {
+        if (this.closed) return;
+        await scheduler.flush?.();
+        if (this.closed) return;
+      }
     }
   }
 
@@ -1307,12 +1975,16 @@ export class LocalTrial {
   }
 
   private async settleHosts(): Promise<void> {
+    if (this.closed) return;
     this.resumeSchedulers();
     try {
       for (const entry of this.entries) {
+        if (this.closed) return;
         let nextTimerNs: bigint | null = null;
         for (const scheduler of entry.schedulers) {
+          if (this.closed) return;
           const out = await this.executor.run(entry.name, () => scheduler.settle(), false);
+          if (this.closed) return;
           if (!out.settled) {
             // The step can't finish: let the app's blocked statements go now, so the close that
             // follows can't wait on them.
@@ -1321,16 +1993,19 @@ export class LocalTrial {
           }
           if (out.nextTimerNs !== null && (nextTimerNs === null || out.nextTimerNs < nextTimerNs)) nextTimerNs = out.nextTimerNs;
         }
+        if (this.closed) return;
         if (entry.schedulers.length > 0) this.schedulerNextTimerNs = nextTimerNs;
         await this.executor.run(entry.name, () => entry.host.settle?.(entry.app, entry.ctx), false);
+        if (this.closed) return;
       }
-      if (!this.executor.virtual) await this.executor.quiet();
+      if (!this.closed && !this.executor.virtual) await this.executor.quiet();
     } finally {
       this.pauseSchedulers();
     }
   }
 
   private async observeHosts(): Promise<void> {
+    if (this.closed) return;
     const snapshots: Record<string, unknown> = {};
     this.beginObserveSchedulers();
     // An observe hook reads the app's own gated pool, so a statement blocked in the server must
@@ -1338,19 +2013,21 @@ export class LocalTrial {
     const stall = this.stallWatch();
     try {
       for (const entry of this.entries) {
+        if (this.closed) return;
         if (entry.host.observe === undefined) {
           snapshots[entry.name] = null;
           continue;
         }
         const read = () => entry.host.observe!(entry.app, entry.ctx);
         snapshots[entry.name] = wireValue(await this.raceStall(stall, this.executor.run(entry.name, read, true)));
+        if (this.closed) return;
       }
       await this.settleObserved();
     } finally {
       stall?.stop();
       this.endObserveSchedulers();
     }
-    this.snapshots = snapshots;
+    if (!this.closed) this.snapshots = snapshots;
   }
 
   /** Runs a read-only hook: settles schedulers, forbids new timers, and freezes the state. */
@@ -1359,9 +2036,12 @@ export class LocalTrial {
       // The guard settles while the hook is not observing yet, so a statement the app started in
       // the gap before this request is caught as leaked work instead of being released unlogged.
       for (const entry of this.entries) {
+        if (this.closed) return undefined as A;
         for (const scheduler of entry.schedulers) {
+          if (this.closed) return undefined as A;
           const before = schedulerProgress(scheduler);
           const out = await this.executor.run(entry.name, () => scheduler.settle(), false);
+          if (this.closed) return undefined as A;
           if (!out.settled) {
             this.abortSchedulers();
             throw noQuiet(out);
@@ -1372,6 +2052,7 @@ export class LocalTrial {
           }
         }
       }
+      if (this.closed) return undefined as A;
       this.beginObserveSchedulers();
       // A hook that reads the app's own gated pool must fail as no-quiet at the gates' deadline,
       // not hang until the host call timeout.
@@ -1387,7 +2068,9 @@ export class LocalTrial {
         } else {
           await this.executor.quiet();
         }
+        if (this.closed) return undefined as A;
         const value = await this.raceStall(stall, Promise.resolve(invoke()));
+        if (this.closed) return value;
         if (before !== this.pendingTimersKey()) throw new Failed("settle-did-work", "the app scheduled a timer while it was only being observed");
         await this.settleObserved();
         return value;
@@ -1405,8 +2088,11 @@ export class LocalTrial {
    */
   private async settleObserved(): Promise<void> {
     for (const entry of this.entries) {
+      if (this.closed) return;
       for (const scheduler of entry.schedulers) {
+        if (this.closed) return;
         const out = await this.executor.run(entry.name, () => scheduler.settle(), false);
+        if (this.closed) return;
         if (!out.settled) {
           this.abortSchedulers();
           throw noQuiet(out);
@@ -1463,12 +2149,15 @@ export class LocalTrial {
   private async runReplies(replies: Replies): Promise<void> {
     if (this.test.reply === undefined) return;
     for (const { sent, reply } of replies) {
+      if (this.closed) return;
       const tag = actionTag(sent.action) ?? sent.host;
       try {
         await this.test.reply(this.world, sent, reply);
       } catch (err) {
+        if (this.closed) return;
         throw replyFailure(err, sent, tag);
       }
+      if (this.closed) return;
       if (this.hasState) this.replaceState(this.state);
     }
   }
@@ -1558,6 +2247,7 @@ export class LocalTrial {
     this.checkCommandOrder(recorded, concurrent);
     const commands: Command[] = [];
     const replies: { sent: Sent; reply: unknown }[] = [];
+    if (this.closed) return { commands, replies };
     const sends = recorded.filter((r) => r.local !== undefined).map((r) => r.local!);
     if (concurrent && sends.length > 0) {
       const groups = new Map<string, { action: unknown; sent: Sent }[]>();
@@ -1566,14 +2256,32 @@ export class LocalTrial {
         if (group === undefined) groups.set(send.host, [{ action: send.action, sent: send.sent }]);
         else group.push({ action: send.action, sent: send.sent });
       }
+      // Counted per scheduler, since two hosts may share one.
+      const unfinished = new Map<HostScheduler, number>();
+      for (const [name, batch] of groups) {
+        for (const scheduler of this.byName.get(name)!.schedulers) {
+          unfinished.set(scheduler, (unfinished.get(scheduler) ?? 0) + batch.length);
+        }
+      }
+      for (const [scheduler, calls] of unfinished) scheduler.expectCalls?.(calls);
+      const ended = (name: string, acts: number) => {
+        for (const scheduler of this.byName.get(name)!.schedulers) {
+          const calls = unfinished.get(scheduler)! - acts;
+          unfinished.set(scheduler, calls);
+          scheduler.expectCalls?.(calls);
+        }
+      };
       await Promise.all(
         [...groups].map(async ([name, batch]) => {
+          if (this.closed) return;
           const entry = this.byName.get(name)!;
           if (batch.length > 1 && entry.host.round !== undefined) {
             const values = await this.executor.run(name, () => entry.host.round!(entry.app, batch.map((b) => b.action), entry.ctx), false);
+            if (this.closed) return;
             if (!Array.isArray(values) || values.length !== batch.length) {
               throw new Failed("defect", 'host "' + name + '" round() must return one reply for each of its ' + batch.length + " action(s)");
             }
+            ended(name, batch.length);
             for (const [i, item] of batch.entries()) replies.push({ sent: item.sent, reply: values[i] });
           } else {
             const done = await this.executor.run(
@@ -1582,7 +2290,10 @@ export class LocalTrial {
                 const out: { sent: Sent; reply: unknown }[] = [];
                 await Promise.all(
                   batch.map(async (item) => {
+                    if (this.closed) return;
                     const reply = await entry.host.act(entry.app, item.action, entry.ctx);
+                    if (this.closed) return;
+                    ended(name, 1);
                     out.push({ sent: item.sent, reply: wireValue(reply) });
                   }),
                 );
@@ -1596,10 +2307,12 @@ export class LocalTrial {
       );
     }
     for (const item of recorded) {
+      if (this.closed) break;
       if (item.local !== undefined) {
         if (concurrent) continue;
         const entry = this.byName.get(item.local.host)!;
         const reply = await this.executor.run(entry.name, () => entry.host.act(entry.app, item.local!.action, entry.ctx), false);
+        if (this.closed) break;
         replies.push({ sent: item.local.sent, reply: wireValue(reply) });
       } else if ("serviceReply" in item.command) {
         commands.push(item.command);
@@ -2147,13 +2860,21 @@ export async function serveTestsOn(
   tests: readonly AnyTest[],
   lines: AsyncIterable<string>,
   rawWrite: (frame: string) => void,
+  options?: { readonly preemptClose?: boolean; readonly preemptDelayMs?: number },
 ): Promise<void> {
+  const preemptClose = options?.preemptClose === true;
+  const preemptDelayMs = Math.max(0, options?.preemptDelayMs ?? 0);
   let nextStreamId = 1;
   const write = (frame: string): void => {
     for (const chunk of encodeChunkedFrame(frame, nextStreamId++)) rawWrite(chunk);
   };
   let trial: LocalTrial | undefined;
+  let activeTrial: LocalTrial | undefined;
+  let generation = 0;
   const running = new Set<Promise<void>>();
+  const emit = (gen: number, build: () => string): void => {
+    if (gen === generation) write(build());
+  };
 
   const reply = (
     id: number,
@@ -2212,13 +2933,13 @@ export async function serveTestsOn(
     }
   };
 
-  const openTrial = async (id: number, request: Extract<SystemRequest, { op: "open" }>): Promise<void> => {
+  const openTrial = async (id: number, request: Extract<SystemRequest, { op: "open" }>, gen: number): Promise<void> => {
     if (trial) {
-      write(reply(id, trial, { kind: "protocol", message: "the trial is already open" }));
+      emit(gen, () => reply(id, trial, { kind: "protocol", message: "the trial is already open" }));
       return;
     }
     if (request.nodes.length !== 1) {
-      write(reply(id, undefined, { kind: "unknown-node", message: "a test host holds one node, but open names " + request.nodes.length }));
+      emit(gen, () => reply(id, undefined, { kind: "unknown-node", message: "a test host holds one node, but open names " + request.nodes.length }));
       return;
     }
     const requested = request.test;
@@ -2230,7 +2951,7 @@ export async function serveTestsOn(
         : tests.find((candidate) => candidate.id === requested);
     if (test === undefined) {
       const names = tests.map((candidate) => candidate.id).join(", ");
-      write(
+      emit(gen, () =>
         reply(id, undefined, {
           kind: "protocol",
           message:
@@ -2244,7 +2965,7 @@ export async function serveTestsOn(
     try {
       testInfo(test);
     } catch (err) {
-      write(reply(id, undefined, failureOf(err)));
+      emit(gen, () => reply(id, undefined, failureOf(err)));
       return;
     }
     const node = request.nodes[0]!;
@@ -2264,18 +2985,25 @@ export async function serveTestsOn(
       });
     } catch (err) {
       executor.teardown();
-      write(reply(id, undefined, failureOf(err)));
+      emit(gen, () => reply(id, undefined, failureOf(err)));
       return;
     }
+    activeTrial = t;
     try {
       await t.open();
     } catch (err) {
-      await t.close().catch(() => {});
-      write(reply(id, undefined, failureOf(err)));
+      if (gen !== generation) return;
+      try {
+        await t.close().catch(() => {});
+      } finally {
+        if (activeTrial === t) activeTrial = undefined;
+      }
+      emit(gen, () => reply(id, undefined, failureOf(err)));
       return;
     }
+    if (gen !== generation) return;
     trial = t;
-    write(reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() }));
+    emit(gen, () => reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() }));
   };
 
   type Settled = { id: number; outcome: { result: unknown } | SystemError };
@@ -2285,29 +3013,30 @@ export async function serveTestsOn(
   let roundSchedules: { runtime: Schedule | undefined; db: Schedule | undefined; nowNs: bigint } | null = null;
   let expectedRoundCalls = 1;
 
+  let onRoundFatal: ((gen: number, err: unknown) => void) | undefined;
+
   const launchRound = (
     t: LocalTrial,
     batch: { id: number; action: unknown }[],
     schedule: Schedule | undefined,
     db: Schedule | undefined,
     nowNs: bigint,
+    gen: number,
   ): Promise<void> => {
     const run = async (): Promise<void> => {
+      let builders: Array<() => string>;
       try {
         const out = await t.act(batch.map((item) => item.action), {
           nowNs,
           ...(schedule === undefined ? {} : { schedule }),
           ...(db === undefined ? {} : { db }),
         });
-        for (const [i, item] of batch.entries()) {
-          write(reply(item.id, t, { result: out.results[i] ?? null }, { events: i === 0 ? out.events : [] }));
-        }
+        builders = batch.map((item, i) => () => reply(item.id, t, { result: out.results[i] ?? null }, { events: i === 0 ? out.events : [] }));
       } catch (err) {
         const error = failureOf(err);
-        for (const [i, item] of batch.entries()) {
-          write(reply(item.id, t, error, { events: i === 0 ? t.takeEvents() : [] }));
-        }
+        builders = batch.map((item, i) => () => reply(item.id, t, error, { events: i === 0 ? t.takeEvents() : [] }));
       }
+      for (const build of builders) emit(gen, build);
     };
     return run();
   };
@@ -2321,26 +3050,29 @@ export async function serveTestsOn(
     }
   };
 
-  const handle = async (id: number, request: SystemRequest): Promise<"stop" | void> => {
+  const handle = async (id: number, request: SystemRequest, gen: number): Promise<"stop" | void> => {
     if (request.op === "describe") {
+      let build: () => string;
       try {
-        write(reply(id, undefined, { result: { tests: tests.map((test) => testInfo(test)) } }));
+        const list = tests.map((test) => testInfo(test));
+        build = () => reply(id, undefined, { result: { tests: list } });
       } catch (err) {
-        write(reply(id, undefined, failureOf(err)));
+        build = () => reply(id, undefined, failureOf(err));
       }
+      emit(gen, build);
       return;
     }
     if (request.op === "open") {
-      await openTrial(id, request);
+      await openTrial(id, request, gen);
       return;
     }
     if (!trial) {
-      write(reply(id, undefined, { kind: "not-open", message: request.op + " outside a trial: a trial starts with open" }));
+      emit(gen, () => reply(id, undefined, { kind: "not-open", message: request.op + " outside a trial: a trial starts with open" }));
       return "stop";
     }
     const t = trial;
     if ("node" in request && request.node !== t.nodeName) {
-      write(reply(id, t, { kind: "unknown-node", message: "no node '" + request.node + "' on this host (it holds '" + t.nodeName + "')" }));
+      emit(gen, () => reply(id, t, { kind: "unknown-node", message: "no node '" + request.node + "' on this host (it holds '" + t.nodeName + "')" }));
       return;
     }
     if (request.op !== "act" && roundBatch.length > 0) {
@@ -2350,38 +3082,46 @@ export async function serveTestsOn(
       const error: SystemError = { kind: "protocol", message: "a round of " + expectedRoundCalls + " acts got only " + got + " before " + request.op };
       if (request.op === "close") {
         trial = undefined;
-        await Promise.allSettled(running);
-        await closeTrial(t);
-        write(reply(id, undefined, error));
+        try {
+          await Promise.allSettled(running);
+          if (gen !== generation) return;
+          await closeTrial(t);
+        } finally {
+          if (activeTrial === t) activeTrial = undefined;
+        }
+        emit(gen, () => reply(id, undefined, error));
         return;
       }
-      write(reply(id, t, error));
+      emit(gen, () => reply(id, t, error));
       return;
     }
     if (roundBatch.length === 0) await Promise.allSettled(running);
+    if (gen !== generation) return;
     switch (request.op) {
       case "act": {
         const calls = request.schedules.runtime?.calls ?? 1;
         const concurrency = t.allowConcurrency();
         if (calls > 1 && concurrency < 2) {
-          write(reply(id, t, { kind: "protocol", message: "host doesn't support concurrent rounds" }));
+          emit(gen, () => reply(id, t, { kind: "protocol", message: "host doesn't support concurrent rounds" }));
           return;
         }
         if (calls > 1 && calls > concurrency) {
-          write(reply(id, t, { kind: "protocol", message: "a round of " + calls + " acts exceeds the test's concurrency: " + concurrency }));
+          emit(gen, () => reply(id, t, { kind: "protocol", message: "a round of " + calls + " acts exceeds the test's concurrency: " + concurrency }));
           return;
         }
         if (calls <= 1 && roundBatch.length === 0) {
+          let build: () => string;
           try {
             const out = await t.act([request.action], {
               nowNs: request.nowNs,
               ...(request.schedules.runtime === undefined ? {} : { schedule: request.schedules.runtime }),
               ...(request.schedules.db === undefined ? {} : { db: request.schedules.db }),
             });
-            write(reply(id, t, { result: out.results[0] ?? null }, { events: out.events, commands: out.commands }));
+            build = () => reply(id, t, { result: out.results[0] ?? null }, { events: out.events, commands: out.commands });
           } catch (err) {
-            write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+            build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
           }
+          emit(gen, build);
           return;
         }
         if (roundBatch.length === 0) {
@@ -2393,94 +3133,266 @@ export async function serveTestsOn(
         const batch = roundBatch.splice(0);
         const schedules = roundSchedules!;
         roundSchedules = null;
-        const pending = launchRound(t, batch, schedules.runtime, schedules.db, schedules.nowNs);
+        const pending = launchRound(t, batch, schedules.runtime, schedules.db, schedules.nowNs, gen);
         running.add(pending);
-        void pending.finally(() => running.delete(pending));
+        void pending.catch((err) => onRoundFatal?.(gen, err)).finally(() => running.delete(pending));
         return;
       }
       case "turn": {
         if ("deliver" in request) {
-          write(reply(id, t, { kind: "protocol", message: "a test host takes no messages" }));
+          emit(gen, () => reply(id, t, { kind: "protocol", message: "a test host takes no messages" }));
           return;
         }
+        let build: () => string;
         try {
           await t.settleHostsOnly(request.nowNs, request.schedules.runtime, request.schedules.db);
-          write(reply(id, t, {}, { nextTimerNs: t.nextTimerNs(), events: t.takeEvents() }));
+          build = () => reply(id, t, {}, { nextTimerNs: t.nextTimerNs(), events: t.takeEvents() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "settle": {
+        let build: () => string;
         try {
           const observed = await t.settleAndObserve(request.nowNs);
-          write(reply(id, t, { result: wireValue(observed) }, { events: t.takeEvents() }));
+          build = () => reply(id, t, { result: wireValue(observed) }, { events: t.takeEvents() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "choices": {
+        let build: () => string;
         try {
           const choices = await t.choices(request.calls, request.nowNs);
-          write(reply(id, t, { result: { choices: choices.map((c) => wireChoice(c)) } }, { events: t.takeEvents() }));
+          build = () => reply(id, t, { result: { choices: choices.map((c) => wireChoice(c)) } }, { events: t.takeEvents() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "reply": {
+        let build: () => string;
         try {
           await t.reply(request.calls, request.nowNs);
-          write(reply(id, t, {}, { events: t.takeEvents() }));
+          build = () => reply(id, t, {}, { events: t.takeEvents() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "check": {
+        let build: () => string;
         try {
           await t.check(request.calls, request.nowNs);
-          write(reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() }));
+          build = () => reply(id, t, {}, { events: t.takeEvents(), labels: t.takeCheckLabels() });
         } catch (err) {
-          write(reply(id, t, failureOf(err), { events: t.takeEvents() }));
+          build = () => reply(id, t, failureOf(err), { events: t.takeEvents() });
         }
+        emit(gen, build);
         return;
       }
       case "evict":
-        write(reply(id, t, { kind: "protocol", message: "a test host's nodes aren't evicted" }));
+        emit(gen, () => reply(id, t, { kind: "protocol", message: "a test host's nodes aren't evicted" }));
         return;
       case "close": {
         trial = undefined;
-        const error = await closeTrial(t);
-        write(reply(id, undefined, error ?? {}, { events: t.takeEvents() }));
+        let error: SystemError | null;
+        try {
+          error = await closeTrial(t);
+        } finally {
+          if (activeTrial === t) activeTrial = undefined;
+        }
+        emit(gen, () => reply(id, undefined, error ?? {}, { events: t.takeEvents() }));
         return;
       }
     }
   };
 
   const reassembler = new FrameReassembler();
-  for await (const line of lines) {
-    if (line.trim() === "") continue;
-    const assembled = reassembler.pushLine(line);
-    if (assembled === null) continue;
-    let decoded: { id: number; request: SystemRequest };
-    try {
-      decoded = decodeSystemRequest(assembled);
-    } catch (err) {
-      if (err instanceof ProtocolError && err.id !== undefined) {
-        write(reply(err.id, trial, { kind: "protocol", message: err.message }));
-        if (!trial) return;
-        continue;
+  if (!preemptClose) {
+    for await (const line of lines) {
+      if (line.trim() === "") continue;
+      const assembled = reassembler.pushLine(line);
+      if (assembled === null) continue;
+      let decoded: { id: number; request: SystemRequest };
+      try {
+        decoded = decodeSystemRequest(assembled);
+      } catch (err) {
+        if (err instanceof ProtocolError && err.id !== undefined) {
+          write(reply(err.id, trial, { kind: "protocol", message: err.message }));
+          if (!trial) return;
+          continue;
+        }
+        throw err;
       }
-      throw err;
+      if ((await handle(decoded.id, decoded.request, generation)) === "stop") return;
     }
-    if ((await handle(decoded.id, decoded.request)) === "stop") return;
+
+    await Promise.allSettled(running);
+    await (trial ?? activeTrial)?.close().catch(() => {});
+    reassembler.finish();
+    return;
   }
 
+  let inFlight: Promise<void> = Promise.resolve();
+  let inFlightCount = 0;
+  let stopped = false;
+  let preempted = false;
+  let hasFatalError = false;
+  let fatalError: unknown;
+  const ABORT = Symbol("abort");
+  type NextLine = IteratorResult<string> | typeof ABORT;
+  let wakeRead: (() => void) | null = null;
+  const abortRead = (): void => {
+    const wake = wakeRead;
+    wakeRead = null;
+    wake?.();
+  };
+  const recordFatal = (gen: number, err: unknown): void => {
+    if (gen === generation && !hasFatalError) {
+      hasFatalError = true;
+      fatalError = err;
+      abortRead();
+    }
+  };
+  onRoundFatal = recordFatal;
+  const enqueue = (gen: number, task: () => Promise<void> | void): void => {
+    inFlightCount += 1;
+    const run = async (): Promise<void> => {
+      try {
+        if (gen !== generation || stopped || hasFatalError) return;
+        await task();
+      } catch (err) {
+        recordFatal(gen, err);
+      } finally {
+        inFlightCount -= 1;
+      }
+    };
+    inFlight = inFlight.then(run);
+  };
+  const iter = lines[Symbol.asyncIterator]();
+  const nextLine = (): Promise<NextLine> => {
+    if (stopped || hasFatalError) return Promise.resolve(ABORT);
+    return new Promise<NextLine>((resolve, reject) => {
+      let settled = false;
+      const done = (value: NextLine) => {
+        if (settled) return;
+        settled = true;
+        wakeRead = null;
+        resolve(value);
+      };
+      wakeRead = () => done(ABORT);
+      iter.next().then(
+        (res) => done(res),
+        (err) => {
+          if (settled) return;
+          settled = true;
+          wakeRead = null;
+          reject(err);
+        },
+      );
+    });
+  };
+  try {
+    for (;;) {
+      const next = await nextLine();
+      if (next === ABORT || next.done) break;
+      const line = next.value;
+      if (line.trim() === "") continue;
+      let assembled: string | null;
+      let decoded: { id: number; request: SystemRequest };
+      try {
+        assembled = reassembler.pushLine(line);
+        if (assembled === null) continue;
+        decoded = decodeSystemRequest(assembled);
+      } catch (err) {
+        if (err instanceof ProtocolError && err.id !== undefined) {
+          const errId = err.id;
+          const errMessage = err.message;
+          const gen = generation;
+          enqueue(gen, () => {
+            emit(gen, () => reply(errId, trial, { kind: "protocol", message: errMessage }));
+            if (!trial) {
+              stopped = true;
+              abortRead();
+            }
+          });
+          continue;
+        }
+        if (inFlightCount > 0 || running.size > 0) {
+          const gen = generation;
+          enqueue(gen, () => {
+            throw err;
+          });
+          break;
+        }
+        throw err;
+      }
+      if (decoded.request.op === "close" && (inFlightCount > 0 || running.size > 0)) {
+        if (preemptDelayMs > 0) {
+          let timer: ReturnType<typeof raw.setTimeout> | undefined;
+          try {
+            const waitIdle = async (): Promise<void> => {
+              while (inFlightCount > 0 || running.size > 0) {
+                if (inFlightCount > 0) await inFlight;
+                if (running.size > 0) await Promise.allSettled([...running]);
+                if (hasFatalError || stopped) return;
+              }
+            };
+            const delay = new Promise<void>((resolve) => {
+              timer = raw.setTimeout(resolve, preemptDelayMs);
+            });
+            await Promise.race([waitIdle(), delay]);
+          } finally {
+            if (timer !== undefined) raw.clearTimeout(timer);
+          }
+          if (hasFatalError || stopped) break;
+        }
+        if (inFlightCount > 0 || running.size > 0) {
+          generation += 1;
+          roundBatch = [];
+          roundSchedules = null;
+          const t = trial ?? activeTrial;
+          trial = undefined;
+          activeTrial = undefined;
+          preempted = true;
+          if (t === undefined) {
+            write(reply(decoded.id, undefined, { kind: "not-open", message: "close outside a trial: a trial starts with open" }));
+          } else {
+            const error = await closeTrial(t);
+            write(reply(decoded.id, undefined, error ?? {}, { events: t.takeEvents() }));
+          }
+          return;
+        }
+      }
+      const gen = generation;
+      enqueue(gen, async () => {
+        if ((await handle(decoded.id, decoded.request, gen)) === "stop") {
+          stopped = true;
+          abortRead();
+        }
+      });
+    }
+  } finally {
+    wakeRead = null;
+    void iter.return?.().catch(() => {});
+  }
+
+  if (preempted) return;
+  await inFlight;
   await Promise.allSettled(running);
-  await trial?.close().catch(() => {});
-  reassembler.finish();
+  const remaining = trial ?? activeTrial;
+  trial = undefined;
+  activeTrial = undefined;
+  await remaining?.close().catch(() => {});
+  if (hasFatalError) throw fatalError;
+  if (!stopped) reassembler.finish();
 }
 
 /**
@@ -2492,5 +3404,5 @@ export async function serveTestsOn(
  * - with neither, stdin and stdout, for driving a host by hand.
  */
 export async function serveTests(tests: readonly AnyTest[]): Promise<void> {
-  await serveChannel((lines, write) => serveTestsOn(tests, lines, write));
+  await serveChannel((lines, write, opts) => serveTestsOn(tests, lines, write, opts));
 }

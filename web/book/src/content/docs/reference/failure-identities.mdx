@@ -87,7 +87,7 @@ Variant names are read from a string value or from a `kind`, `type` or `op` fiel
 
 `error:{phase}` names where it happened: `open`, `choices`, `act`, `reply`, `check`, `observe`, `settle` or `close`. A host link may also report `describe`, `turn` and `evict`. An error is not an assertion and has no expected or observed values.
 
-When the thrown error has a `cause`, its message is followed by the chain, one `caused by:` line per cause (up to eight), each with the cause's `code` when its message doesn't already contain it. A cause the message already ends with, such as a wrapper's `stop failed: TypeError: boom` over that `TypeError`, isn't repeated. A cause that isn't an `Error`, such as a driver's plain `{ message, code }` or an `Error` from another realm, is shown by its `message`, and its own `cause` is followed too. A database driver's error under an ORM's error reads like this. The identity stays `error:{phase}`, so the chain never changes how failures are grouped or shrunk. A test file whose top-level code throws reports its cause chain the same way, including each error of an `AggregateError`.
+When the thrown error has a `cause`, its message is followed by the chain, one `caused by:` line per cause (up to eight), each with the cause's `code` when its message doesn't already contain it. A cause the message already ends with, such as a wrapper's `stop failed: TypeError: boom` over that `TypeError`, isn't repeated. A cause that isn't an `Error`, such as a driver's plain `{ message, code }` or an `Error` from another realm, is shown by its `message`, and its own `cause` is followed too. A database driver's error under an ORM's error reads like this. The identity stays `error:{phase}`, so the chain never changes how failures are grouped or shrunk. A test file whose top-level code throws reports its cause chain the same way, including each error of an `AggregateError`, followed by the frames that threw it.
 
 `--replay --twice` compares the whole message, chain included. A cause whose text changes between runs, such as a pid or a port, can report `identical: false` while `reproducedFailure` stays `true` and the origin and token match.
 
@@ -112,7 +112,7 @@ A deterministic system also reports failures the fabric itself detects. These ha
 | Kind (`kind.kind` in JSON) | Operator | Verdict | Meaning |
 |---|---|---|---|
 | `unhookedTraffic` | `unhooked-traffic:{from}>{to}` | `unhookedTraffic` | One node tried to reach another that `links` doesn't allow, or reached around the switch. |
-| `noQuiet` | `no-quiet` | `noQuiet` | A system step needed more turns than the limit; the step never reached global quiet. The JSON kind carries `turns` and the last steps. |
+| `noQuiet` | `no-quiet` | `noQuiet` | A system step needed more turns than the limit; the step never reached global quiet. The JSON kind carries `turns`, the `last` 20 of them, and `stuck`: each `node` that kept setting a timer or alarm for one time that had already come (`due_ns`), if those turns did nothing else. |
 | `timerStorm` | `timer-storm` | `timerStorm` | An `env.advance` jump fired more catch-up timers than its budget. Carries `firings`, `limit` and `targetNs`. |
 | `unhookedTime` | `unhooked-time:{node}` | `unhookedTime` | A node read a clock or set a timer around tear's virtual clock. |
 | `webgpuRefused` | `webgpu-refused:{node}` | `webgpuRefused` | A browser page used WebGPU under `webgpu: "refuse"`. |

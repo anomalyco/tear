@@ -48,7 +48,8 @@ use crate::labels::{
     CoverageOutcome, CoverageTracker, CoverageVerdict, LabelAggregate, LabelSummary,
 };
 use crate::schedule::{
-    shrink_lists, ListResult, ScheduleKind, ScheduleSpec, StreamStrategy, PCT_POINTS_FLOOR,
+    shrink_lists_pass, Horizon, ListResult, ScheduleKind, ScheduleSpec, ShrinkPass, StreamStrategy,
+    PCT_POINTS_FLOOR,
 };
 use crate::tape::{
     decode_token, encode_stateful, encode_token, stream_level, StatefulTape, StreamDecisions, Tape,
@@ -162,6 +163,13 @@ const fn is_zero(n: &usize) -> bool {
 /// keyed by a node name (a host's key unless it names its node), a declared service, or `env`.
 pub const UNKNOWN_ROUTE_HINT: &str = "a system choice must be keyed by a node name, usually the host key ({ <node>: action }), a service (service(...)) or env.*; a custom act doesn't change routing";
 
+/// A node that keeps setting a timer (a Durable Object's alarm) for the same time, already come.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StuckTimer {
+    pub node: String,
+    pub due_ns: u64,
+}
+
 /// Why a system trial failed.
 #[derive(Clone, Debug, Serialize)]
 #[allow(clippy::large_enum_variant)]
@@ -208,6 +216,10 @@ pub enum SystemFailureKind {
         step: Option<usize>,
         turns: usize,
         last: Vec<String>,
+        /// The nodes behind it, when those turns only fired timers set again and again for one
+        /// time that has already come.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        stuck: Vec<StuckTimer>,
     },
     /// An env.advance jump exceeded its catch-up timer firing budget.
     TimerStorm {
@@ -427,6 +439,8 @@ pub struct SystemReport {
     pub last_token: String,
     /// The batch stopped for its stop callback before it ran every trial.
     pub stopped_early: bool,
+    /// A failure without `--keep-going` stopped the batch before it ran every planned trial.
+    pub stopped_on_failure: bool,
     /// Collected labels over passing trials, in PBT table order.
     pub labels: Vec<LabelSummary>,
     /// Distinct dropped labels when the 256-key cap was reached.
@@ -780,6 +794,7 @@ impl SystemBatch {
                 masked_issues: BTreeMap::new(),
                 last_token: String::new(),
                 stopped_early: false,
+                stopped_on_failure: false,
                 labels: Vec::new(),
                 labels_dropped: 0,
                 labels_dropped_at_least: false,
@@ -829,6 +844,14 @@ impl SystemBatch {
     pub fn stopped_early(&self) -> bool {
         let failure_stop = !self.keep_going && !self.found.is_empty();
         self.next < self.runs && !self.stopped && !failure_stop && self.should_stop()
+    }
+
+    /// Whether a failure without `--keep-going` stopped the batch before its last trial.
+    pub fn stopped_on_failure(&self) -> bool {
+        !self.keep_going
+            && !self.found.is_empty()
+            && self.report.runs_executed > 0
+            && self.report.runs_executed < self.runs
     }
 
     pub fn points(&self) -> BatchPoints {
@@ -999,12 +1022,17 @@ async fn conclude(
 ) -> SystemReport {
     let mut report = batch.report.clone();
     report.stopped_early = batch.stopped_early();
+    report.stopped_on_failure = batch.stopped_on_failure();
     if let Some((seed, tape)) = &batch.last_pass {
         report.last_token = encode_stateful(*seed, tape);
     } else if let Some(last) = report.occurrences.last() {
         report.last_token.clone_from(&last.replay_token);
     }
-    let coverage = batch.coverage.finalize(&batch.labels);
+    let coverage = if report.stopped_on_failure {
+        batch.coverage.finalize_skipped(&batch.labels)
+    } else {
+        batch.coverage.finalize(&batch.labels)
+    };
     report.labels = batch.labels.summaries();
     report.labels_dropped = batch.labels.labels_dropped();
     report.labels_dropped_at_least = batch.labels.labels_dropped_at_least();
@@ -1365,70 +1393,132 @@ pub async fn shrink_streams<T>(
             value = v;
         }
     }
-    let mut level = 0u8;
-    while level <= crate::tape::MAX_STREAM_LEVEL {
-        let layout: Vec<(usize, String)> = best
-            .steps
-            .iter()
-            .enumerate()
-            .flat_map(|(i, f)| {
-                f.streams
-                    .iter()
-                    .filter(|s| stream_level(&s.stream) == level)
-                    .map(move |s| (i, s.stream.clone()))
-            })
-            .collect();
-        if layout.is_empty() || trials >= max_trials {
-            level += 1;
-            continue;
-        }
-        let lists: Vec<Vec<ReplayDecision>> = layout
-            .iter()
-            .map(|(i, s)| best.steps[*i].stream(s).to_vec())
-            .collect();
-        let read = |t: &StatefulTape| -> Vec<Vec<ReplayDecision>> {
-            layout
+    let mut phase3_max_at: std::collections::HashMap<(usize, String), Horizon> =
+        std::collections::HashMap::new();
+    // Run Phases 1-3 across every stream level before spending leftover budget on Phase 4 tail
+    // probes (> MAX_SINGLE_POINTS), so one long stream cannot starve later stream levels.
+    let mut tail_round = false;
+    'rounds: loop {
+        let mut level = 0u8;
+        while level <= crate::tape::MAX_STREAM_LEVEL {
+            let layout: Vec<(usize, String)> = best
+                .steps
                 .iter()
-                .map(|(i, s)| {
-                    t.steps
-                        .get(*i)
-                        .map_or_else(Vec::new, |f| f.stream(s).to_vec())
+                .enumerate()
+                .flat_map(|(i, f)| {
+                    f.streams
+                        .iter()
+                        .filter(|s| stream_level(&s.stream) == level)
+                        .map(move |s| (i, s.stream.clone()))
                 })
-                .collect()
-        };
-        let mut truncated = false;
-        let (_, spent) = shrink_lists(
-            lists,
-            max_trials - trials,
-            async |cand: &[Vec<ReplayDecision>]| {
-                if truncated {
-                    return ListResult::Rejected;
+                .collect();
+            if layout.is_empty() || trials >= max_trials {
+                level += 1;
+                continue;
+            }
+            let lists: Vec<Vec<ReplayDecision>> = layout
+                .iter()
+                .map(|(i, s)| best.steps[*i].stream(s).to_vec())
+                .collect();
+            let pass = if tail_round {
+                let horizons: Vec<Horizon> = layout
+                    .iter()
+                    .map(|(i, s)| {
+                        let list = best.steps[*i].stream(s);
+                        let stored = phase3_max_at
+                            .get(&(*i, s.clone()))
+                            .copied()
+                            .unwrap_or_default();
+                        Horizon {
+                            len: list.len(),
+                            pre_polish_max: stored.for_list(list),
+                            post_polish_max: list.iter().map(|d| d.at).max().unwrap_or(0),
+                        }
+                    })
+                    .collect();
+                if !lists.iter().any(|l| l.len() > 1) {
+                    level += 1;
+                    continue;
                 }
-                let mut t = best.clone();
-                for ((i, s), l) in layout.iter().zip(cand) {
-                    if let Some(f) = t.steps.get_mut(*i) {
-                        f.set_stream(s, l.clone());
+                ShrinkPass::TailOnly(horizons)
+            } else {
+                let carried = (!phase3_max_at.is_empty()).then(|| {
+                    layout
+                        .iter()
+                        .map(|(i, s)| {
+                            phase3_max_at
+                                .get(&(*i, s.clone()))
+                                .copied()
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                });
+                ShrinkPass::Main(carried)
+            };
+            let read = |t: &StatefulTape| -> Vec<Vec<ReplayDecision>> {
+                layout
+                    .iter()
+                    .map(|(i, s)| {
+                        t.steps
+                            .get(*i)
+                            .map_or_else(Vec::new, |f| f.stream(s).to_vec())
+                    })
+                    .collect()
+            };
+            let mut truncated = false;
+            let (_, spent, horizons) = shrink_lists_pass(
+                lists,
+                max_trials - trials,
+                pass,
+                async |cand: &[Vec<ReplayDecision>]| {
+                    if truncated {
+                        return ListResult::Rejected;
+                    }
+                    let mut t = best.clone();
+                    for ((i, s), l) in layout.iter().zip(cand) {
+                        if let Some(f) = t.steps.get_mut(*i) {
+                            f.set_stream(s, l.clone());
+                        }
+                    }
+                    let Some((eff, v)) = run(&t).await else {
+                        return ListResult::Rejected;
+                    };
+                    truncated = eff.steps.len() < best.steps.len();
+                    let lists = read(&eff);
+                    best = eff;
+                    value = v;
+                    if truncated {
+                        ListResult::LayoutChanged(lists)
+                    } else {
+                        ListResult::Accepted(lists)
+                    }
+                },
+            )
+            .await;
+            trials += spent;
+            if !tail_round {
+                if let Some(h) = horizons {
+                    for ((i, s), entry) in layout.iter().zip(h) {
+                        phase3_max_at.insert((*i, s.clone()), entry);
                     }
                 }
-                let Some((eff, v)) = run(&t).await else {
-                    return ListResult::Rejected;
-                };
-                truncated = eff.steps.len() < best.steps.len();
-                let lists = read(&eff);
-                best = eff;
-                value = v;
-                if truncated {
-                    ListResult::LayoutChanged(lists)
-                } else {
-                    ListResult::Accepted(lists)
+            }
+            if truncated {
+                phase3_max_at.retain(|&(i, _), _| i < best.steps.len());
+                if tail_round {
+                    // A tail probe truncated the tape: let all levels re-run their cheap passes.
+                    phase3_max_at.clear();
+                    tail_round = false;
+                    continue 'rounds;
                 }
-            },
-        )
-        .await;
-        trials += spent;
-        if !truncated {
-            level += 1;
+            } else {
+                level += 1;
+            }
         }
+        if tail_round || trials >= max_trials {
+            break 'rounds;
+        }
+        tail_round = true;
     }
     (best, value, trials)
 }

@@ -113,8 +113,9 @@ fn tcp_dial_addr(raw: &str) -> io::Result<Option<std::net::SocketAddr>> {
     let prefixed = text.starts_with("tcp://");
     let rest = text.strip_prefix("tcp://").unwrap_or(text);
     let rest = rest.strip_suffix('/').unwrap_or(rest);
-    // A value with a path separator (or a leading `.`/`~`) is a socket path, not `HOST:PORT`:
-    // `/tmp/tear:1` is a file, and must dial as one.
+    // A value with a path separator (`/` or `\`), a leading `.`/`~`, or a Windows drive prefix
+    // (like `D:`) is a socket path, not `HOST:PORT`: `/tmp/tear:1` and `D:\tmp\tear:1` are paths,
+    // and must dial as such.
     if !prefixed && (names_a_path(rest) || !names_a_port(rest)) {
         return Ok(None);
     }
@@ -130,7 +131,13 @@ fn tcp_dial_addr(raw: &str) -> io::Result<Option<std::net::SocketAddr>> {
 
 /// Whether the value names a socket path rather than an address.
 fn names_a_path(text: &str) -> bool {
-    text.contains('/') || text.starts_with('~') || text.starts_with('.')
+    let bytes = text.as_bytes();
+    let drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    text.contains('/')
+        || text.contains('\\')
+        || text.starts_with('~')
+        || text.starts_with('.')
+        || drive_prefix
 }
 
 /// Whether the value looks like `HOST:PORT` with a numeric port (so a TCP address, not a path).
@@ -1129,15 +1136,39 @@ mod tests {
     /// (a port-shaped suffix must not turn a path into an address).
     #[test]
     fn a_socket_path_ending_in_digits_is_not_a_tcp_address() {
-        for path in ["/tmp/tear:1", "./a:1", "../a:1", "~/tear:1"] {
+        for path in ["/tmp/tear:1", "./a:1", "../a:1", ".tear:1", "~/tear:1"] {
             assert_eq!(tcp_dial_addr(path).unwrap(), None, "{path}");
         }
     }
 
+    /// Windows paths (backslash separators or drive-letter prefixes like `D:`) are socket paths
+    /// on every platform and must never reach the `HOST:PORT` parser.
+    #[test]
+    fn windows_style_socket_paths_are_not_tcp_addresses() {
+        for path in [
+            r"D:\tmp\tear:1",
+            r"C:\Users\me\a:1234",
+            r"dir\tear:1",
+            "D:tear:1",
+            "D:1234",
+            "D:99999",
+            "d:1234",
+        ] {
+            assert_eq!(tcp_dial_addr(path).unwrap(), None, "{path}");
+        }
+
+        assert!(tcp_dial_addr("tcp://D:1234").is_err());
+    }
+
     #[test]
     fn a_loopback_address_is_still_tcp() {
-        let want = Some("127.0.0.1:9000".parse().unwrap());
-        assert_eq!(tcp_dial_addr("127.0.0.1:9000").unwrap(), want);
-        assert_eq!(tcp_dial_addr("tcp://localhost:9000").unwrap(), want);
+        let want_v4 = Some("127.0.0.1:9000".parse().unwrap());
+        let want_v6 = Some("[::1]:9000".parse().unwrap());
+        assert_eq!(tcp_dial_addr("127.0.0.1:9000").unwrap(), want_v4);
+        assert_eq!(tcp_dial_addr("localhost:9000").unwrap(), want_v4);
+        assert_eq!(tcp_dial_addr("tcp://localhost:9000").unwrap(), want_v4);
+        assert_eq!(tcp_dial_addr("[::1]:9000").unwrap(), want_v6);
+        let err = tcp_dial_addr("192.168.1.1:1").unwrap_err();
+        assert!(err.to_string().contains("loopback"), "{err}");
     }
 }

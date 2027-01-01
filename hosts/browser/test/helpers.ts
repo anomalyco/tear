@@ -2,6 +2,7 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Message, type SystemHostDispatcher, type SystemReply, type SystemRequest, TEAR_EPOCH_NS, type WireMessage, encodeSystemReply } from "@tear/host/system";
+import { sharedBrowser } from "../src/index.ts";
 
 export const EPOCH = TEAR_EPOCH_NS;
 export const MS = 1_000_000n;
@@ -96,6 +97,28 @@ export function harness(host: { dispatcher(): SystemHostDispatcher }): Harness {
     },
   };
   return h;
+}
+
+let beforeShimTail: Promise<unknown> = Promise.resolve();
+
+/** Runs `script` before tear's own in every page that `run` opens. Serialized across concurrent callers. */
+export function beforeShim<T>(script: string, run: () => Promise<T>): Promise<T> {
+  const next = beforeShimTail.then(async () => {
+    const chromium = await sharedBrowser();
+    const { newContext } = chromium;
+    chromium.newContext = async (options) => {
+      const context = await newContext.call(chromium, options);
+      await context.addInitScript({ content: script });
+      return context;
+    };
+    try {
+      return await run();
+    } finally {
+      chromium.newContext = newContext;
+    }
+  });
+  beforeShimTail = next.catch(() => {});
+  return next;
 }
 
 /** Lists running processes with (pid, ppid, command line) on Unix and Windows. */

@@ -7,10 +7,11 @@ export type RunnableProperty = Property<any, any>;
 export type RunnablePropertyInput = RunnableProperty | (() => RunnableProperty);
 
 /**
- * What an adapter knows about the run when it builds a replay command. The test file is only
- * known when the runner exposes it (Vitest's or Jest's test state, `Bun.main`, node:test's
- * `filePath` or its single-file entry-script fallback); without it the command names the runner
- * alone, which can collect a different suite than the one that failed (and skip every test in it).
+ * What an adapter knows about the run when it builds a replay command. The test file comes from
+ * the runner when it exposes it (Vitest's or Jest's test state, `Bun.main`, node:test's
+ * `filePath`), or from Node's single-file entry-script fallback for the command; without a file
+ * the command names the runner alone, which can collect a different suite than the one that
+ * failed (and skip every test in it).
  */
 export interface ReplayContext {
   /** Absolute path of the test file that registered the property, when the runner tells. */

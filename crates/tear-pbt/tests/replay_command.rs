@@ -29,6 +29,7 @@ fn cargo(args: &[&str], replay: Option<&str>) -> Output {
         .env_remove("PBT_SEED")
         .env_remove("PBT_PROFILE")
         .env_remove("PBT_MAX_RUNS")
+        .env_remove("PBT_MAX_VALUE_CHARS")
         .env_remove("PBT_REPLAY");
     if let Some(token) = replay {
         cmd.env("PBT_REPLAY", token);
@@ -67,11 +68,19 @@ fn replay_case(package: &str, first: &str, expected: &str) -> Result<(), String>
         .ok_or_else(|| {
             format!("`{first}`: the planted bug must fail and print a replay:\n{output}")
         })?;
-    let (token, printed) = line
-        .split("PBT_REPLAY=")
-        .nth(1)
-        .and_then(|rhs| rhs.split_once(' '))
-        .ok_or_else(|| format!("expected PBT_REPLAY=<token> <command>, got: {line}"))?;
+    let (token, printed) = if cfg!(windows) {
+        line.split("$env:PBT_REPLAY='")
+            .nth(1)
+            .and_then(|rhs| rhs.split_once("'; "))
+            .map(|(tok, cmd)| (tok.replace("''", "'"), cmd))
+            .ok_or_else(|| format!("expected $env:PBT_REPLAY='<token>'; <command>, got: {line}"))?
+    } else {
+        line.split("PBT_REPLAY=")
+            .nth(1)
+            .and_then(|rhs| rhs.split_once(' '))
+            .map(|(tok, cmd)| (tok.to_owned(), cmd))
+            .ok_or_else(|| format!("expected PBT_REPLAY=<token> <command>, got: {line}"))?
+    };
     let printed = printed.trim();
     if printed != expected {
         return Err(format!("`{first}` printed\n  {printed}\nnot\n  {expected}"));
@@ -84,7 +93,7 @@ fn replay_case(package: &str, first: &str, expected: &str) -> Result<(), String>
     }
 
     let words: Vec<&str> = printed.split_whitespace().collect();
-    let replay = cargo(&words[1..], Some(token));
+    let replay = cargo(&words[1..], Some(&token));
     let output = text(&replay);
     let problem = if replay.status.success() {
         "passed, but the failure must happen again"

@@ -57,6 +57,7 @@ fn parse_listen_target_refuses_non_loopback_addresses() {
         "192.168.1.1:9000",
         "example.com:80",
         "tcp://0.0.0.0:1",
+        "tcp://D:1234",
         "[::]:1",
     ] {
         let err = parse_listen_target(raw).expect_err(raw);
@@ -75,6 +76,40 @@ fn parse_listen_target_refuses_non_loopback_addresses() {
             parse_listen_target(raw).is_err(),
             "{raw:?} is not a listen target"
         );
+    }
+}
+
+#[test]
+fn parse_listen_target_treats_windows_paths_and_drive_prefixes_as_paths() {
+    for path in [
+        r"D:\tmp\tear:1",
+        r"C:\Users\me\a:1234",
+        r"dir\tear:1",
+        "D:tear:1",
+        "D:1234",
+        "D:99999",
+        "d:1234",
+        "a:1234",
+        ".tear:1",
+    ] {
+        #[cfg(unix)]
+        assert_eq!(
+            parse_listen_target(path).unwrap(),
+            ListenTarget::Unix(path.into()),
+            "{path}"
+        );
+        #[cfg(not(unix))]
+        {
+            let err = parse_listen_target(path).expect_err(path);
+            assert!(
+                err.contains("on this platform needs a loopback TCP address"),
+                "{path}: {err}"
+            );
+            assert!(
+                !err.contains("only binds loopback addresses") && !err.contains("not a TCP port"),
+                "{path}: {err}"
+            );
+        }
     }
 }
 

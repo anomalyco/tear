@@ -355,10 +355,11 @@ fn stream_names(tape: &StatefulTape) -> Vec<String> {
     names
 }
 
-/// Choice points the single-deviation detour pass of [`shrink_lists`] covers.
+/// Choice points the first single-deviation detour pass of [`shrink_lists_pass`] covers. The ones
+/// after it are probed last, with the trials left over.
 const MAX_SINGLE_POINTS: u32 = 128;
 
-/// Choice points the pair pass of [`shrink_lists`] covers (at most 528 candidates per step).
+/// Choice points the pair pass of [`shrink_lists_pass`] covers (at most 528 candidates per step).
 const MAX_PAIR_POINTS: u32 = 32;
 
 /// "At choice point `at`, run the second task of the default order."
@@ -371,7 +372,7 @@ const fn index_deviation(at: u32) -> ReplayDecision {
     }
 }
 
-/// The outcome of one [`shrink_lists`] candidate.
+/// The outcome of one [`shrink_lists_pass`] candidate.
 pub(crate) enum ListResult {
     /// The failure didn't reproduce (or the candidate was rejected).
     Rejected,
@@ -389,7 +390,85 @@ enum Attempt {
     Stop,
 }
 
-/// Shrinks per-step deviation lists in three phases:
+/// A step's pre-Phase-3 search horizon paired with its deviation count and post-Phase-3 maximum.
+/// Once a step has fewer than `len` deviations, or its maximum drops below `post_polish_max`
+/// outside its own Phase 3 polish, the recorded `pre_polish_max` is stale and ignored.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Horizon {
+    pub(crate) len: usize,
+    pub(crate) pre_polish_max: u32,
+    pub(crate) post_polish_max: u32,
+}
+
+impl Horizon {
+    fn from_list(list: &[ReplayDecision]) -> Self {
+        let m = max_at(list);
+        Self {
+            len: list.len(),
+            pre_polish_max: m,
+            post_polish_max: m,
+        }
+    }
+
+    pub(crate) fn for_list(self, list: &[ReplayDecision]) -> u32 {
+        let cur = max_at(list);
+        if list.len() < self.len || cur < self.post_polish_max {
+            cur
+        } else {
+            cur.max(self.pre_polish_max)
+        }
+    }
+}
+
+/// Which phases [`shrink_lists_pass`] runs.
+pub(crate) enum ShrinkPass {
+    /// Phases 1-3 (plus post-detour re-clear), then Phase 4 late probes (plus re-clear).
+    /// Optional carried pre-Phase-3 horizons apply only to steps not shortened since recording.
+    Full(Option<Vec<Horizon>>),
+    /// Phases 1-3 (plus post-detour re-clear), deferring Phase 4 late probes so sibling streams get
+    /// their ordinary passes first. Optional carried pre-Phase-3 horizons apply only to steps not
+    /// shortened since recording.
+    Main(Option<Vec<Horizon>>),
+    /// Phase 4 late probes using the pre-Phase-3 horizons (plus post-detour re-clear).
+    TailOnly(Vec<Horizon>),
+}
+
+fn has_invalid_sibling(best: &[Vec<ReplayDecision>], skip: usize) -> bool {
+    best.iter()
+        .enumerate()
+        .any(|(j, l)| j != skip && validate_decisions(l).is_err())
+}
+
+fn max_at(list: &[ReplayDecision]) -> u32 {
+    list.iter().map(|d| d.at).max().unwrap_or(0)
+}
+
+/// Drops any recorded horizon whose step became shorter or whose `max_at` fell below its
+/// `post_polish_max`, when the list layout still aligns.
+fn reconcile_horizons(horizons: &mut Option<Vec<Horizon>>, best: &[Vec<ReplayDecision>]) {
+    if let Some(h) = horizons.as_mut() {
+        if best.len() == h.len() {
+            for (slot, l) in h.iter_mut().zip(best) {
+                if l.len() < slot.len || max_at(l) < slot.post_polish_max {
+                    *slot = Horizon::from_list(l);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+async fn shrink_lists(
+    best: Vec<Vec<ReplayDecision>>,
+    max_trials: usize,
+    try_cand: impl AsyncFnMut(&[Vec<ReplayDecision>]) -> ListResult,
+) -> (Vec<Vec<ReplayDecision>>, usize) {
+    let (lists, trials, _) =
+        shrink_lists_pass(best, max_trials, ShrinkPass::Full(None), try_cand).await;
+    (lists, trials)
+}
+
+/// Shrinks per-step deviation lists in four phases:
 /// 1. Cheap reductions across every step: drop all deviations at once, then per step clear it,
 ///    keep the first half, and drop deviations one at a time (keeping the rest by label, then by
 ///    index when labels were present).
@@ -397,14 +476,21 @@ enum Attempt {
 ///    to `MAX_SINGLE_POINTS`, then each pair up to `MAX_PAIR_POINTS` for steps with > 2.
 /// 3. Polish every remaining step: move each deviation one choice point earlier and lower each
 ///    pick.
+/// 4. Late detours: try each single deviation past `MAX_SINGLE_POINTS` up to just past the step's
+///    highest `at` (preserving each step's pre-Phase-3 horizon).
+///
+/// After a Phase 2 detour, phase 1 runs once more before Phase 4 so cheap reductions aren't
+/// starved by tail probes; after a Phase 4 detour, phase 1 runs once more too.
 ///
 /// `try_cand` runs a candidate and returns the lists the run actually used when it still fails
-/// the same way. Returns the smallest lists found and the trials spent.
-pub(crate) async fn shrink_lists(
+/// the same way. Returns the smallest lists found, the trials spent, and each step's pre-Phase-3
+/// horizon if Phase 3 was reached.
+pub(crate) async fn shrink_lists_pass(
     mut best: Vec<Vec<ReplayDecision>>,
     max_trials: usize,
+    pass: ShrinkPass,
     mut try_cand: impl AsyncFnMut(&[Vec<ReplayDecision>]) -> ListResult,
-) -> (Vec<Vec<ReplayDecision>>, usize) {
+) -> (Vec<Vec<ReplayDecision>>, usize, Option<Vec<Horizon>>) {
     let mut trials = 0usize;
     let mut attempt = async |cand: Vec<Vec<ReplayDecision>>,
                              best: &mut Vec<Vec<ReplayDecision>>| {
@@ -428,11 +514,78 @@ pub(crate) async fn shrink_lists(
         }
     };
 
-    'pass: {
-        if best.iter().any(|l| !l.is_empty()) {
-            let cand = vec![Vec::new(); best.len()];
-            if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
-                break 'pass;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Stage {
+        Initial,
+        AfterPhase2Detour,
+        Tail,
+        AfterTailDetour,
+    }
+
+    let carried_horizons: Option<Vec<Horizon>> = match &pass {
+        ShrinkPass::Full(h) | ShrinkPass::Main(h) => h.clone(),
+        ShrinkPass::TailOnly(_) => None,
+    };
+    let mut phase3_horizons: Option<Vec<Horizon>> = match &pass {
+        ShrinkPass::TailOnly(h) => Some(h.clone()),
+        ShrinkPass::Full(_) | ShrinkPass::Main(_) => None,
+    };
+    let mut rejected_empty_len: Option<usize> = None;
+    let mut stage = match &pass {
+        ShrinkPass::TailOnly(_) => Stage::Tail,
+        ShrinkPass::Full(_) | ShrinkPass::Main(_) => Stage::Initial,
+    };
+
+    'pass: loop {
+        if stage == Stage::Tail {
+            // Phase 4: the single deviations phase 2 left out, in steps with that many choice
+            // points, preserving each step's pre-Phase-3 search horizon.
+            let horizons = phase3_horizons.as_deref().unwrap_or(&[]);
+            let mut late_detour = false;
+            let mut s = 0;
+            while s < best.len() {
+                if best[s].len() <= 1 || has_invalid_sibling(&best, s) {
+                    s += 1;
+                    continue;
+                }
+                let last = horizons
+                    .get(s)
+                    .copied()
+                    .unwrap_or_default()
+                    .for_list(&best[s]);
+                for at in MAX_SINGLE_POINTS + 1..=last.saturating_add(1) {
+                    if best.get(s).is_none_or(|l| l.len() <= 1) {
+                        break;
+                    }
+                    let mut cand = best.clone();
+                    cand[s] = vec![index_deviation(at)];
+                    match attempt(cand, &mut best).await {
+                        Attempt::Accepted => {
+                            late_detour = true;
+                            if has_invalid_sibling(&best, s) {
+                                break;
+                            }
+                        }
+                        Attempt::Rejected => {}
+                        Attempt::Stop => break 'pass,
+                    }
+                }
+                s += 1;
+            }
+            if late_detour {
+                stage = Stage::AfterTailDetour;
+                continue;
+            }
+            break 'pass;
+        }
+
+        if stage == Stage::Initial && best.iter().any(|l| !l.is_empty()) {
+            let len = best.len();
+            let cand = vec![Vec::new(); len];
+            match attempt(cand, &mut best).await {
+                Attempt::Stop => break 'pass,
+                Attempt::Rejected => rejected_empty_len = Some(len),
+                Attempt::Accepted => {}
             }
         }
 
@@ -443,7 +596,9 @@ pub(crate) async fn shrink_lists(
                 s += 1;
                 continue;
             }
-            if best.iter().filter(|l| !l.is_empty()).count() > 1 {
+            let mut cleared_rejected = false;
+            let non_empty = best.iter().filter(|l| !l.is_empty()).count();
+            if non_empty > 1 {
                 let mut cand = best.clone();
                 cand[s].clear();
                 match attempt(cand, &mut best).await {
@@ -452,8 +607,17 @@ pub(crate) async fn shrink_lists(
                         s += 1;
                         continue;
                     }
-                    Attempt::Rejected => {}
+                    Attempt::Rejected => cleared_rejected = true,
                 }
+            }
+            // Deleting a step's only deviation tries the same empty candidate only when clearing
+            // that step just failed, or when it is the sole non-empty step and the tape length
+            // matches the rejected all-empty check.
+            let already_tried_empty =
+                cleared_rejected || (non_empty == 1 && rejected_empty_len == Some(best.len()));
+            if already_tried_empty && best.get(s).is_some_and(|l| l.len() == 1) {
+                s += 1;
+                continue;
             }
             while let Some(len) = best.get(s).map(Vec::len) {
                 if len < 2 {
@@ -498,29 +662,55 @@ pub(crate) async fn shrink_lists(
             s += 1;
         }
 
+        match stage {
+            Stage::AfterTailDetour => break 'pass,
+            Stage::AfterPhase2Detour => {
+                // If post-detour Phase 1 dropped deviations from a step, lower its pre-Phase-3
+                // horizon to the remaining maximum so stray deleted deviations are not probed.
+                reconcile_horizons(&mut phase3_horizons, &best);
+                if matches!(pass, ShrinkPass::Full(_)) {
+                    stage = Stage::Tail;
+                    continue;
+                }
+                break 'pass;
+            }
+            Stage::Initial => {}
+            Stage::Tail => unreachable!(),
+        }
+
         // Phase 2: detour-replacement probes for steps that still need multiple deviations.
+        let mut detour = false;
         let mut s = 0;
         while s < best.len() {
+            if best[s].len() <= 1 || has_invalid_sibling(&best, s) {
+                s += 1;
+                continue;
+            }
             // Several deviations may stand in for one the run never made: try each single
             // deviation up to just past the last one, then each pair.
-            if best.get(s).is_some_and(|l| l.len() > 1) {
-                let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
-                let end = last.saturating_add(1).min(MAX_SINGLE_POINTS);
-                for at in 0..=end {
-                    if best.get(s).is_none_or(|l| l.len() <= 1) {
-                        break;
+            let last = max_at(&best[s]);
+            let end = last.saturating_add(1).min(MAX_SINGLE_POINTS);
+            for at in 0..=end {
+                if best.get(s).is_none_or(|l| l.len() <= 1) {
+                    break;
+                }
+                let mut cand = best.clone();
+                cand[s] = vec![index_deviation(at)];
+                match attempt(cand, &mut best).await {
+                    Attempt::Accepted => {
+                        detour = true;
+                        if has_invalid_sibling(&best, s) {
+                            break;
+                        }
                     }
-                    let mut cand = best.clone();
-                    cand[s] = vec![index_deviation(at)];
-                    if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
-                        break 'pass;
-                    }
+                    Attempt::Rejected => {}
+                    Attempt::Stop => break 'pass,
                 }
             }
             // Then each pair, for failures that need two deviations: a detour the run took on
             // the way can't be dropped one deviation at a time.
-            if best.get(s).is_some_and(|l| l.len() > 2) {
-                let last = best[s].iter().map(|d| d.at).max().unwrap_or(0);
+            if best.get(s).is_some_and(|l| l.len() > 2) && !has_invalid_sibling(&best, s) {
+                let last = max_at(&best[s]);
                 let end = last.saturating_add(1).min(MAX_PAIR_POINTS);
                 'pairs: for a in 0..end {
                     for b in a + 1..=end {
@@ -529,14 +719,41 @@ pub(crate) async fn shrink_lists(
                         }
                         let mut cand = best.clone();
                         cand[s] = vec![index_deviation(a), index_deviation(b)];
-                        if matches!(attempt(cand, &mut best).await, Attempt::Stop) {
-                            break 'pass;
+                        match attempt(cand, &mut best).await {
+                            Attempt::Accepted => {
+                                detour = true;
+                                if has_invalid_sibling(&best, s) {
+                                    break 'pairs;
+                                }
+                            }
+                            Attempt::Rejected => {}
+                            Attempt::Stop => break 'pass,
                         }
                     }
                 }
             }
             s += 1;
         }
+
+        // Capture each step's pre-Phase-3 search horizon now, after Phases 1 and 2 have dropped
+        // stray deviations. Any carried horizon from a prior Phase 3 truncation applies only while
+        // the step has not become shorter than when that horizon was recorded.
+        phase3_horizons = Some(
+            best.iter()
+                .enumerate()
+                .map(|(s, l)| {
+                    let carried = carried_horizons
+                        .as_ref()
+                        .and_then(|h| h.get(s).copied())
+                        .unwrap_or_default();
+                    Horizon {
+                        len: l.len(),
+                        pre_polish_max: carried.for_list(l),
+                        post_polish_max: max_at(l),
+                    }
+                })
+                .collect(),
+        );
 
         // Phase 3: polish each remaining step (shift earlier, lower pick).
         let mut s = 0;
@@ -553,12 +770,40 @@ pub(crate) async fn shrink_lists(
                     i += 1;
                     continue;
                 }
+                let old_max = max_at(&best[s]);
+                let expected_min = if d.at == old_max {
+                    old_max.saturating_sub(1)
+                } else {
+                    old_max
+                };
                 let mut cand = best.clone();
                 cand[s][i].at -= 1;
                 if let Some(n) = cand[s][i].nth.as_mut() {
                     *n -= 1;
                 }
-                match attempt(cand, &mut best).await {
+                let res = attempt(cand, &mut best).await;
+                if matches!(res, Attempt::Accepted | Attempt::Stop) {
+                    if let Some(h) = phase3_horizons.as_mut() {
+                        if best.len() == h.len() {
+                            for (j, (slot, list)) in h.iter_mut().zip(&best).enumerate() {
+                                let new_max = max_at(list);
+                                if j == s {
+                                    if list.len() < slot.len
+                                        || old_max < slot.post_polish_max
+                                        || new_max < expected_min
+                                    {
+                                        *slot = Horizon::from_list(list);
+                                    } else {
+                                        slot.post_polish_max = slot.post_polish_max.min(new_max);
+                                    }
+                                } else if list.len() < slot.len || new_max < slot.post_polish_max {
+                                    *slot = Horizon::from_list(list);
+                                }
+                            }
+                        }
+                    }
+                }
+                match res {
                     Attempt::Accepted => {}
                     Attempt::Rejected => i += 1,
                     Attempt::Stop => break 'pass,
@@ -569,7 +814,11 @@ pub(crate) async fn shrink_lists(
                 if best[s][i].pick > 1 {
                     let mut cand = best.clone();
                     cand[s][i].pick -= 1;
-                    match attempt(cand, &mut best).await {
+                    let res = attempt(cand, &mut best).await;
+                    if matches!(res, Attempt::Accepted | Attempt::Stop) {
+                        reconcile_horizons(&mut phase3_horizons, &best);
+                    }
+                    match res {
                         Attempt::Accepted => continue,
                         Attempt::Rejected => {}
                         Attempt::Stop => break 'pass,
@@ -579,8 +828,19 @@ pub(crate) async fn shrink_lists(
             }
             s += 1;
         }
+
+        if detour {
+            stage = Stage::AfterPhase2Detour;
+        } else if matches!(pass, ShrinkPass::Full(_)) {
+            stage = Stage::Tail;
+        } else {
+            break 'pass;
+        }
     }
-    (best, trials)
+    // Lower any recorded horizon whose step was shortened before an early return (for example a
+    // budget stop or LayoutChanged during post-detour re-clear), when the list layout still aligns.
+    reconcile_horizons(&mut phase3_horizons, &best);
+    (best, trials, phase3_horizons)
 }
 
 /// A stateful tape with each stream's per-step lists set from `lists`, which runs stream by
@@ -608,8 +868,8 @@ fn lists_of(tape: &StatefulTape, streams: &[String]) -> Vec<Vec<ReplayDecision>>
         .collect()
 }
 
-/// Shrinks the host schedules of a failing tape (see [`shrink_lists`]). A candidate is kept when
-/// it still fails with `target`; the tape the run produced becomes the new best.
+/// Shrinks the host schedules of a failing tape (see [`shrink_lists_pass`]). A candidate is kept
+/// when it still fails with `target`; the tape the run produced becomes the new best.
 pub(crate) async fn shrink_schedules<T>(
     best_tape: StatefulTape,
     best_value: T,
@@ -622,24 +882,74 @@ pub(crate) async fn shrink_schedules<T>(
     }
     let mut tape = best_tape;
     let mut value = best_value;
-    let streams = stream_names(&tape);
-    let lists = lists_of(&tape, &streams);
-    let (_, trials) = shrink_lists(lists, max_trials, async |cand: &[Vec<ReplayDecision>]| {
-        let candidate = with_lists(&tape, &streams, cand);
-        match run(&candidate).await {
-            tear_pbt_core::shrink::CandidateOutcome::Failed {
-                origin,
-                effective_tape,
-                value: v,
-            } if &origin == target => {
-                tape = effective_tape;
-                value = v;
-                ListResult::Accepted(lists_of(&tape, &streams))
-            }
-            _ => ListResult::Rejected,
+    let mut phase3_max_at: std::collections::HashMap<(usize, String), Horizon> =
+        std::collections::HashMap::new();
+    let mut trials = 0usize;
+    while trials < max_trials {
+        let streams = stream_names(&tape);
+        if streams.is_empty() {
+            break;
         }
-    })
-    .await;
+        let pass_steps = tape.steps.len();
+        let lists = lists_of(&tape, &streams);
+        let carried = (!phase3_max_at.is_empty()).then(|| {
+            streams
+                .iter()
+                .flat_map(|stream| {
+                    (0..pass_steps).map(|i| {
+                        phase3_max_at
+                            .get(&(i, stream.clone()))
+                            .copied()
+                            .unwrap_or_default()
+                    })
+                })
+                .collect()
+        });
+        let mut layout_changed = false;
+        let (_, spent, horizons) = shrink_lists_pass(
+            lists,
+            max_trials - trials,
+            ShrinkPass::Full(carried),
+            async |cand: &[Vec<ReplayDecision>]| {
+                let candidate = with_lists(&tape, &streams, cand);
+                match run(&candidate).await {
+                    tear_pbt_core::shrink::CandidateOutcome::Failed {
+                        origin,
+                        effective_tape,
+                        value: v,
+                    } if &origin == target => {
+                        let old_steps = tape.steps.len();
+                        let shifted = streams.len() > 1 && effective_tape.steps.len() != old_steps;
+                        tape = effective_tape;
+                        value = v;
+                        let next = lists_of(&tape, &streams);
+                        if shifted {
+                            layout_changed = true;
+                            ListResult::LayoutChanged(next)
+                        } else {
+                            ListResult::Accepted(next)
+                        }
+                    }
+                    _ => ListResult::Rejected,
+                }
+            },
+        )
+        .await;
+        trials += spent;
+        if !layout_changed {
+            break;
+        }
+        if let Some(h) = horizons {
+            for (si, stream) in streams.iter().enumerate() {
+                for i in 0..pass_steps {
+                    if let Some(&entry) = h.get(si * pass_steps + i) {
+                        phase3_max_at.insert((i, stream.clone()), entry);
+                    }
+                }
+            }
+        }
+        phase3_max_at.retain(|&(i, _), _| i < tape.steps.len());
+    }
     (tape, value, trials)
 }
 
@@ -896,6 +1206,482 @@ mod tests {
             trials <= 25,
             "expected ~12 trials without running detour probes, spent {trials}"
         );
+    }
+
+    #[test]
+    fn a_detour_clears_the_other_steps_it_leaves_redundant() {
+        let d = index_deviation;
+        // As recorded, step 1 also needs the steps on either side of it. The pair it stands for
+        // needs neither.
+        let start = vec![vec![d(1)], vec![d(3), d(4), d(7), d(8)], vec![d(2)]];
+        let witness = vec![d(6), d(8)];
+        let mut tried = Vec::new();
+        let (best, _) = ready(shrink_lists(
+            start.clone(),
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                tried.push(cand.to_vec());
+                if cand == start || cand[1] == witness {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![], witness, vec![]]);
+        // The second time over only looks for deviations to drop.
+        let count = |f: &dyn Fn(&[Vec<ReplayDecision>]) -> bool| {
+            tried.iter().filter(|c| f(c.as_slice())).count()
+        };
+        assert_eq!(count(&|c| c.iter().all(Vec::is_empty)), 1);
+        assert_eq!(count(&|c| c[1] == [d(0)]), 1);
+    }
+
+    #[test]
+    fn single_deviations_past_the_cap_are_probed_after_every_other_phase() {
+        let d = |at: u32, pick: u32| ReplayDecision {
+            at,
+            pick,
+            among: None,
+            nth: None,
+        };
+        // Step 0 needs its two deviations, or the one just past them. Step 1 needs its second.
+        let pair = vec![d(40, 1), d(200, 1)];
+        let start = vec![pair.clone(), vec![d(2, 1), d(5, 3)]];
+        let mut tried = Vec::new();
+        let (best, _) = ready(shrink_lists(
+            start,
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                tried.push(cand.to_vec());
+                let late = cand[0] == pair || cand[0] == [d(201, 1)];
+                if late && cand[1].iter().any(|x| x.at == 5 && x.pick >= 2) {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![d(201, 1)], vec![d(5, 2)]]);
+        let first = tried
+            .iter()
+            .find(|c| c[0] == [d(MAX_SINGLE_POINTS + 1, 1)])
+            .expect("a probe past the cap");
+        assert_eq!(first[1], [d(5, 2)], "step 1 was as small as it gets");
+    }
+
+    #[test]
+    fn a_detours_own_pair_shrinks_by_label() {
+        let d = index_deviation;
+        let labelled = ReplayDecision {
+            among: Some(vec!["charge".to_owned(), "cashback".to_owned()]),
+            nth: Some(3),
+            ..d(8)
+        };
+        // The run stores the pair's second deviation by label. On its own, that one finds its
+        // tasks at a choice point that no probe by index reached.
+        let start = vec![d(3), d(4), d(7), d(8)];
+        let (best, _) = ready(shrink_lists(
+            vec![start.clone()],
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                if cand[0] == [d(6), d(8)] {
+                    ListResult::Accepted(vec![vec![d(6), labelled.clone()]])
+                } else if cand[0] == start || cand[0] == [labelled.clone()] {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![labelled]]);
+    }
+
+    #[test]
+    fn a_step_with_one_deviation_is_tried_empty_once() {
+        let d = index_deviation;
+        let start = vec![vec![d(4)], vec![d(2)]];
+        let mut tried = Vec::new();
+        let (best, trials) = ready(shrink_lists(
+            start.clone(),
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                tried.push(cand.to_vec());
+                ListResult::Rejected
+            },
+        ));
+        assert_eq!(best, start);
+        assert_eq!(trials, tried.len());
+        assert_eq!(
+            tried,
+            [
+                [vec![], vec![]],
+                [vec![], vec![d(2)]],
+                [vec![d(4)], vec![]],
+                [vec![d(3)], vec![d(2)]],
+                [vec![d(4)], vec![d(1)]],
+            ]
+        );
+    }
+
+    #[test]
+    fn singleton_shortcut_still_clears_after_tape_truncation() {
+        let d = index_deviation;
+        let start = vec![vec![d(0)], vec![d(0)], vec![d(0)]];
+        let (best, trials) = ready(shrink_lists(
+            start,
+            10,
+            async |cand: &[Vec<ReplayDecision>]| {
+                if cand == [vec![], vec![d(0)], vec![d(0)]] {
+                    ListResult::Accepted(vec![vec![], vec![d(0)]])
+                } else if cand == [vec![], vec![]] {
+                    ListResult::Accepted(vec![vec![], vec![]])
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![], vec![]]);
+        assert_eq!(trials, 3);
+    }
+
+    #[test]
+    fn phase4_preserves_pre_polish_horizon_and_does_not_reprobe_cap() {
+        let d = index_deviation;
+        let start = vec![vec![d(40), d(MAX_SINGLE_POINTS)]];
+        let mut tried = Vec::new();
+        let (best, _) = ready(shrink_lists(
+            start,
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                tried.push(cand.to_vec());
+                let hit = cand[0] == [d(MAX_SINGLE_POINTS + 1)]
+                    || cand[0] == [d(40), d(MAX_SINGLE_POINTS - 1)]
+                    || cand[0] == [d(40), d(MAX_SINGLE_POINTS)];
+                if hit {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![d(MAX_SINGLE_POINTS + 1)]]);
+        let phase4_pos = tried
+            .iter()
+            .position(|c| c[0] == [d(MAX_SINGLE_POINTS + 1)])
+            .expect("Phase 4 probed MAX_SINGLE_POINTS + 1");
+        assert_ne!(
+            tried[phase4_pos - 1][0],
+            [d(MAX_SINGLE_POINTS)],
+            "Phase 4 must start at MAX_SINGLE_POINTS + 1, not re-probe MAX_SINGLE_POINTS"
+        );
+    }
+
+    #[test]
+    fn phase4_handles_u32_max_and_skips_invalid_sibling_steps() {
+        let d = index_deviation;
+        // Invalid sibling step must not cause Phase 2/4 to spin across huge `at` ranges.
+        let invalid = vec![vec![d(1), d(u32::MAX)], vec![d(1), d(1)]];
+        let (best, trials) = ready(shrink_lists(
+            invalid.clone(),
+            20,
+            async |_: &[Vec<ReplayDecision>]| ListResult::Rejected,
+        ));
+        assert_eq!(best, invalid);
+        assert!(trials <= 20);
+
+        // Valid step ending at u32::MAX must not overflow saturating_add(1).
+        let huge = vec![vec![d(40), d(u32::MAX)]];
+        let (_, spent) = ready(shrink_lists(
+            huge,
+            150,
+            async |_: &[Vec<ReplayDecision>]| ListResult::Rejected,
+        ));
+        assert_eq!(spent, 150);
+    }
+
+    #[test]
+    fn phase2_detour_clears_other_steps_before_phase4_tail_probes() {
+        let d = index_deviation;
+        let start = vec![vec![d(0), d(3)], vec![d(40), d(1000)], vec![d(5)]];
+        let (best, trials) = ready(shrink_lists(
+            start.clone(),
+            500,
+            async |cand: &[Vec<ReplayDecision>]| {
+                let step1_ok = cand[1] == [d(40), d(1000)];
+                let ok = (cand[0] == [d(1)] && step1_ok)
+                    || (cand[0] == [d(0), d(3)] && step1_ok && cand[2] == [d(5)]);
+                if ok {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![d(1)], vec![d(40), d(1000)], vec![]]);
+        assert_eq!(trials, 500);
+    }
+
+    #[test]
+    fn shrink_schedules_preserves_later_stream_horizon_across_truncation() {
+        let d = index_deviation;
+        let empty_step = || {
+            crate::tape::StepFrame::new(
+                crate::tape::StepPhase::Fuzz,
+                tear_pbt_core::ChoiceAtom::new(0, 1, 0),
+                tear_pbt_core::PlainTape::default(),
+                Vec::new(),
+            )
+        };
+        let mut s0 = empty_step();
+        s0.set_stream(crate::tape::HOST_STREAM, vec![d(0)]);
+        s0.set_stream(crate::tape::DB_STREAM, vec![d(40), d(MAX_SINGLE_POINTS)]);
+        let tape = StatefulTape {
+            steps: vec![s0, empty_step(), empty_step()],
+            ..StatefulTape::default()
+        };
+        let origin = tear_pbt_core::FailureOrigin::plain_assertion();
+        let (best, (), trials) = ready(shrink_schedules(
+            tape,
+            (),
+            &origin,
+            1000,
+            async |cand: &StatefulTape| {
+                let db = cand.steps[0].stream(crate::tape::DB_STREAM);
+                let ok = db == [d(40), d(MAX_SINGLE_POINTS)]
+                    || db == [d(40), d(MAX_SINGLE_POINTS - 1)]
+                    || db == [d(MAX_SINGLE_POINTS + 1)];
+                if !ok {
+                    return tear_pbt_core::shrink::CandidateOutcome::NonFailing {
+                        effective_tape: cand.clone(),
+                    };
+                }
+                let mut effective_tape = cand.clone();
+                if cand.steps[0].stream(crate::tape::HOST_STREAM).is_empty()
+                    && effective_tape.steps.len() > 2
+                {
+                    effective_tape.steps.truncate(2);
+                }
+                tear_pbt_core::shrink::CandidateOutcome::Failed {
+                    origin: origin.clone(),
+                    effective_tape,
+                    value: (),
+                }
+            },
+        ));
+        assert_eq!(best.steps.len(), 2);
+        assert!(best.steps[0].stream(crate::tape::HOST_STREAM).is_empty());
+        assert_eq!(
+            best.steps[0].stream(crate::tape::DB_STREAM),
+            [d(MAX_SINGLE_POINTS + 1)]
+        );
+        assert!(trials <= 1000);
+    }
+
+    #[test]
+    fn shrink_schedules_preserves_horizon_when_phase3_truncates() {
+        let d = index_deviation;
+        let empty_step = || {
+            crate::tape::StepFrame::new(
+                crate::tape::StepPhase::Fuzz,
+                tear_pbt_core::ChoiceAtom::new(0, 1, 0),
+                tear_pbt_core::PlainTape::default(),
+                Vec::new(),
+            )
+        };
+        let mut s0 = empty_step();
+        s0.set_stream(crate::tape::HOST_STREAM, vec![d(40), d(MAX_SINGLE_POINTS)]);
+        s0.set_stream(crate::tape::DB_STREAM, vec![d(1)]);
+        let tape = StatefulTape {
+            steps: vec![s0, empty_step(), empty_step()],
+            ..StatefulTape::default()
+        };
+        let origin = tear_pbt_core::FailureOrigin::plain_assertion();
+        let (best, (), trials) = ready(shrink_schedules(
+            tape,
+            (),
+            &origin,
+            1000,
+            async |cand: &StatefulTape| {
+                let host = cand.steps[0].stream(crate::tape::HOST_STREAM);
+                let db = cand.steps[0].stream(crate::tape::DB_STREAM);
+                let host_ok = host == [d(40), d(MAX_SINGLE_POINTS)]
+                    || host == [d(40), d(MAX_SINGLE_POINTS - 1)]
+                    || host == [d(MAX_SINGLE_POINTS + 1)];
+                let db_ok = db == [d(1)] || db == [d(0)];
+                if !(host_ok && db_ok) {
+                    return tear_pbt_core::shrink::CandidateOutcome::NonFailing {
+                        effective_tape: cand.clone(),
+                    };
+                }
+                let mut effective_tape = cand.clone();
+                if db == [d(0)] && effective_tape.steps.len() > 2 {
+                    effective_tape.steps.truncate(2);
+                }
+                tear_pbt_core::shrink::CandidateOutcome::Failed {
+                    origin: origin.clone(),
+                    effective_tape,
+                    value: (),
+                }
+            },
+        ));
+        assert_eq!(best.steps.len(), 2);
+        assert_eq!(
+            best.steps[0].stream(crate::tape::HOST_STREAM),
+            [d(MAX_SINGLE_POINTS + 1)]
+        );
+        assert_eq!(best.steps[0].stream(crate::tape::DB_STREAM), [d(0)]);
+        assert!(trials <= 1000);
+    }
+
+    #[test]
+    fn phase4_uses_pre_phase3_horizon_not_initial_max() {
+        let d = index_deviation;
+        let mut probed_past_cap = false;
+        let (best, trials) = ready(shrink_lists(
+            vec![vec![d(2), d(5), d(500)]],
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                if cand[0].iter().any(|x| x.at > MAX_SINGLE_POINTS) && cand[0].len() == 1 {
+                    probed_past_cap = true;
+                }
+                if cand[0].iter().any(|x| x.at == 2) && cand[0].iter().any(|x| x.at == 5) {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best, vec![vec![d(2), d(5)]]);
+        assert!(
+            !probed_past_cap,
+            "Phase 4 must not probe past 128 after Phase 1 dropped 500"
+        );
+        assert!(trials <= 20, "spent {trials} trials");
+
+        let mut many = vec![d(2), d(5)];
+        for k in 0..200u32 {
+            many.push(d(300 + k * 20));
+        }
+        let mut probed_past_cap_many = false;
+        let (best_many, trials_many) = ready(shrink_lists(
+            vec![many],
+            1000,
+            async |cand: &[Vec<ReplayDecision>]| {
+                if cand[0].iter().any(|x| x.at > MAX_SINGLE_POINTS) && cand[0].len() == 1 {
+                    probed_past_cap_many = true;
+                }
+                if cand[0].iter().any(|x| x.at == 2) && cand[0].iter().any(|x| x.at == 5) {
+                    ListResult::Accepted(cand.to_vec())
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(best_many, vec![vec![d(2), d(5)]]);
+        assert!(!probed_past_cap_many);
+        assert!(trials_many <= 25, "spent {trials_many} trials");
+    }
+
+    #[test]
+    fn phase4_stops_if_accepted_candidate_leaves_invalid_sibling() {
+        let d = index_deviation;
+        let mut phase4_probes = 0usize;
+        let (best, trials, _) = ready(shrink_lists_pass(
+            vec![vec![d(40), d(1_000_000)], vec![d(1)]],
+            100,
+            ShrinkPass::TailOnly(vec![
+                Horizon {
+                    len: 2,
+                    pre_polish_max: 1_000_000,
+                    post_polish_max: 1_000_000,
+                },
+                Horizon {
+                    len: 1,
+                    pre_polish_max: 1,
+                    post_polish_max: 1,
+                },
+            ]),
+            async |cand: &[Vec<ReplayDecision>]| {
+                if cand[0].len() == 1 && cand[0][0].at > MAX_SINGLE_POINTS {
+                    phase4_probes += 1;
+                }
+                if cand[0] == [d(MAX_SINGLE_POINTS + 1)] {
+                    // Return an effective tape with a malformed sibling step while step 0 still
+                    // has two deviations: Phase 4 must stop instead of spinning over 1_000_000.
+                    ListResult::Accepted(vec![vec![d(40), d(1_000_000)], vec![d(1), d(1)]])
+                } else {
+                    ListResult::Rejected
+                }
+            },
+        ));
+        assert_eq!(phase4_probes, 1);
+        assert!(trials <= 10, "spent {trials} trials");
+        assert_eq!(best, vec![vec![d(40), d(1_000_000)], vec![d(1), d(1)]]);
+    }
+
+    #[test]
+    fn shrink_schedules_ignores_stale_carried_horizon_after_step_shortens_and_truncates() {
+        let d = index_deviation;
+        let empty_step = || {
+            crate::tape::StepFrame::new(
+                crate::tape::StepPhase::Fuzz,
+                tear_pbt_core::ChoiceAtom::new(0, 1, 0),
+                tear_pbt_core::PlainTape::default(),
+                Vec::new(),
+            )
+        };
+        let mut s0 = empty_step();
+        s0.set_stream(crate::tape::HOST_STREAM, vec![d(2), d(5), d(500)]);
+        s0.set_stream(crate::tape::DB_STREAM, vec![d(1)]);
+        let tape = StatefulTape {
+            steps: vec![s0, empty_step(), empty_step()],
+            ..StatefulTape::default()
+        };
+        let origin = tear_pbt_core::FailureOrigin::plain_assertion();
+        let mut probed_past_cap = false;
+        let (best, (), trials) = ready(shrink_schedules(
+            tape,
+            (),
+            &origin,
+            1000,
+            async |cand: &StatefulTape| {
+                let host = cand.steps[0].stream(crate::tape::HOST_STREAM);
+                let db = cand.steps[0].stream(crate::tape::DB_STREAM);
+                if host.len() == 1 && host[0].at > MAX_SINGLE_POINTS {
+                    probed_past_cap = true;
+                }
+                // Pass 1 needs [2, 5, 500] while db == [1], so Phase 3 records (len=3, max_at=500).
+                // Once Phase 3 shifts db to [0], the tape truncates to 2 steps and 500 is no longer
+                // needed; dropping 500 in Pass 2's Phase 1 truncates again to 1 step before Phase 3.
+                let ok = (db == [d(1)] && host == [d(2), d(5), d(500)])
+                    || (db == [d(0)] && (host == [d(2), d(5), d(500)] || host == [d(2), d(5)]));
+                if !ok {
+                    return tear_pbt_core::shrink::CandidateOutcome::NonFailing {
+                        effective_tape: cand.clone(),
+                    };
+                }
+                let mut effective_tape = cand.clone();
+                if db == [d(0)] && host == [d(2), d(5)] && effective_tape.steps.len() > 1 {
+                    effective_tape.steps.truncate(1);
+                } else if db == [d(0)] && effective_tape.steps.len() > 2 {
+                    effective_tape.steps.truncate(2);
+                }
+                tear_pbt_core::shrink::CandidateOutcome::Failed {
+                    origin: origin.clone(),
+                    effective_tape,
+                    value: (),
+                }
+            },
+        ));
+        assert_eq!(best.steps.len(), 1);
+        assert_eq!(best.steps[0].stream(crate::tape::HOST_STREAM), [d(2), d(5)]);
+        assert_eq!(best.steps[0].stream(crate::tape::DB_STREAM), [d(0)]);
+        assert!(
+            !probed_past_cap,
+            "Phase 4 must not probe past 128 once [2, 5, 500] shortened to [2, 5]"
+        );
+        assert!(trials < 1000, "spent {trials} trials");
     }
 
     #[test]

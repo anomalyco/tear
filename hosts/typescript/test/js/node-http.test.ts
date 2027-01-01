@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runInNewContext } from "node:vm";
 import { js, rawNet } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import { raw, type SystemRequest } from "../../src/system/index.ts";
@@ -17,6 +18,12 @@ afterEach(async () => {
   open = [];
 });
 const track = (h: ReturnType<typeof drive>) => (open.push(h), h);
+
+/** Buffers of "ab", made here because tear refuses `node:vm` inside a trial. */
+const foreign: Uint8Array = runInNewContext("Uint8Array.of(97, 98)");
+const shared = new SharedArrayBuffer(2);
+new Uint8Array(shared).set([97, 98]);
+const BUFFERS = [foreign, foreign.buffer, shared, new DataView(foreign.buffer), Object.setPrototypeOf(Uint8Array.of(97, 98).buffer, null)];
 
 describe("node:http clients through the switch", () => {
   function client() {
@@ -38,12 +45,28 @@ describe("node:http clients through the switch", () => {
               req.write('{"a":');
               req.end("1}");
             }
+            if (a.kind === "buffers") {
+              const req = http.request("http://server.tear.test/items", { method: "POST" });
+              for (const chunk of BUFFERS) {
+                try {
+                  req.write(chunk as never);
+                } catch (e) {
+                  log.push((e as { code?: unknown }).code);
+                }
+              }
+              req.end(Uint8Array.of(97, 98));
+            }
             if (a.kind === "get") {
               http.get({ hostname: "server.tear.test", path: "/events" }, (res) => {
                 res.setEncoding("utf8");
                 res.on("data", (c: string) => log.push(["chunk", c]));
                 res.on("end", () => log.push(["end"]));
               });
+            }
+            if (a.kind === "options") {
+              http.get({ host: "::1", path: "/a", method: "DELETE" });
+              http.get({ host: "server.tear.test", defaultPort: 8081 });
+              http.get("http://server.tear.test:8081/b", Object.assign(() => {}, { method: "PUT", hostname: "other.test" }));
             }
             if (a.kind === "abort") {
               const req = http.request("http://server.tear.test/slow", { method: "GET" });
@@ -83,6 +106,15 @@ describe("node:http clients through the switch", () => {
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["response", 201, "application/json", '{"ok":true}']]);
   });
 
+  test("a buffer or view that's no Uint8Array is refused, and another realm's Uint8Array before Bun 1.5.0, as on real Bun", async () => {
+    const h = client();
+    ok(await h.open());
+    const r = ok(await h.act({ kind: "buffers" }));
+    const old = Bun.semver.satisfies(Bun.version, "<1.5.0");
+    expect(r.result).toEqual((old ? BUFFERS : BUFFERS.slice(1)).map(() => "ERR_INVALID_ARG_TYPE"));
+    expect(json(r.out)).toMatchObject([{ kind: "request", body: { text: old ? "ab" : "abab" } }]);
+  });
+
   test("http.get streams a chunked (SSE) response chunk by chunk", async () => {
     const h = client();
     ok(await h.open());
@@ -92,6 +124,16 @@ describe("node:http clients through the switch", () => {
     ok(await h.deliver(msg.chunk("client/0", "server", "client", "data: 2\n\n")));
     ok(await h.deliver(msg.end("client/0", "server", "client")));
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["chunk", "data: 1\n\n"], ["chunk", "data: 2\n\n"], ["end"]]);
+  });
+
+  test("http.get takes an IPv6 host, a method and a default port, but no options from its callback", async () => {
+    const h = client();
+    ok(await h.open({ urls: { server: "http://server.tear.test:8081", v6: "http://[::1]" } }));
+    expect(json(ok(await h.act({ kind: "options" })).out)).toMatchObject([
+      { to: "v6", method: "DELETE", url: "http://[::1]/a", headers: {} },
+      { to: "server", method: "GET", url: "http://server.tear.test:8081/", headers: {} },
+      { to: "server", method: "GET", url: "http://server.tear.test:8081/b", headers: {} },
+    ]);
   });
 
   test("destroying a request resets its connection", async () => {
@@ -258,7 +300,7 @@ describe("XMLHttpRequest through the switch", () => {
   });
 });
 
-type Mode = "buffered" | "sse" | "twice" | "destroy" | "throw" | "end-throw" | "hang";
+type Mode = "buffered" | "buffers" | "sse" | "twice" | "destroy" | "throw" | "end-throw" | "hang";
 
 /** A plain node:http server: buffered JSON, an SSE stream, and the planted adapter-check bugs. */
 function nodeServer(opts: { checks?: false } = {}) {
@@ -277,6 +319,11 @@ function nodeServer(opts: { checks?: false } = {}) {
             res.setHeader("content-type", "application/json");
             res.end(JSON.stringify({ method: req.method, got: Buffer.concat(parts).toString(), host: req.headers.host ?? null }));
           });
+          return;
+        }
+        if (mode === "buffers") {
+          for (const chunk of BUFFERS) res.write(chunk as never);
+          res.end();
           return;
         }
         if (mode === "sse") {
@@ -319,12 +366,36 @@ function nodeServer(opts: { checks?: false } = {}) {
 }
 
 describe("node:http servers, captured", () => {
+  test("a response takes every kind of buffer, as on real Bun", async () => {
+    const h = nodeServer();
+    ok(await h.open());
+    const r = ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/buffers")));
+    expect(json(r.out)).toMatchObject([{ kind: "response", body: { text: "ab".repeat(BUFFERS.length) } }]);
+  });
+
   test("listen binds no port; a delivered request reaches the handler and its buffered response goes back whole", async () => {
     const h = nodeServer();
     ok(await h.open());
     expect(ok(await h.act({ kind: "port" })).result).toBe("8080");
     expect(await rawNet.fetch("http://127.0.0.1:8080/").then(() => "bound", () => "refused")).toBe("refused");
     const r = ok(await h.deliver(msg.request("client/0", "client", "server", "POST", "http://server.tear.test/buffered", "payload", { host: "server.tear.test" })));
+    expect(json(r.out)).toEqual([
+      {
+        conn: "client/0",
+        from: "server",
+        to: "client",
+        kind: "response",
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: { text: JSON.stringify({ method: "POST", got: "payload", host: "server.tear.test" }) },
+      },
+    ]);
+  });
+
+  test("a delivered request without a host header sees the URL's host in the handler", async () => {
+    const h = nodeServer();
+    ok(await h.open());
+    const r = ok(await h.deliver(msg.request("client/0", "client", "server", "POST", "http://server.tear.test/buffered", "payload")));
     expect(json(r.out)).toEqual([
       {
         conn: "client/0",
@@ -611,7 +682,7 @@ async function runScenarios(engine: "bun" | "node", names: readonly string[]) {
   }
 }
 
-describe.each(["bun", "node"] as const)("node:http client timeouts, aborts and errors on %s", (engine) => {
+describe.each(["bun", "node"] as const)("node:http client options, timeouts, aborts and errors on %s", (engine) => {
   let expected: Record<string, ScenarioResult>;
   let run: Awaited<ReturnType<typeof runScenarios>>;
   // The expected order comes from running the same scenarios on real Node, now.

@@ -360,8 +360,8 @@ The assertion calls fail a step. They all throw a `TestFailure`, and the host se
 
 | Call | Fails when |
 |---|---|
-| `expect(actual, name).toEqual(expected)` | The values differ deeply: object keys and array order both matter. |
-| `expect(actual, name).toMatch(pattern)` | `actual` doesn't contain `pattern`: every field the pattern names must match; fields it doesn't name are ignored. Pattern arrays must have the same length. |
+| `expect(actual, name).toEqual(expected)` | The values differ deeply: object keys and array order both matter. `Map`, `Set`, `Date`, `RegExp`, `Error`, `URL`, `URLSearchParams`, `Headers`, `FormData` and `ArrayBuffer` values are compared by content, a `Map` or `Set` in any order. A `Blob` or `File`, alone or in a `FormData`, is compared by its size, type and name, not its bytes. |
+| `expect(actual, name).toMatch(pattern)` | `actual` doesn't contain `pattern`: every field the pattern names must match; fields it doesn't name are ignored. Pattern arrays must have the same length. A `Map`, `Set`, `Error` or other built-in in the pattern must match exactly, so an error with an extra `code` doesn't. |
 | `assert(cond, name, message?)` | `cond` is falsy. |
 | `fail(name, message?)` | Always. |
 | `knownBug(name)` | Never directly: it marks a known bug. See below. |

@@ -88,11 +88,11 @@
   .dim { color: var(--ink-3); }
   ::selection { background: var(--ink); color: var(--canvas); }
   button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent; }
-  button:focus-visible, summary:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 2px; border-radius: 6px; }
+  button:focus-visible, summary:focus-visible, .fail-card pre:focus-visible { outline: 2px solid var(--ink-2); outline-offset: 2px; border-radius: 6px; }
   svg { display: block; }
   .ico { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
   .nt, .nt * { transition: none !important; animation: none !important; }
-  .detail, .statebody, .seqscroll, pre.json { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+  .detail, .statebody, .seqscroll, pre.json, .fail-card pre { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
   .grow, .spacer { flex: 1 1 0; min-width: 0; }
 
   /* controls */
@@ -342,7 +342,7 @@
   .fail-card { border-radius: 8px; padding: 10px 12px 12px; background: var(--fail-tint); display: flex; flex-direction: column; gap: 6px; }
   .fail-card h3 { margin: 0; font-size: 13px; font-weight: 600; color: var(--fail); }
   .fail-card p { margin: 0; color: var(--ink-2); font-size: 12px; overflow-wrap: anywhere; }
-  .fail-card pre { margin: 0; color: var(--ink-3); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .fail-card pre { margin: 0; color: var(--ink-3); font-size: 12px; line-height: 1.6; overflow: auto; max-height: 360px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .fail-card .diffs { margin-top: 2px; font-size: 12px; line-height: 20px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 12px; }
   .fail-card .diffs span:nth-child(odd) { color: var(--ink-3); }
   .fail-card .diffs span:nth-child(even) { color: var(--ink); overflow-wrap: anywhere; }
@@ -1074,7 +1074,28 @@ function failureView(f, m) {
     if (expected !== undefined && k.observed !== undefined) rows.push(["expected", JSON.stringify(expected)], ["observed", JSON.stringify(k.observed)]);
   }
   if (m && m.verdict === "pass" && m.status === "fail") lines.push("The recorded trial passed; the run failed as a batch.");
-  const stack = typeof k.stack === "string" ? k.stack.split("\n").map((l) => l.trim()).filter(Boolean).join("\n") : "";
+  const stackLines = typeof k.stack === "string" ? k.stack.split(/[\r\n]/).map((l) => l.trim()).filter(Boolean) : [];
+  const message = typeof k.message === "string" && k.message ? k.message : k.error;
+  const messageLines = typeof message === "string" ? message.split(/[\r\n]/).map((l) => l.trim()).filter(Boolean) : [];
+  // Match the CLI's ends_with_header rule: a host prefix can precede the first message line,
+  // but a distinct error type and all stack frames must remain visible.
+  const endsWithHeader = (said, header) => {
+    if (said === header || said.endsWith(": " + header)) return true;
+    if (!header.startsWith("Error: ")) return false;
+    const rest = header.slice("Error: ".length);
+    if (said === rest) return true;
+    if (!said.endsWith(": " + rest)) return false;
+    const before = said.slice(0, -(rest.length + 2));
+    return !before.split(": ").pop().endsWith("Error");
+  };
+  let repeated = 0;
+  for (const messageLine of messageLines) {
+    const header = stackLines[repeated];
+    if (!header || header.startsWith("at ")) break;
+    if (repeated === 0 ? !endsWithHeader(messageLine, header) : header !== messageLine) break;
+    repeated++;
+  }
+  const stack = stackLines.slice(repeated).join("\n");
   return { title, lines, stack, rows };
 }
 
@@ -1413,7 +1434,7 @@ function failCard(m) {
   const f = failureView(m.failure, m);
   let html = "<div class='fail-card'><h3>" + esc(f.title) + "</h3>";
   html += f.lines.map((l) => "<p>" + esc(l) + "</p>").join("");
-  if (f.stack) html += "<pre>" + esc(f.stack) + "</pre>";
+  if (f.stack) html += "<pre tabindex='0' role='region' aria-label='Stack trace'>" + esc(f.stack) + "</pre>";
   if (f.rows.length) html += "<div class='diffs'>" + f.rows.map(([a, b]) => "<span>" + esc(a) + "</span><span>" + esc(b) + "</span>").join("") + "</div>";
   return html + "</div>";
 }

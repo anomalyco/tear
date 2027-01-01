@@ -11,6 +11,7 @@
  * connection when the turn ends ({@link flush}). An open stream with nothing enqueued never
  * blocks quiet.
  */
+import { types } from "node:util";
 import { SystemFailure } from "../../system/contract.ts";
 import { headerMapOf, webHeaders } from "../../system/headers.ts";
 import { trackLocalIo } from "../../system/hooks.ts";
@@ -41,7 +42,7 @@ function chunkBytes(chunk: unknown): Uint8Array {
   if (typeof chunk === "string") return new TextEncoder().encode(chunk);
   if (chunk instanceof Uint8Array) return chunk;
   if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+  if (types.isAnyArrayBuffer(chunk)) return new Uint8Array(chunk);
   throw new TypeError(`a response body's chunk is neither bytes nor text: ${String(chunk)}`);
 }
 

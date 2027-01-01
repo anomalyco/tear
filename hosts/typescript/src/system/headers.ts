@@ -16,11 +16,25 @@ export function headerMapOf(h: Headers): HeaderMap {
   return out;
 }
 
+/** The headers that make a request a WebSocket handshake: the receiver writes them itself. */
+const HANDSHAKE = new Set(["upgrade", "connection", ...["key", "version", "extensions", "protocol", "accept"].map((k) => `sec-websocket-${k}`)]);
+
+/** A WebSocket handshake's own headers (`authorization`, `cookie`), as a `ws-open` carries them. */
+export function handshakeHeaders(h: Headers): { headers?: HeaderMap } {
+  const own = Object.entries(headerMapOf(h)).filter(([k]) => !HANDSHAKE.has(k));
+  return own.length === 0 ? {} : { headers: Object.fromEntries(own) };
+}
+
 /** A message's header map as web `Headers`, every value appended in order. */
 export function webHeaders(m: HeaderMap): Headers {
   const out = new Headers();
   for (const [k, v] of Object.entries(m)) for (const one of headerValues(v)) out.append(k, one);
   return out;
+}
+
+/** The subprotocols a `sec-websocket-protocol` header's value lists. */
+export function protocolsOf(value: string | null | undefined): string[] {
+  return (value ?? "").split(",").map((p) => p.trim()).filter((p) => p !== "");
 }
 
 /** A header's values, in order. */

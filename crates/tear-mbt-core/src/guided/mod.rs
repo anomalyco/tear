@@ -168,6 +168,7 @@ fn empty_report(test_id: String) -> GuidedReport {
         failed_runs: 0,
         occurrences: Vec::new(),
         stopped_early: false,
+        stopped_on_failure: false,
         labels: Vec::new(),
         labels_dropped: 0,
         labels_dropped_at_least: false,
@@ -420,7 +421,16 @@ pub(crate) async fn guided_run(port: &mut Port, cfg: &GuidedConfig<'_>) -> Guide
         }
     }
 
-    let coverage = tracker.finalize(&aggregate);
+    let stopped_on_failure = !cfg.keep_going
+        && !report.failures.is_empty()
+        && report.runs_executed > 0
+        && report.runs_executed < runs_target;
+    report.stopped_on_failure = stopped_on_failure;
+    let coverage = if stopped_on_failure {
+        tracker.finalize_skipped(&aggregate)
+    } else {
+        tracker.finalize(&aggregate)
+    };
     report.labels = aggregate.summaries();
     report.labels_dropped = aggregate.labels_dropped();
     report.labels_dropped_at_least = aggregate.labels_dropped_at_least();

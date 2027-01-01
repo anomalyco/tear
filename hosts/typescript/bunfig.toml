@@ -1,0 +1,5 @@
+# Load the tests as tear loads a host process. Before Bun 1.5.0, a built-in's named exports are bound
+# when any file first imports it, so without this, one test file's `node:crypto` import leaves later
+# files' named imports unwrapped.
+[test]
+preload = ["./src/system/preload.ts", "./src/js/index.ts"]

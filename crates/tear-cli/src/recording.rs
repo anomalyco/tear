@@ -906,6 +906,7 @@ mod tests {
             failed_runs: 0,
             occurrences: Vec::new(),
             stopped_early: false,
+            stopped_on_failure: false,
             labels: Vec::new(),
             labels_dropped: 0,
             labels_dropped_at_least: false,

@@ -51,6 +51,11 @@ describe("the API", () => {
     expect(await kv.getWithMetadata("zz")).toEqual({ value: null, metadata: null, cacheStatus: null });
     expect(await kv.get("b", "json")).toEqual({ x: 2 });
     expect(new Uint8Array((await kv.get("c", "arrayBuffer")) as ArrayBuffer)).toEqual(new Uint8Array([1, 2]));
+    // workerd takes shared memory too.
+    const shared = new SharedArrayBuffer(2);
+    new Uint8Array(shared).set([3, 4]);
+    await kv.put("c", shared as unknown as ArrayBuffer);
+    expect(new Uint8Array((await kv.get("c", "arrayBuffer")) as ArrayBuffer)).toEqual(new Uint8Array([3, 4]));
     expect(await kv.list()).toEqual({ keys: [{ name: "a", metadata: { m: 1 } }, { name: "b" }, { name: "c" }], list_complete: true, cacheStatus: null });
     const page = await kv.list({ limit: 2 });
     expect(page).toEqual({ keys: [{ name: "a", metadata: { m: 1 } }, { name: "b" }], list_complete: false, cursor: "Yg==", cacheStatus: null });

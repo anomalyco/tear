@@ -16,7 +16,8 @@
 //! passed it the descriptors, and that channel has no hello.)
 
 use super::{
-    format_timeout, spawn_frame_reader, HostLink, ReaderMsg, Standins, DEFAULT_CALL_TIMEOUT,
+    format_timeout, format_write_timeout, is_valid_close_reply, spawn_frame_reader, HostLink,
+    ReaderMsg, Standins, CLOSE_GRACE_TIMEOUT, DEFAULT_CALL_TIMEOUT, MAX_CALL_TIMEOUT,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -105,10 +106,10 @@ pub fn parse_listen_target(raw: &str) -> Result<ListenTarget, String> {
             "--listen {raw}: tcp:// needs an address like 127.0.0.1:0"
         ));
     }
-    // A value with a path separator (or a leading `.`/`~`) names a socket path, never a
-    // `HOST:PORT`: `/tmp/tear:1` is a file called `tear:1` in /tmp, not a TCP listener on a
-    // host called `/tmp/tear`. Only a value with no path in it can be an address.
-    let pathish = rest.contains('/') || rest.starts_with('~') || rest.starts_with('.');
+    // A value with a path separator (`/` or `\`), a leading `.`/`~`, or a Windows drive prefix
+    // (like `D:`) names a socket path, never `HOST:PORT`, unless prefixed with `tcp://`:
+    // `/tmp/tear:1` and `D:\tmp\tear:1` are paths, not TCP listeners.
+    let pathish = !tcp_prefixed && names_a_path(rest);
     if !pathish {
         if let Ok(addr) = rest.parse::<SocketAddr>() {
             if !addr.ip().is_loopback() {
@@ -151,6 +152,17 @@ pub fn parse_listen_target(raw: &str) -> Result<ListenTarget, String> {
              like 127.0.0.1:0 (or tcp://127.0.0.1:PORT)"
         ))
     }
+}
+
+/// Whether the value names a socket path rather than an address.
+fn names_a_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    text.contains('/')
+        || text.contains('\\')
+        || text.starts_with('~')
+        || text.starts_with('.')
+        || drive_prefix
 }
 
 fn loopback_only(what: &str) -> String {
@@ -298,6 +310,8 @@ impl TimedRead for Stream {
 struct Connection {
     name: String,
     stream: Stream,
+    /// The write timeout `stream` has now.
+    write_timeout: Option<Duration>,
     rx: Receiver<ReaderMsg>,
     in_flight: Arc<AtomicUsize>,
 }
@@ -317,8 +331,7 @@ pub struct SocketLink {
     token: String,
     accept_timeout: Duration,
     /// How long a write to the connected host may block before it counts as a hang-up.
-    /// Refreshed by each trial's open.
-    call_timeout: Duration,
+    write_timeout: Duration,
     conn: Option<Connection>,
     /// Whether the connected host has answered an open since it dialed in.
     opened: bool,
@@ -339,7 +352,7 @@ impl SocketLink {
             expect: None,
             token,
             accept_timeout: Duration::from_secs(30),
-            call_timeout: DEFAULT_CALL_TIMEOUT,
+            write_timeout: DEFAULT_CALL_TIMEOUT,
             conn: None,
             opened: false,
             accepted: 0,
@@ -553,11 +566,6 @@ impl SocketLink {
             }
         }
         stream.set_read_timeout(None).map_err(|e| e.to_string())?;
-        // A host that stops reading must not wedge the run: a write that can't finish in a
-        // call's time is a hang-up, the same as one refused.
-        stream
-            .set_write_timeout(Some(self.call_timeout))
-            .map_err(|e| e.to_string())?;
         if !reader.buffer().is_empty() {
             return Err("frames sent before the hello was answered".to_owned());
         }
@@ -567,6 +575,7 @@ impl SocketLink {
         Ok(Connection {
             name: hello.name,
             stream,
+            write_timeout: None,
             rx,
             in_flight,
         })
@@ -584,6 +593,46 @@ impl SocketLink {
         self.conn
             .as_ref()
             .map_or_else(|| "host".to_owned(), |c| format!("host {:?}", c.name))
+    }
+
+    fn graceful_close_on_timeout(&mut self, close_id: u64, close_frame: &[u8], grace: Duration) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        let deadline = Instant::now() + grace;
+        if conn.stream.set_write_timeout(Some(grace)).is_err() {
+            return;
+        }
+        conn.write_timeout = Some(grace);
+        if conn
+            .stream
+            .write_all(close_frame)
+            .and_then(|()| conn.stream.flush())
+            .is_err()
+        {
+            return;
+        }
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            if rem.is_zero() {
+                break;
+            }
+            match conn.rx.recv_timeout(rem) {
+                Ok(ReaderMsg::Frame(line)) => {
+                    if is_valid_close_reply(&line, close_id, self.limits) {
+                        break;
+                    }
+                }
+                Ok(
+                    ReaderMsg::Closed
+                    | ReaderMsg::TooLarge(_)
+                    | ReaderMsg::ProtocolError(_)
+                    | ReaderMsg::IoError(_),
+                )
+                | Err(RecvTimeoutError::Disconnected | RecvTimeoutError::Timeout) => {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -646,7 +695,18 @@ impl HostLink for SocketLink {
 
     fn send(&mut self, frame: &[u8]) -> Result<(), String> {
         let name = self.name();
+        let timeout = self.write_timeout;
         let conn = self.conn.as_mut().ok_or("no host is connected")?;
+        // A host that stops reading must not wedge the run: install the request's write timeout
+        // before writing, and retire the connection rather than falling through to an unbounded
+        // write if the socket refuses it (including macOS EINVAL after the peer hung up).
+        if conn.write_timeout != Some(timeout) {
+            if let Err(e) = conn.stream.set_write_timeout(Some(timeout)) {
+                self.hang_up();
+                return Err(format!("{name} hung up: {e}"));
+            }
+            conn.write_timeout = Some(timeout);
+        }
         if let Err(e) = conn
             .stream
             .write_all(frame)
@@ -656,12 +716,11 @@ impl HostLink for SocketLink {
                 e.kind(),
                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
             );
-            let timeout = self.call_timeout;
             self.hang_up();
             return Err(if timed_out {
                 format!(
-                    "{name} hung up: no write for {:.1}s (it stopped reading)",
-                    timeout.as_secs_f64()
+                    "{name} hung up: no write for {} (it stopped reading)",
+                    format_write_timeout(timeout)
                 )
             } else {
                 format!("{name} hung up: {e}")
@@ -670,12 +729,25 @@ impl HostLink for SocketLink {
         Ok(())
     }
 
+    fn set_write_timeout(&mut self, timeout: Duration) {
+        // A socket has no zero timeout.
+        self.write_timeout = timeout.clamp(Duration::from_millis(1), MAX_CALL_TIMEOUT);
+    }
+
     /// A round's frames in one write, so they reach the host together.
     fn send_round(&mut self, frames: Vec<Vec<u8>>) -> Result<(), String> {
         self.send(&frames.concat())
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.recv_with_timeout_close(timeout, None)
+    }
+
+    fn recv_with_timeout_close(
+        &mut self,
+        timeout: Duration,
+        close: Option<(u64, &[u8])>,
+    ) -> Result<Vec<u8>, String> {
         let name = self.name();
         let conn = self.conn.as_ref().ok_or("no host is connected")?;
         match conn.rx.recv_timeout(timeout) {
@@ -701,6 +773,9 @@ impl HostLink for SocketLink {
                 Err(format!("{name} connection error: {err}"))
             }
             Err(RecvTimeoutError::Timeout) => {
+                if let Some((close_id, close_frame)) = close {
+                    self.graceful_close_on_timeout(close_id, close_frame, CLOSE_GRACE_TIMEOUT);
+                }
                 self.hang_up();
                 Err(format_timeout(timeout))
             }
@@ -726,12 +801,7 @@ impl HostLink for SocketLink {
     }
 
     fn opened(&mut self, call_timeout: Duration) -> Result<(), String> {
-        self.call_timeout = call_timeout;
-        if let Some(conn) = self.conn.as_ref() {
-            conn.stream
-                .set_write_timeout(Some(call_timeout))
-                .map_err(|e| e.to_string())?;
-        }
+        self.set_write_timeout(call_timeout);
         self.opened = true;
         Ok(())
     }
@@ -772,9 +842,7 @@ impl HostLink for SocketLink {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
-    #[cfg(unix)]
     use tear_protocol::{encode_hello, Hello};
 
     /// A host that dialed in for describe: the open that reuses its connection is still its
@@ -881,6 +949,7 @@ mod tests {
         shutdown(&host);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_send_to_a_unix_host_that_stopped_reading_times_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -898,6 +967,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn names_a_path_matches_host_helpers() {
+        for path in [
+            "/tmp/tear:1",
+            "./a:1",
+            "../a:1",
+            ".tear:1",
+            "~/tear:1",
+            r"D:\tmp\tear:1",
+            r"C:\Users\me\a:1234",
+            r"dir\tear:1",
+            "D:tear:1",
+            "D:1234",
+            "D:99999",
+            "d:1234",
+            "a:1234",
+        ] {
+            assert!(names_a_path(path), "{path}");
+        }
+        for addr in [
+            "127.0.0.1:9000",
+            "[::1]:9000",
+            "localhost:9000",
+            "192.168.1.1:1",
+            "\u{00e9}:1234",
+        ] {
+            assert!(!names_a_path(addr), "{addr}");
+        }
+    }
+
     /// The same over TCP: a phone that stops reading must not wedge the run either.
     #[test]
     fn a_send_to_a_tcp_host_that_stopped_reading_times_out() {
@@ -912,5 +1011,53 @@ mod tests {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             },
         );
+    }
+
+    /// A write timeout out of range is brought into it before it is used, so the error names the
+    /// timeout the socket had.
+    #[test]
+    fn a_write_timeout_out_of_range_is_clamped_in_the_error_too() {
+        for (asked, used, expected_text) in [
+            (Duration::MAX, MAX_CALL_TIMEOUT, "no write for 86400.0s"),
+            (
+                Duration::ZERO,
+                Duration::from_millis(1),
+                "no write for 0.001s",
+            ),
+            (
+                Duration::from_nanos(1),
+                Duration::from_millis(1),
+                "no write for 0.001s",
+            ),
+        ] {
+            let mut link = SocketLink::listen_addr("127.0.0.1:0".parse().unwrap())
+                .unwrap()
+                .accept_timeout(Duration::from_secs(5));
+            let mut host = TcpStream::connect(link.local_addr().unwrap()).expect("dials");
+            host.write_all(&encode_hello(&Hello::host("main").with_token(link.token())))
+                .expect("says hello");
+            link.start(0, None).expect("takes the host");
+            link.opened(asked).expect("any timeout is taken");
+            link.send(b"\n").expect("the socket has room");
+            let conn = link.conn.as_ref().expect("a host is connected");
+            assert_eq!(conn.write_timeout, Some(used), "the socket took it");
+            // Shorten it on the socket alone, so the test doesn't wait a day.
+            conn.stream
+                .set_write_timeout(Some(Duration::from_millis(20)))
+                .expect("the socket is open");
+            // The host never reads. It hangs up in the end, so a write that does wait fails.
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(5));
+                drop(host);
+            });
+            let frame = vec![b'x'; 256 * 1024];
+            let problem = (0..256)
+                .find_map(|_| link.send(&frame).err())
+                .expect("the socket fills up");
+            assert!(
+                problem.contains(expected_text),
+                "asked for {asked:?}, expected {expected_text:?}: {problem}"
+            );
+        }
     }
 }

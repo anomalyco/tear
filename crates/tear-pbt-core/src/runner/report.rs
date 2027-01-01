@@ -8,6 +8,65 @@ use crate::stats::{HealthCheck, StatsCollector};
 /// Default `PBT_MAX_VALUE_CHARS` limit for one printed counterexample value (§12.2).
 pub const DEFAULT_MAX_VALUE_CHARS: usize = 10_000;
 
+/// Shell syntax used for copy-pasteable replay commands in failure reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayShell {
+    /// POSIX sh / bash / zsh (`VAR=val cmd`).
+    Posix,
+    /// Windows PowerShell / pwsh (`$env:VAR='val'; cmd`).
+    PowerShell,
+}
+
+impl ReplayShell {
+    /// Shell syntax for the current target OS (`PowerShell` on Windows, `Posix` elsewhere).
+    const fn host() -> Self {
+        if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+/// Wraps `value` in a PowerShell single-quoted string literal, doubling every character
+/// PowerShell treats as a single-quote delimiter: ASCII `'` and Unicode `U+2018`–`U+201B`.
+fn quote_powershell_single(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
+}
+
+/// Formats the copy-pasteable replay line (`Replay natively:` or `Replay seed:`) for `shell`.
+fn format_replay_line(
+    shell: ReplayShell,
+    token: Option<&str>,
+    master_seed: u64,
+    fw_cmd: &str,
+) -> String {
+    match (shell, token) {
+        (ReplayShell::Posix, Some(tok)) => {
+            format!("  Replay natively:   PBT_REPLAY={tok} {fw_cmd}")
+        }
+        (ReplayShell::Posix, None) => {
+            format!("  Replay seed:       PBT_SEED={master_seed} {fw_cmd}")
+        }
+        (ReplayShell::PowerShell, Some(tok)) => format!(
+            "  Replay natively:   $env:PBT_REPLAY={}; {fw_cmd}",
+            quote_powershell_single(tok)
+        ),
+        (ReplayShell::PowerShell, None) => {
+            format!("  Replay seed:       $env:PBT_SEED='{master_seed}'; {fw_cmd}")
+        }
+    }
+}
+
 /// Parses `PBT_MAX_VALUE_CHARS` (§12.1): a non-negative decimal integer, where `0` means no limit.
 /// Returns `Ok(None)` when the value is blank.
 pub fn parse_max_value_chars(raw: &str) -> Result<Option<usize>, String> {
@@ -81,8 +140,14 @@ pub struct FailureReport {
 }
 
 impl FailureReport {
-    /// Formats the canonical UTF-8 failure diagnostic (§12.2).
+    /// Formats the canonical UTF-8 failure diagnostic (§12.2) for the current host shell.
     pub fn format_canonical(&self) -> String {
+        self.format_canonical_for(ReplayShell::host())
+    }
+
+    /// Formats the canonical UTF-8 failure diagnostic (§12.2) using `shell` syntax for the
+    /// copy-paste replay line.
+    fn format_canonical_for(&self, shell: ReplayShell) -> String {
         let mut out = String::new();
         let limit = self.max_value_chars;
 
@@ -169,15 +234,11 @@ impl FailureReport {
             .replay_cmd
             .clone()
             .unwrap_or_else(|| format!("cargo test {}", self.test_id));
-        if let Some(tok) = &self.token {
-            let _ = writeln!(&mut out, "  Replay natively:   PBT_REPLAY={tok} {fw_cmd}");
-        } else {
-            let _ = writeln!(
-                &mut out,
-                "  Replay seed:       PBT_SEED={} {fw_cmd}",
-                self.master_seed
-            );
-        }
+        let _ = writeln!(
+            &mut out,
+            "{}",
+            format_replay_line(shell, self.token.as_deref(), self.master_seed, &fw_cmd)
+        );
 
         out
     }
@@ -202,3 +263,126 @@ impl fmt::Display for FailureReport {
 }
 
 impl std::error::Error for FailureReport {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_report(token: Option<&str>, replay_cmd: Option<&str>) -> FailureReport {
+        FailureReport {
+            test_id: "suite::my_prop".to_owned(),
+            property_id: "default".to_owned(),
+            title: String::new(),
+            outcome_label: "AssertionFailed".to_owned(),
+            health_check: None,
+            message: "planted bug".to_owned(),
+            master_seed: 42,
+            initial_atoms: 3,
+            minimal_atoms: 1,
+            shrink_trials: 4,
+            shrink_elapsed_secs: 0.01,
+            minimal_counterexample: Some("10".to_owned()),
+            token: token.map(str::to_owned),
+            secondary_failures: Vec::new(),
+            saved_to: None,
+            max_value_chars: DEFAULT_MAX_VALUE_CHARS,
+            stats_table: None,
+            replay_cmd: replay_cmd.map(str::to_owned),
+            property_report: None,
+        }
+    }
+
+    #[test]
+    fn replay_line_formats_posix_byte_for_byte() {
+        assert_eq!(
+            format_replay_line(
+                ReplayShell::Posix,
+                Some("tpbt2_abc_123-XYZ"),
+                42,
+                "cargo test -p my-pkg --test it suite::my_prop -- --exact",
+            ),
+            "  Replay natively:   PBT_REPLAY=tpbt2_abc_123-XYZ cargo test -p my-pkg --test it suite::my_prop -- --exact"
+        );
+        assert_eq!(
+            format_replay_line(
+                ReplayShell::Posix,
+                None,
+                99,
+                "cargo test -p my-pkg --lib suite::my_prop -- --exact",
+            ),
+            "  Replay seed:       PBT_SEED=99 cargo test -p my-pkg --lib suite::my_prop -- --exact"
+        );
+    }
+
+    #[test]
+    fn replay_line_formats_powershell_and_escapes_single_quotes() {
+        assert_eq!(
+            format_replay_line(
+                ReplayShell::PowerShell,
+                Some("tpbt2_abc_123-XYZ"),
+                42,
+                "cargo test -p my-pkg --test it suite::my_prop -- --exact",
+            ),
+            "  Replay natively:   $env:PBT_REPLAY='tpbt2_abc_123-XYZ'; cargo test -p my-pkg --test it suite::my_prop -- --exact"
+        );
+        assert_eq!(
+            format_replay_line(
+                ReplayShell::PowerShell,
+                Some("tok'with'quotes"),
+                42,
+                r"& 'C:\Program Files\O''Brien\test.exe' --exact",
+            ),
+            r"  Replay natively:   $env:PBT_REPLAY='tok''with''quotes'; & 'C:\Program Files\O''Brien\test.exe' --exact"
+        );
+        // PowerShell also treats Unicode smart single quotes U+2018..=U+201B as delimiters.
+        assert_eq!(
+            format_replay_line(
+                ReplayShell::PowerShell,
+                Some("it\u{2019}s\u{2018}a\u{201A}b\u{201B}"),
+                42,
+                "cargo test foo -- --exact",
+            ),
+            "  Replay natively:   $env:PBT_REPLAY='it\u{2019}\u{2019}s\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'; cargo test foo -- --exact"
+        );
+        assert_eq!(
+            format_replay_line(
+                ReplayShell::PowerShell,
+                None,
+                99,
+                r"D:\Proj\target\debug\deps\app-1234.exe --exact",
+            ),
+            r"  Replay seed:       $env:PBT_SEED='99'; D:\Proj\target\debug\deps\app-1234.exe --exact"
+        );
+    }
+
+    #[test]
+    fn format_canonical_for_differs_only_on_the_replay_line() {
+        let with_tok = sample_report(
+            Some("tpbt2_tok"),
+            Some("cargo test -p pkg --test t suite::my_prop -- --exact"),
+        );
+        let posix = with_tok.format_canonical_for(ReplayShell::Posix);
+        let ps = with_tok.format_canonical_for(ReplayShell::PowerShell);
+        assert!(posix.ends_with(
+            "  Replay natively:   PBT_REPLAY=tpbt2_tok cargo test -p pkg --test t suite::my_prop -- --exact\n"
+        ));
+        assert!(ps.ends_with(
+            "  Replay natively:   $env:PBT_REPLAY='tpbt2_tok'; cargo test -p pkg --test t suite::my_prop -- --exact\n"
+        ));
+        let posix_prefix = posix.rsplit_once("  Replay natively:").unwrap().0;
+        let ps_prefix = ps.rsplit_once("  Replay natively:").unwrap().0;
+        assert_eq!(posix_prefix, ps_prefix);
+        assert_eq!(
+            with_tok.format_canonical(),
+            with_tok.format_canonical_for(ReplayShell::host())
+        );
+
+        let without_tok = sample_report(None, None);
+        assert!(without_tok
+            .format_canonical_for(ReplayShell::Posix)
+            .ends_with("  Replay seed:       PBT_SEED=42 cargo test suite::my_prop\n"));
+        assert!(without_tok
+            .format_canonical_for(ReplayShell::PowerShell)
+            .ends_with("  Replay seed:       $env:PBT_SEED='42'; cargo test suite::my_prop\n"));
+    }
+}

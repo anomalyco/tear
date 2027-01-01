@@ -39,9 +39,10 @@ use tear_mbt_core::system::EPOCH_NS;
 use tear_mbt_core::tape::HOST_NODE;
 use tear_mbt_core::test::ReplyPart;
 use tear_protocol::{
-    check_reply_labels, decode_choices_result, decode_describe_result, decode_reassembled_reply,
-    encode_request, frame_lines, ErrorKind, Event, FailureWire, FrameReassembler, Limits, OpenCall,
-    Reply as WireReply, ReplyError, ReplyOutcome, Request, StepSchedules, TestInfo, TurnBody,
+    check_reply_labels, decode_choices_result, decode_describe_result,
+    decode_reassembled_driver_reply, decode_reassembled_reply, encode_request, frame_lines,
+    ErrorKind, Event, FailureWire, FrameReassembler, Limits, OpenCall, Reply as WireReply,
+    ReplyError, ReplyOutcome, Request, StepSchedules, TestInfo, TurnBody,
 };
 
 thread_local! {
@@ -108,6 +109,30 @@ pub const DEFAULT_FIRST_OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 /// Maximum per-call host timeout (24 h) to prevent Instant arithmetic overflow.
 pub const MAX_CALL_TIMEOUT: Duration = Duration::from_secs(86_400);
 
+/// Grace period given to a timed-out host to handle `close` and clean up before it is killed.
+pub const CLOSE_GRACE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(serde::Deserialize)]
+struct ReplyId {
+    id: u64,
+}
+
+/// Checks whether `frame` is a valid protocol v4 host or driver reply carrying `close_id`.
+/// Fast-rejects frames for other request ids before validating the full reply shape, so a
+/// malformed same-id frame cannot end the grace period prematurely.
+pub(crate) fn is_valid_close_reply(frame: &[u8], close_id: u64, limits: Limits) -> bool {
+    if serde_json::from_slice::<ReplyId>(frame).ok().map(|r| r.id) != Some(close_id) {
+        return false;
+    }
+    decode_reassembled_reply(frame, limits).is_ok_and(|reply| reply.id == close_id)
+        || decode_reassembled_driver_reply(frame, limits).is_ok_and(|reply| reply.id == close_id)
+}
+
+/// Encodes a protocol v4 `close` request frame (identical on the wire for hosts and drivers).
+pub(crate) fn encode_close_frame(id: u64) -> Option<Vec<u8>> {
+    encode_request(id, &Request::Close).ok()
+}
+
 /// Resolves the default host call timeout from TEAR_CALL_TIMEOUT_MS (milliseconds, > 0),
 /// clamping huge values to MAX_CALL_TIMEOUT (24 h) and falling back to
 /// DEFAULT_CALL_TIMEOUT (10 s) when unset, empty, zero, or unparseable.
@@ -147,8 +172,22 @@ pub trait HostLink: Send {
     fn start(&mut self, seed: u64, bug: Option<&str>) -> Result<(), String>;
     /// Sends one request frame (a full line).
     fn send(&mut self, frame: &[u8]) -> Result<(), String>;
+    /// Sets how long each later send may block before it counts as a hang-up (at most
+    /// [`MAX_CALL_TIMEOUT`]). Called before each request, with the timeout its reply gets.
+    fn set_write_timeout(&mut self, _timeout: Duration) {}
     /// The next frame from the host, waiting up to timeout.
     fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, String>;
+    /// Like [`recv`](Self::recv), but on a timeout, if `close` is `Some((close_id, close_frame))`,
+    /// sends `close_frame` and waits up to [`CLOSE_GRACE_TIMEOUT`] for a reply with `close_id`
+    /// (or EOF) before terminating the host.
+    fn recv_with_timeout_close(
+        &mut self,
+        timeout: Duration,
+        close: Option<(u64, &[u8])>,
+    ) -> Result<Vec<u8>, String> {
+        let _ = close;
+        self.recv(timeout)
+    }
     /// Sends a round's frames; the replies are read with recv.
     fn send_round(&mut self, frames: Vec<Vec<u8>>) -> Result<(), String> {
         for f in frames {
@@ -310,6 +349,28 @@ pub(crate) fn format_timeout(d: Duration) -> String {
         format!("host timed out after {}s", d.as_secs())
     } else {
         format!("host timed out after {:.3}s", d.as_secs_f64())
+    }
+}
+
+/// Formats a write-stall timeout without rounding small positive durations down to `0.0s`.
+pub(crate) fn format_write_timeout(d: Duration) -> String {
+    if d.is_zero() || d >= Duration::from_millis(100) {
+        format!("{:.1}s", d.as_secs_f64())
+    } else if d >= Duration::from_millis(1) {
+        format!("{:.3}s", d.as_secs_f64())
+    } else if d.as_micros() > 0 {
+        format!("{}us", d.as_micros())
+    } else {
+        format!("{}ns", d.as_nanos())
+    }
+}
+
+pub(crate) fn with_timeout_hint(problem: String, env: Option<&str>) -> String {
+    match env {
+        Some(env) if problem.starts_with("host timed out after ") => {
+            format!("{problem} (set {env} to raise it)")
+        }
+        _ => problem,
     }
 }
 
@@ -500,22 +561,23 @@ impl<L: HostLink> LinkHost<L> {
         self.record_dir = dir.map(Path::to_path_buf);
     }
 
-    /// How long to wait for each reply (default 10 s).
+    /// How long to wait for each reply (default 10 s, at most 24 h).
     pub fn with_call_timeout(mut self, d: Duration) -> Self {
-        self.call_timeout = d;
+        self.call_timeout = d.min(MAX_CALL_TIMEOUT);
         self
     }
 
-    /// How long to wait for an open reply once the host process has started (default 30 s).
+    /// How long to wait for an open reply once the host process has started (default 30 s, at
+    /// most 24 h).
     pub fn with_open_timeout(mut self, d: Duration) -> Self {
-        self.open_timeout = d;
+        self.open_timeout = d.min(MAX_CALL_TIMEOUT);
         self
     }
 
     /// How long to wait for the first open reply of a freshly started host process (default
-    /// 120 s, from TEAR_OPEN_TIMEOUT_MS): its startup counts against this deadline.
+    /// 120 s, from TEAR_OPEN_TIMEOUT_MS, at most 24 h): its startup counts against this deadline.
     pub fn with_first_open_timeout(mut self, d: Duration) -> Self {
-        self.first_open_timeout = d;
+        self.first_open_timeout = d.min(MAX_CALL_TIMEOUT);
         self
     }
 
@@ -588,11 +650,28 @@ impl<L: HostLink> LinkHost<L> {
 
     /// Reads one reply, keeping what every reply carries (the host's clock and its runtime and
     /// database decisions).
-    fn recv_reply(&mut self, op: &str, id: u64, timeout: Duration) -> Result<WireReply, HostError> {
+    fn recv_reply(
+        &mut self,
+        op: &str,
+        id: u64,
+        timeout: Duration,
+        timeout_env: Option<&str>,
+        close_on_timeout: bool,
+    ) -> Result<WireReply, HostError> {
+        let close = if close_on_timeout {
+            let close_id = self.next_id;
+            encode_close_frame(close_id).map(|frame| (close_id, frame))
+        } else {
+            None
+        };
+        let close_ref = close.as_ref().map(|(cid, frame)| (*cid, frame.as_slice()));
         let raw = self
             .link
-            .recv(timeout)
-            .map_err(|problem| self.error(op, id, &problem))?;
+            .recv_with_timeout_close(timeout, close_ref)
+            .map_err(|problem| {
+                let problem = with_timeout_hint(problem, timeout_env);
+                self.error(op, id, &problem)
+            })?;
         record_wire_reply(&raw);
         let mut reply = decode_reassembled_reply(&raw, self.limits)
             .map_err(|e| self.fault(op, id, &e.to_string(), true))?;
@@ -613,15 +692,18 @@ impl<L: HostLink> LinkHost<L> {
         id: u64,
         req: &Request,
         timeout: Duration,
+        timeout_env: Option<&str>,
     ) -> Result<WireReply, HostError> {
         let op = req.op();
         let chunks = self.encode(id, req)?;
+        self.link.set_write_timeout(timeout);
         for chunk in chunks {
             self.link
                 .send(&chunk)
                 .map_err(|problem| self.error(op, id, &problem))?;
         }
-        let reply = self.recv_reply(op, id, timeout)?;
+        let close_on_timeout = !matches!(req, Request::Close | Request::Describe);
+        let reply = self.recv_reply(op, id, timeout, timeout_env, close_on_timeout)?;
         if reply.id != id {
             return Err(self.fault(op, id, &format!("unexpected reply id {}", reply.id), true));
         }
@@ -683,7 +765,12 @@ impl<L: HostLink> LinkHost<L> {
         self.sched.set(None);
         self.db_sched.set(None);
         let id = self.alloc_id();
-        let reply = self.exchange(id, &Request::Describe, self.call_timeout)?;
+        let reply = self.exchange(
+            id,
+            &Request::Describe,
+            self.call_timeout,
+            Some(CALL_TIMEOUT_ENV),
+        )?;
         match &reply.outcome {
             ReplyOutcome::Result(raw) => decode_describe_result(raw)
                 .map(|r| r.tests)
@@ -787,7 +874,8 @@ impl<L: HostLink> LinkHost<L> {
         } else {
             self.open_timeout
         };
-        let reply = match self.exchange(id, &req, open_timeout) {
+        let open_env = fresh.then_some(OPEN_TIMEOUT_ENV);
+        let reply = match self.exchange(id, &req, open_timeout, open_env) {
             Ok(reply) => reply,
             Err(first) => {
                 let restarted = self
@@ -798,7 +886,7 @@ impl<L: HostLink> LinkHost<L> {
                     return Err(first);
                 }
                 // restart reached a brand-new host, whose startup counts against this open.
-                self.exchange(id, &req, self.first_open_timeout)?
+                self.exchange(id, &req, self.first_open_timeout, Some(OPEN_TIMEOUT_ENV))?
             }
         };
         if let ReplyOutcome::Failed(e) = &reply.outcome {
@@ -832,7 +920,7 @@ impl<L: HostLink> LinkHost<L> {
             now_ns,
             calls: calls.to_vec(),
         };
-        let reply = self.exchange(id, &req, self.call_timeout)?;
+        let reply = self.exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))?;
         match &reply.outcome {
             ReplyOutcome::Result(raw) => {
                 let result = decode_choices_result(raw)
@@ -863,7 +951,7 @@ impl<L: HostLink> LinkHost<L> {
             action,
             schedules: self.schedules(),
         };
-        let reply = self.exchange(id, &req, self.call_timeout)?;
+        let reply = self.exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))?;
         let log = self.logs();
         match &reply.outcome {
             ReplyOutcome::Result(raw) => Ok(Acted {
@@ -946,12 +1034,11 @@ impl<L: HostLink> LinkHost<L> {
             };
             frames.extend(self.encode(id, &req)?);
         }
+        self.link.set_write_timeout(self.call_timeout);
         self.link
             .send_round(frames)
             .map_err(|problem| self.error("round", first, &problem))?;
-        let deadline = Instant::now()
-            .checked_add(self.call_timeout.min(MAX_CALL_TIMEOUT))
-            .unwrap_or_else(Instant::now);
+        let deadline = Instant::now() + self.call_timeout;
         let mut results: Vec<Option<Result<Value, FailureWire>>> = vec![None; actions.len()];
         let mut commands: Vec<Vec<tear_protocol::Command>> = vec![Vec::new(); actions.len()];
         let mut state = None;
@@ -960,7 +1047,7 @@ impl<L: HostLink> LinkHost<L> {
         let mut left = actions.len();
         while left > 0 {
             let wait = deadline.saturating_duration_since(Instant::now());
-            let reply = self.recv_reply("round", first, wait)?;
+            let reply = self.recv_reply("round", first, wait, Some(CALL_TIMEOUT_ENV), true)?;
             let Some(&i) = index.get(&reply.id) else {
                 return Err(self.fault(
                     "round",
@@ -1034,7 +1121,7 @@ impl<L: HostLink> LinkHost<L> {
             schedules: self.schedules(),
         };
         let reply = self
-            .exchange(id, &req, self.call_timeout)
+            .exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))
             .map_err(|e| e.with_log(self.logs()))?;
         if let ReplyOutcome::Failed(e) = &reply.outcome {
             return Err(self.host_error("turn", id, &reply, e));
@@ -1063,7 +1150,7 @@ impl<L: HostLink> LinkHost<L> {
             now_ns: self.now_ns,
         };
         let reply = self
-            .exchange(id, &req, self.call_timeout)
+            .exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))
             .map_err(|e| e.with_log(self.logs()))?;
         let snapshot = match &reply.outcome {
             ReplyOutcome::Result(raw) => {
@@ -1099,7 +1186,7 @@ impl<L: HostLink> LinkHost<L> {
             now_ns,
             calls: calls.to_vec(),
         };
-        let reply = self.exchange(id, &req, self.call_timeout)?;
+        let reply = self.exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))?;
         match &reply.outcome {
             ReplyOutcome::Plain => {
                 let calls = self
@@ -1135,7 +1222,7 @@ impl<L: HostLink> LinkHost<L> {
             now_ns,
             calls: calls.to_vec(),
         };
-        let reply = self.exchange(id, &req, self.call_timeout)?;
+        let reply = self.exchange(id, &req, self.call_timeout, Some(CALL_TIMEOUT_ENV))?;
         match &reply.outcome {
             ReplyOutcome::Plain => Ok(Checked {
                 failures: Vec::new(),
@@ -1171,7 +1258,12 @@ impl<L: HostLink> LinkHost<L> {
         self.sched.set(None);
         self.db_sched.set(None);
         let id = self.alloc_id();
-        let mut reply = match self.exchange(id, &Request::Close, self.call_timeout) {
+        let mut reply = match self.exchange(
+            id,
+            &Request::Close,
+            self.call_timeout,
+            Some(CALL_TIMEOUT_ENV),
+        ) {
             Ok(reply) => match &reply.outcome {
                 ReplyOutcome::Failed(e) => Err(self.host_error("close", id, &reply, e).message()),
                 _ => Ok(()),
@@ -1269,6 +1361,19 @@ impl LinkHost<SocketLink> {
     pub fn listen_on(target: &str) -> Result<Self, String> {
         Ok(Self::new(SocketLink::listen_on(target)?))
     }
+}
+
+/// A host that reads nothing for 400 ms, answers the first request it is sent (a trial's open),
+/// then never reads again.
+#[cfg(all(test, unix))]
+pub(crate) fn late_host() -> HostCommand {
+    let reply = tear_protocol::encode_reply(&WireReply::quiet(1)).expect("the reply encodes");
+    HostCommand::new("sh")
+        .arg("-c")
+        .arg(r#"sleep 0.4; head -n 1 <&3 >/dev/null; printf %s "$1" >&4; exec sleep 30"#)
+        .arg("sh")
+        .arg(String::from_utf8(reply).expect("the reply is JSON"))
+        .ring2_only()
 }
 
 #[cfg(test)]
@@ -1390,10 +1495,13 @@ mod tests {
     }
 
     /// A link that answers every request with a quiet reply, keeping the recordDir each open
-    /// sent.
+    /// sent, and the write timeout and reply timeout of every request.
     struct Quiet {
         replies: std::collections::VecDeque<Vec<u8>>,
         record_dirs: Vec<Option<String>>,
+        write_timeout: Duration,
+        write_timeouts: Vec<Duration>,
+        reply_timeouts: Vec<Duration>,
     }
 
     impl Quiet {
@@ -1401,6 +1509,9 @@ mod tests {
             Self {
                 replies: std::collections::VecDeque::new(),
                 record_dirs: Vec::new(),
+                write_timeout: Duration::ZERO,
+                write_timeouts: Vec::new(),
+                reply_timeouts: Vec::new(),
             }
         }
     }
@@ -1432,16 +1543,182 @@ mod tests {
             if let Request::Open { record_dir, .. } = request {
                 self.record_dirs.push(record_dir);
             }
+            self.write_timeouts.push(self.write_timeout);
             self.replies.push_back(
                 tear_protocol::encode_reply(&WireReply::quiet(id)).map_err(|e| e.to_string())?,
             );
             Ok(())
         }
 
-        fn recv(&mut self, _timeout: Duration) -> Result<Vec<u8>, String> {
+        fn set_write_timeout(&mut self, timeout: Duration) {
+            self.write_timeout = timeout;
+        }
+
+        fn recv(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+            self.reply_timeouts.push(timeout);
             self.replies
                 .pop_front()
                 .ok_or_else(|| "no reply".to_owned())
+        }
+    }
+
+    #[test]
+    fn every_request_is_sent_with_the_timeout_its_reply_gets() {
+        let first_open = Duration::from_secs(3);
+        let open = Duration::from_secs(2);
+        let call = Duration::from_secs(1);
+        let mut host = LinkHost::<Quiet>::new(Quiet::new())
+            .with_call_timeout(call)
+            .with_open_timeout(open)
+            .with_first_open_timeout(first_open);
+        let act = serde_json::json!(1);
+        host.describe()
+            .expect_err("a quiet reply describes nothing");
+        host.open("t", 1, None, &[]).expect("opens");
+        host.round(&[act.clone(), act.clone()], StepSchedules::default())
+            .expect("the round replies");
+        host.close().expect("closes");
+        host.open("t", 2, None, &[]).expect("opens again");
+        host.act(&act, StepSchedules::default()).expect("acts");
+        assert_eq!(
+            host.link().write_timeouts,
+            [call, first_open, call, call, call, open, call],
+            "describe, a first open, a round of two, close, a warm open and an act"
+        );
+    }
+
+    #[test]
+    fn a_timeout_above_the_maximum_is_clamped() {
+        let mut host = LinkHost::<Quiet>::new(Quiet::new())
+            .with_call_timeout(Duration::MAX)
+            .with_open_timeout(Duration::MAX)
+            .with_first_open_timeout(Duration::MAX);
+        host.open("t", 1, None, &[]).expect("opens");
+        host.open("t", 2, None, &[]).expect("opens again");
+        host.close().expect("closes");
+        assert_eq!(host.link().write_timeouts, [MAX_CALL_TIMEOUT; 3]);
+        assert_eq!(host.link().reply_timeouts, [MAX_CALL_TIMEOUT; 3]);
+    }
+
+    /// More than a pipe or a Unix socket holds: writing it takes a host that reads.
+    #[cfg(unix)]
+    const BIG: usize = 768 * 1024;
+
+    /// A host that is still starting gets the first-open timeout to read its open, however short
+    /// a call's is. A call after it gets the call timeout again. `replace` ends the first
+    /// trial's host, a [`late_host`] like the one that follows it.
+    #[cfg(unix)]
+    fn assert_a_cold_open_outlasts_a_call<L: HostLink>(
+        host: LinkHost<L>,
+        replace: impl FnOnce(&mut L),
+    ) {
+        let mut host = host
+            .with_call_timeout(Duration::from_millis(100))
+            .with_first_open_timeout(Duration::from_secs(30));
+        host.open("t", 1, None, &[]).expect("the first trial opens");
+        replace(host.link_mut());
+        host.data_dir = "x".repeat(BIG).into();
+        host.open("t", 2, None, &[])
+            .expect("a cold host may take longer than a call to read its open");
+        let started = Instant::now();
+        let action = serde_json::json!("x".repeat(BIG));
+        let Err(err) = host.act(&action, StepSchedules::default()) else {
+            panic!("the host stopped reading");
+        };
+        let problem = err.message();
+        assert!(problem.contains("no write for 0.1s"), "{problem}");
+        assert!(started.elapsed() < Duration::from_secs(10), "{problem}");
+    }
+
+    /// A warm host that stopped reading is given up on after the open timeout, however long a
+    /// call's is, and its replacement opens the trial.
+    #[cfg(unix)]
+    fn assert_a_warm_open_gives_up_before_a_call<L: HostLink>(
+        host: LinkHost<L>,
+        between: impl FnOnce(&mut L),
+    ) {
+        let call = Duration::from_secs(10);
+        let mut host = host
+            .with_call_timeout(call)
+            .with_open_timeout(Duration::from_millis(100))
+            .with_first_open_timeout(Duration::from_secs(30));
+        host.open("t", 1, None, &[]).expect("the first trial opens");
+        between(host.link_mut());
+        host.data_dir = "x".repeat(BIG).into();
+        let started = Instant::now();
+        host.open("t", 2, None, &[]).expect("a fresh host opens it");
+        let waited = started.elapsed();
+        assert!(waited < call, "the open waited {waited:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cold_process_gets_the_first_open_timeout_to_read_its_open() {
+        assert_a_cold_open_outlasts_a_call(
+            LinkHost::<ProcessLink>::new(late_host()),
+            ProcessLink::retire,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_process_gets_the_open_timeout_to_read_its_open() {
+        assert_a_warm_open_gives_up_before_a_call(
+            LinkHost::<ProcessLink>::new(late_host()),
+            |_| {},
+        );
+    }
+
+    /// A [`late_host`] that dials `link`, and the connection it leaves open.
+    #[cfg(unix)]
+    fn dial_late(link: &SocketLink) -> JoinHandle<std::os::unix::net::UnixStream> {
+        use std::io::Write;
+        let path = link.path().expect("a Unix listener").to_path_buf();
+        let hello = tear_protocol::Hello::host("main").with_token(link.token());
+        thread::spawn(move || {
+            let mut stream = std::os::unix::net::UnixStream::connect(path).expect("dials");
+            stream
+                .write_all(&tear_protocol::encode_hello(&hello))
+                .expect("says hello");
+            thread::sleep(Duration::from_millis(400));
+            let mut open = Vec::new();
+            BufReader::new(&stream)
+                .read_until(b'\n', &mut open)
+                .expect("reads its open");
+            let reply = tear_protocol::encode_reply(&WireReply::quiet(1)).expect("encodes");
+            stream.write_all(&reply).expect("answers it");
+            stream
+        })
+    }
+
+    /// The first host hangs up after its trial, so its replacement dials in cold.
+    #[cfg(unix)]
+    #[test]
+    fn a_cold_socket_host_gets_the_first_open_timeout_to_read_its_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = LinkHost::listen(dir.path().join("host.sock")).unwrap();
+        let first = dial_late(host.link());
+        let mut second = None;
+        assert_a_cold_open_outlasts_a_call(host, |link| {
+            drop(first.join().unwrap());
+            second = Some(dial_late(link));
+        });
+        drop(second.map(JoinHandle::join));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_warm_socket_host_gets_the_open_timeout_to_read_its_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = LinkHost::listen(dir.path().join("host.sock")).unwrap();
+        let first = dial_late(host.link());
+        let mut hosts = Vec::new();
+        assert_a_warm_open_gives_up_before_a_call(host, |link| {
+            hosts.push(first);
+            hosts.push(dial_late(link));
+        });
+        for host in hosts {
+            drop(host.join().unwrap());
         }
     }
 
@@ -1454,13 +1731,15 @@ mod tests {
         link.replies.push_back(wrong_id.clone());
         let mut host = LinkHost::<Quiet>::new(link);
         let ((), hashes) = capture_wire_hashes(true, || {
-            assert!(host.recv_reply("close", 1, Duration::ZERO).is_err());
+            assert!(host
+                .recv_reply("close", 1, Duration::ZERO, None, false)
+                .is_err());
             let inner = std::panic::catch_unwind(|| {
                 capture_wire_hashes(false, || panic!("abort nested replay"))
             });
             assert!(inner.is_err());
             let error = host
-                .exchange(1, &Request::Close, Duration::ZERO)
+                .exchange(1, &Request::Close, Duration::ZERO, None)
                 .unwrap_err();
             assert!(error.message().contains("unexpected reply id 7"));
         });
@@ -1792,6 +2071,52 @@ mod tests {
             parse_call_timeout_ms(Some("99999999999999999999999999")),
             MAX_CALL_TIMEOUT
         );
+    }
+
+    #[test]
+    fn timeout_hint_names_the_env_var() {
+        assert_eq!(
+            format_timeout(Duration::from_secs(10)),
+            "host timed out after 10s"
+        );
+        assert_eq!(
+            with_timeout_hint(
+                format_timeout(Duration::from_secs(10)),
+                Some(CALL_TIMEOUT_ENV)
+            ),
+            "host timed out after 10s (set TEAR_CALL_TIMEOUT_MS to raise it)"
+        );
+        assert_eq!(
+            format_timeout(Duration::from_millis(250)),
+            "host timed out after 0.250s"
+        );
+        assert_eq!(
+            with_timeout_hint(
+                format_timeout(Duration::from_secs(120)),
+                Some(OPEN_TIMEOUT_ENV)
+            ),
+            "host timed out after 120s (set TEAR_OPEN_TIMEOUT_MS to raise it)"
+        );
+        assert_eq!(
+            with_timeout_hint(format_timeout(Duration::from_secs(30)), None),
+            "host timed out after 30s"
+        );
+        assert_eq!(
+            with_timeout_hint("other error".to_owned(), Some(CALL_TIMEOUT_ENV)),
+            "other error"
+        );
+    }
+
+    #[test]
+    fn format_write_timeout_preserves_small_positive_durations() {
+        assert_eq!(format_write_timeout(Duration::ZERO), "0.0s");
+        assert_eq!(format_write_timeout(Duration::from_nanos(1)), "1ns");
+        assert_eq!(format_write_timeout(Duration::from_micros(500)), "500us");
+        assert_eq!(format_write_timeout(Duration::from_millis(1)), "0.001s");
+        assert_eq!(format_write_timeout(Duration::from_millis(20)), "0.020s");
+        assert_eq!(format_write_timeout(Duration::from_millis(49)), "0.049s");
+        assert_eq!(format_write_timeout(Duration::from_millis(100)), "0.1s");
+        assert_eq!(format_write_timeout(MAX_CALL_TIMEOUT), "86400.0s");
     }
 
     #[test]

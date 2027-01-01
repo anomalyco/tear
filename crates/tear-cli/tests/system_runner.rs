@@ -3,22 +3,14 @@
 //! races found, replayed and shrunk, --twice, --jobs, env.restart, the hosts' shared directory,
 //! per-stream --schedule, recording and tear view --info, and the Node and Effect host fixtures.
 //! The systems are under tests/fixtures/systems*/.
+mod support;
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::symlink_dir;
 
 const TEAR_BIN: &str = env!("CARGO_BIN_EXE_tear");
-
-fn symlink_dir(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(src, dst)
-    }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_dir(src, dst)
-    }
-}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -475,6 +467,7 @@ fn bun_hosts_reading_process_pid_run_twice_the_same() {
     let p = project();
     // Each host process is fresh in both runs, so a real PID in a request header or a response
     // body would differ; under js() every node reads a PID derived from its host's name.
+    // The server also answers with the client's `server.requestIP()`, whose port is the same too.
     let (code, r) = tear(
         p.path(),
         &[
@@ -490,6 +483,19 @@ fn bun_hosts_reading_process_pid_run_twice_the_same() {
     assert_eq!(r["status"], "pass", "{r}");
     assert_eq!(r["twice"]["same"], true, "{}", r["twice"]);
     assert_eq!(code, 0, "{r}");
+}
+
+#[test]
+fn a_bun_host_calling_bun_gc_starts_and_runs_twice_the_same() {
+    let p = project_with("systems-gc");
+    // The server calls Bun.gc() at start-up, and Bun.gc(true) before it answers with what its
+    // WeakRef still holds. A real collection returns the heap's size instead of 0.
+    let (code, r) = tear(
+        p.path(),
+        &["test", "chat/gc.system.ts", "--runs", "3", "--twice"],
+    );
+    assert_eq!((code, r["status"].as_str()), (0, Some("pass")), "{r}");
+    assert_eq!(r["twice"]["same"], true, "{}", r["twice"]);
 }
 
 #[test]

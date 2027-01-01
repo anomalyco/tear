@@ -8,12 +8,16 @@
  */
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
-import { inspect } from "node:util";
-import { httpDestination } from "../system/hooks.ts";
+import { inspect, types } from "node:util";
+import { type HttpOptions, httpAddress, httpOptions } from "../system/hooks.ts";
 import { NULL_BODY } from "./body.ts";
-import { isFetchReset } from "./http-reset.ts";
+import { isFetchReset, refusalOf } from "./http-reset.ts";
+import { basic } from "./ws.ts";
 
 type Module = "node:http" | "node:https";
+
+const onBun = process.versions["bun"] !== undefined;
+const onOldBun = onBun && Bun.semver.satisfies(Bun.version, "<1.5.0");
 
 /** What the shims need from the platform. */
 export interface HttpPort {
@@ -78,10 +82,24 @@ function appendLine(h: HeaderLines, name: string, value: string | readonly strin
   else h[k] = [...(typeof prev === "string" ? [prev] : prev), ...add];
 }
 
+/**
+ * Throws for a buffer or view the runtime refuses. A `Uint8Array` of any realm is taken, and others are
+ * refused. But Bun's server takes them all, and its client before 1.5.0 only its own realm's `Uint8Array`.
+ */
+function checkChunk(side: "client" | "server", chunk: unknown): void {
+  if (!ArrayBuffer.isView(chunk) && !types.isAnyArrayBuffer(chunk)) return;
+  if ((onBun && side === "server") || (onOldBun ? chunk instanceof Uint8Array : types.isUint8Array(chunk))) return;
+  const name = chunk.constructor?.name;
+  const received = name ? `an instance of ${name}` : onBun ? Bun.inspect(chunk) : inspect(chunk, { depth: -1 });
+  const message = `The "chunk" argument must be of type string or an instance of Buffer or Uint8Array. Received ${received}`;
+  throw Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+}
+
+/** The bytes of a body chunk that passed {@link checkChunk}. */
 function toBuffer(chunk: unknown, encoding?: unknown): Buffer {
   if (typeof chunk === "string") return Buffer.from(chunk, (typeof encoding === "string" ? encoding : "utf8") as BufferEncoding);
-  if (chunk instanceof Uint8Array) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-  if (chunk instanceof ArrayBuffer) return Buffer.from(chunk);
+  if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  if (types.isAnyArrayBuffer(chunk)) return Buffer.from(chunk);
   return Buffer.from(String(chunk));
 }
 
@@ -139,22 +157,17 @@ interface RequestOptions {
   headers?: Headers_;
   signal?: AbortSignal;
   timeout?: number;
+  auth?: string;
 }
 
-/** The URL and options a `request(url?, options?, cb?)` call names. */
+/** The URL and options a `request(url?, options?, cb?)` call names, as the engine reads them. */
 function parseArgs(module: Module, args: unknown[]): { url: string; opts: RequestOptions; cb: ((res: Readable) => void) | undefined } {
-  let url: URL | null = null;
-  let opts: RequestOptions = {};
-  let cb: ((res: Readable) => void) | undefined;
-  for (const a of args) {
-    if (typeof a === "function") cb = a as (res: Readable) => void;
-    else if (typeof a === "string") url = new URL(a);
-    else if (a instanceof URL) url = a;
-    else if (typeof a === "object" && a !== null) opts = { ...opts, ...(a as RequestOptions) };
-  }
-  if (url === null) url = new URL(httpDestination([opts], module === "node:https" ? "https:" : "http:"));
-  else if (opts.path !== undefined) url = new URL(opts.path, url);
-  return { url: url.href, opts, cb };
+  const opts = httpOptions(args) as HttpOptions & RequestOptions;
+  const headers = lowerHeaders(opts.headers);
+  // A list of headers goes out as it is.
+  if (opts.auth && !headers["authorization"] && !Array.isArray(opts.headers)) headers["authorization"] = basic(Buffer.from(opts.auth));
+  const cb = args.find((a) => typeof a === "function") as ((res: Readable) => void) | undefined;
+  return { url: httpAddress(opts, module === "node:https" ? "https:" : "http:"), opts: { ...opts, method: opts.method || "GET", signal: opts.signal || undefined, headers }, cb };
 }
 
 /** An `IncomingMessage`: a readable body with the head as properties. */
@@ -266,6 +279,8 @@ export class TearClientRequest extends EventEmitter {
   readonly reusedSocket = false;
   aborted = false;
   destroyed = false;
+  /** Stays `true` after the end or a destroy, as in node:http. `Stream.prototype.pipe` skips chunks without it. */
+  writable = true;
   writableEnded = false;
   finished = false;
   headersSent = false;
@@ -428,6 +443,7 @@ export class TearClientRequest extends EventEmitter {
       this.emit("error", Object.assign(new Error("write after end"), { code: "ERR_STREAM_WRITE_AFTER_END" }));
       return false;
     }
+    checkChunk("client", chunk);
     this.parts.push(toBuffer(chunk, encoding));
     this.touch();
     const done = typeof encoding === "function" ? (encoding as () => void) : cb;
@@ -438,7 +454,10 @@ export class TearClientRequest extends EventEmitter {
   end(chunk?: unknown, encoding?: unknown, cb?: () => void): this {
     if (this.writableEnded || this.destroyed) return this;
     if (typeof chunk === "function") cb = chunk as () => void;
-    else if (chunk !== undefined && chunk !== null) this.parts.push(toBuffer(chunk, encoding));
+    else if (chunk !== undefined && chunk !== null) {
+      checkChunk("client", chunk);
+      this.parts.push(toBuffer(chunk, encoding));
+    }
     if (typeof encoding === "function") cb = encoding as () => void;
     this.writableEnded = true;
     this.headersSent = true;
@@ -478,7 +497,7 @@ export class TearClientRequest extends EventEmitter {
       (err: unknown) => {
         if (this.destroyed) return;
         this.detach();
-        const out = isFetchReset(err) ? resetError("socket hang up") : err instanceof Error ? err : new Error(String(err));
+        const out = refusalOf(err) ?? (isFetchReset(err) ? resetError("socket hang up") : err instanceof Error ? err : new Error(String(err)));
         this.emit("error", out);
         this.closeRequest();
       },
@@ -523,7 +542,7 @@ export class TearClientRequest extends EventEmitter {
 export function clientRequest(port: HttpPort, module: Module, get: boolean, args: unknown[]): TearClientRequest {
   const { url, opts, cb } = parseArgs(module, args);
   if (!port.routes(url)) throw port.escape(`${module} ${get ? "get" : "request"}`, url);
-  const req = new TearClientRequest(port, url, get ? { ...opts, method: "GET" } : opts, cb);
+  const req = new TearClientRequest(port, url, opts, cb);
   if (get) req.end();
   return req;
 }
@@ -536,6 +555,8 @@ export class TearServerResponse extends EventEmitter {
   statusCode = 200;
   statusMessage = "";
   headersSent = false;
+  /** Always `true`, as {@link TearClientRequest.writable}. */
+  writable = true;
   writableEnded = false;
   finished = false;
   destroyed = false;
@@ -623,6 +644,8 @@ export class TearServerResponse extends EventEmitter {
     }
     // The connection is gone (the client reset it, or the app destroyed it): like Node, drop it.
     if (this.destroyed) return false;
+    // Before the head goes out: the app can still answer 500 to a chunk Node refuses.
+    checkChunk("server", chunk);
     this.send();
     const bytes = toBuffer(chunk, encoding);
     if (this.controller !== null) this.controller.enqueue(new Uint8Array(bytes));
@@ -771,7 +794,9 @@ export class TearHttpServer extends EventEmitter {
   handle(conn: string, req: Request): Promise<Response> {
     return new Promise<Response>((resolve) => {
       const u = new URL(req.url);
-      const msg = incoming({ method: req.method, url: u.pathname + u.search, headers: req.headers });
+      const headers = req.headers.has("host") ? req.headers : new Headers(req.headers);
+      if (!headers.has("host")) headers.set("host", u.host);
+      const msg = incoming({ method: req.method, url: u.pathname + u.search, headers });
       (msg.socket as { encrypted: boolean }).encrypted = this.module === "node:https";
       const res = new TearServerResponse(this.port, conn, msg, resolve);
       req.signal.addEventListener(

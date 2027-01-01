@@ -209,11 +209,16 @@ pub enum MessageKind {
     Reset {
         #[serde(default)]
         reason: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        refused: bool,
     },
     WsOpen {
         url: String,
         #[serde(default)]
         protocols: Vec<String>,
+        /// The handshake's own headers (`authorization`, `cookie`), without the WebSocket ones.
+        #[serde(default, skip_serializing_if = "Headers::is_empty")]
+        headers: Headers,
         #[serde(default, skip_serializing_if = "is_false")]
         cf: bool,
     },
@@ -829,9 +834,23 @@ mod wire_tests {
             json!({ "conn": "a/5", "from": "a", "to": "b", "kind": "ws-open", "url": "ws://b/", "protocols": [], "cf": true }),
         );
         assert_eq!(ws_cf["cf"], json!(true));
-        let ws_ping = wire(
-            json!({ "conn": "a/6", "from": "a", "to": "b", "kind": "ws-ping" }),
+        assert!(ws_cf.get("headers").is_none(), "{ws_cf}");
+        let ws_headers = wire(
+            json!({ "conn": "a/7", "from": "a", "to": "b", "kind": "ws-open", "url": "ws://b/", "protocols": [], "headers": { "authorization": "Bearer t" } }),
         );
+        assert_eq!(
+            ws_headers["headers"],
+            json!({ "authorization": "Bearer t" })
+        );
+        let reset_plain = wire(
+            json!({ "conn": "a/5", "from": "b", "to": "a", "kind": "reset", "reason": "cut" }),
+        );
+        assert!(reset_plain.get("refused").is_none(), "{reset_plain}");
+        let reset_refused = wire(
+            json!({ "conn": "a/5", "from": "b", "to": "a", "kind": "reset", "reason": "b isn't serving", "refused": true }),
+        );
+        assert_eq!(reset_refused["refused"], json!(true));
+        let ws_ping = wire(json!({ "conn": "a/6", "from": "a", "to": "b", "kind": "ws-ping" }));
         assert!(ws_ping.get("body").is_none(), "{ws_ping}");
         let ws_pong = wire(
             json!({ "conn": "a/6", "from": "b", "to": "a", "kind": "ws-pong", "body": { "text": "nonce" } }),

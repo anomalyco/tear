@@ -60,8 +60,8 @@ export type MessagePayload =
   | { readonly kind: "response"; readonly status: number; readonly headers: HeaderMap; readonly stream: true }
   | { readonly kind: "chunk"; readonly body: Body }
   | { readonly kind: "end" }
-  | { readonly kind: "reset"; readonly reason: string }
-  | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly cf?: true }
+  | { readonly kind: "reset"; readonly reason: string; readonly refused?: true }
+  | { readonly kind: "ws-open"; readonly url: string; readonly protocols: readonly string[]; readonly headers?: HeaderMap; readonly cf?: true }
   | { readonly kind: "ws-accept"; readonly protocol: string | null }
   | { readonly kind: "ws-message"; readonly body: Body }
   | { readonly kind: "ws-ping"; readonly body?: Body }
@@ -525,7 +525,7 @@ const SURROGATE_ESCAPE = /\\u[dD][89a-fA-F]/;
  * never changed. Only a line that escapes a surrogate (or holds a raw one, from `JSON.rawJSON`) is
  * parsed again to find out.
  */
-function unicodeOnly(line: string): string {
+export function unicodeOnly(line: string): string {
   if (!SURROGATE_ESCAPE.test(line) && (line as Unicode).isWellFormed()) return line;
   JSON.parse(line, function (key, value) {
     if (!(key as Unicode).isWellFormed()) throw new ProtocolError(halfCharacter("an app key", key));
@@ -941,9 +941,14 @@ function payloadToJson(m: MessagePayload): Record<string, unknown> {
       break;
     case "reset":
       out["reason"] = m.reason;
+      if (m.refused !== undefined) {
+        if (m.refused !== true) throw new ProtocolError("field 'refused' must be true when present");
+        out["refused"] = true;
+      }
       break;
     case "ws-open":
       Object.assign(out, { url: m.url, protocols: [...m.protocols] });
+      if (m.headers !== undefined && Object.keys(m.headers).length > 0) out["headers"] = checkHeaders(m.headers);
       if (m.cf !== undefined) {
         if (m.cf !== true) throw new ProtocolError("field 'cf' must be true when present");
         out["cf"] = true;
@@ -1235,8 +1240,8 @@ const MESSAGE_FIELDS: Record<MessageKind, readonly string[]> = {
   response: ["status", "headers", "body", "stream"],
   chunk: ["body"],
   end: [],
-  reset: ["reason"],
-  "ws-open": ["url", "protocols", "cf"],
+  reset: ["reason", "refused"],
+  "ws-open": ["url", "protocols", "headers", "cf"],
   "ws-accept": ["protocol"],
   "ws-message": ["body"],
   "ws-ping": ["body"],
@@ -1286,12 +1291,15 @@ function readPayload(r: Reader, o: Obj, kind: MessageKind): MessagePayload {
       }
       return { kind, body };
     }
-    case "reset":
-      return { kind, reason: r.str(o, "reason") };
+    case "reset": {
+      const refused = "refused" in o ? o["refused"] : undefined;
+      if (refused !== undefined && refused !== true) r.fail("'refused' must be true when present");
+      return { kind, reason: r.str(o, "reason"), ...(refused === true ? { refused: true as const } : {}) };
+    }
     case "ws-open": {
       const cf = "cf" in o ? o["cf"] : undefined;
       if (cf !== undefined && cf !== true) r.fail("'cf' must be true when present");
-      return { kind, url: r.nonEmpty(o, "url"), protocols: r.strings(o, "protocols"), ...(cf === true ? { cf: true as const } : {}) };
+      return { kind, url: r.nonEmpty(o, "url"), protocols: r.strings(o, "protocols"), ...("headers" in o ? { headers: r.headers(o, "headers") } : {}), ...(cf === true ? { cf: true as const } : {}) };
     }
     case "ws-accept":
       return { kind, protocol: r.strOrNull(o, "protocol") };

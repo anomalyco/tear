@@ -63,6 +63,65 @@ pub struct GlobalFlags {
     pub out_path: Option<PathBuf>,
 }
 
+/// `message` with the lines of `stack` under it, each indented.
+pub fn with_stack(message: &str, stack: Option<&str>) -> String {
+    let mut text = message.to_owned();
+    for line in stack_lines(message, stack) {
+        text.push_str("\n  ");
+        text.push_str(line);
+    }
+    text
+}
+
+/// The lines of `stack` to print under `message`: trimmed, without blank ones, and without the
+/// header a host may send above its frames when it only repeats the message. A line that starts
+/// with `at ` is a frame, so it always stays.
+pub fn stack_lines<'a>(message: &str, stack: Option<&'a str>) -> Vec<&'a str> {
+    let mut lines = printed_lines(stack.unwrap_or_default()).peekable();
+    for (i, said) in printed_lines(message).enumerate() {
+        let repeated = |line: &&str| {
+            !line.starts_with("at ")
+                && if i == 0 {
+                    ends_with_header(said, line)
+                } else {
+                    said == *line
+                }
+        };
+        if lines.next_if(repeated).is_none() {
+            break;
+        }
+    }
+    lines.collect()
+}
+
+fn printed_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
+/// Whether a message's first line is `header` or ends with it after a prefix, as in
+/// `describe (id 1): host error (defect): boom`. A plain `Error: ` in the header adds nothing
+/// when `said` does not already name a different `*Error` type; another type, such as
+/// `RangeError: `, does.
+fn ends_with_header(said: &str, header: &str) -> bool {
+    if said
+        .strip_suffix(header)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with(": "))
+    {
+        return true;
+    }
+    let Some(rest) = header.strip_prefix("Error: ") else {
+        return false;
+    };
+    said.strip_suffix(rest).is_some_and(|prefix| {
+        prefix.is_empty()
+            || prefix
+                .strip_suffix(": ")
+                .is_some_and(|before| !before.rsplit(": ").next().unwrap_or("").ends_with("Error"))
+    })
+}
+
 pub enum Outcome {
     Help(String),
     Result {
@@ -215,5 +274,114 @@ pub fn finish(res: CliResult<Outcome>, flags: &GlobalFlags) -> i32 {
             let _ = writeln!(stderr, "error: {}", err.message);
             Verdict::Error.exit_code()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_stack;
+
+    #[test]
+    fn with_stack_skips_blank_frames_and_duplicate_header() {
+        assert_eq!(with_stack("boom", Some(" \r\n  \t")), "boom");
+        assert_eq!(
+            with_stack("boom", Some("boom\r\nat f (x:1:1)")),
+            "boom\n  at f (x:1:1)"
+        );
+        assert_eq!(
+            with_stack("boom", Some("  at a (x:1:1)\n\n  at b (x:2:2) ")),
+            "boom\n  at a (x:1:1)\n  at b (x:2:2)"
+        );
+    }
+
+    #[test]
+    fn with_stack_leaves_out_a_header_that_repeats_the_message() {
+        let host = "describe (id 1): host error (defect): boom";
+        for (message, stack) in [
+            (host, "boom\n  at f (x:1:1)"),
+            (host, "\r\nError: boom\r\n\r\n    at f (x:1:1)\r\n"),
+            ("boom", "Error: boom\rat f (x:1:1)"),
+            (
+                "defect: TypeError: boom",
+                "TypeError: boom\n    at f (x:1:1)",
+            ),
+            ("boom", "Error: boom\n    at f (x:1:1)"),
+            ("Error: boom", "Error: boom\n    at f (x:1:1)"),
+            // Every line of the message, and nothing the message has after it.
+            (
+                "host error (defect): one\r\n\r\ntwo\r\ncaused by: why",
+                "Error: one\n\n  two\n    at f (x:1:1)",
+            ),
+            (
+                "host error (defect): boom\nhost output (last 4 bytes):\nlog",
+                "Error: boom\n    at f (x:1:1)",
+            ),
+        ] {
+            assert_eq!(
+                with_stack(message, Some(stack)),
+                format!("{message}\n  at f (x:1:1)"),
+                "{stack:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_stack_keeps_frames_and_lines_the_message_does_not_have() {
+        let host = "describe (id 1): host error (defect): boom";
+        for (message, stack, printed) in [
+            // A frame stays even when the message ends with it.
+            (
+                "at f (x:1:1)",
+                "at f (x:1:1)\nat g (x:2:2)",
+                ["at f (x:1:1)", "at g (x:2:2)"],
+            ),
+            (
+                "boom: at f (x:1:1)",
+                "at f (x:1:1)\nat g (x:2:2)",
+                ["at f (x:1:1)", "at g (x:2:2)"],
+            ),
+            (
+                "boom\nat f (x:1:1)",
+                "Error: boom\nat f (x:1:1)\nat g (x:2:2)",
+                ["at f (x:1:1)", "at g (x:2:2)"],
+            ),
+            (
+                host,
+                "at boom (boom:1:1)\nat boom (boom:1:1)",
+                ["at boom (boom:1:1)", "at boom (boom:1:1)"],
+            ),
+            // Another type, another message, part of a word, part of the prefix.
+            (
+                host,
+                "RangeError: boom\nat f (x:1:1)",
+                ["RangeError: boom", "at f (x:1:1)"],
+            ),
+            (
+                "RangeError: boom",
+                "Error: boom\nat f (x:1:1)",
+                ["Error: boom", "at f (x:1:1)"],
+            ),
+            (
+                host,
+                "Error: bang\nat f (x:1:1)",
+                ["Error: bang", "at f (x:1:1)"],
+            ),
+            ("kaboom", "boom\nat f (x:1:1)", ["boom", "at f (x:1:1)"]),
+            (
+                host,
+                "host error\nat f (x:1:1)",
+                ["host error", "at f (x:1:1)"],
+            ),
+            // Only the header's own lines, in order.
+            ("boom: one\ntwo", "Error: one\nthree\ntwo", ["three", "two"]),
+            (host, "at f (x:1:1)\nboom", ["at f (x:1:1)", "boom"]),
+        ] {
+            assert_eq!(
+                with_stack(message, Some(stack)),
+                format!("{message}\n  {}", printed.join("\n  ")),
+                "{stack:?}"
+            );
+        }
+        assert_eq!(with_stack(host, None), host);
     }
 }

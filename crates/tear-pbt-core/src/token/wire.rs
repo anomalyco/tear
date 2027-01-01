@@ -5,18 +5,45 @@ use crate::token::TokenDecodeError;
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+/// `CRC32C_TABLES[n][b]` is the checksum register after byte `b` and then `n` zero bytes, so four
+/// lookups advance it by four bytes.
+static CRC32C_TABLES: [[u32; 256]; 4] = crc32c_tables();
+
+const fn crc32c_tables() -> [[u32; 256]; 4] {
+    let mut tables = [[0u32; 256]; 4];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut n = 0;
+        while n < 4 {
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0x82F6_3B78
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            tables[n][byte] = crc;
+            n += 1;
+        }
+        byte += 1;
+    }
+    tables
+}
+
 /// Standard Castagnoli CRC-32C checksum (§7.3).
 pub fn crc32c(data: &[u8]) -> u32 {
+    let [t0, t1, t2, t3] = &CRC32C_TABLES;
     let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0x82F6_3B78;
-            } else {
-                crc >>= 1;
-            }
-        }
+    let (words, rest) = data.as_chunks::<4>();
+    for &word in words {
+        let [a, b, c, d] = (crc ^ u32::from_le_bytes(word)).to_le_bytes();
+        crc = t3[usize::from(a)] ^ t2[usize::from(b)] ^ t1[usize::from(c)] ^ t0[usize::from(d)];
+    }
+    for &byte in rest {
+        crc = (crc >> 8) ^ t0[usize::from(crc as u8 ^ byte)];
     }
     !crc
 }
@@ -96,6 +123,17 @@ fn b64url_sextet(b: u8) -> Option<u8> {
     }
 }
 
+/// The bits of up to 4 base64url characters, 6 each, the first highest.
+fn b64url_bits(chars: &[u8]) -> Result<u32, TokenDecodeError> {
+    let mut bits = 0;
+    for &c in chars {
+        let sextet = b64url_sextet(c)
+            .ok_or_else(|| TokenDecodeError("invalid base64url character".to_owned()))?;
+        bits = (bits << 6) | u32::from(sextet);
+    }
+    Ok(bits)
+}
+
 pub fn base64url_decode_strict(s: &str) -> Result<Vec<u8>, TokenDecodeError> {
     if s.is_empty() {
         return Err(TokenDecodeError("empty base64url payload".to_owned()));
@@ -108,40 +146,23 @@ pub fn base64url_decode_strict(s: &str) -> Result<Vec<u8>, TokenDecodeError> {
             bytes.len()
         )));
     }
-    let mut vals = Vec::with_capacity(bytes.len());
-    for &b in bytes {
-        let v = b64url_sextet(b)
-            .ok_or_else(|| TokenDecodeError("invalid base64url character".to_owned()))?;
-        vals.push(v);
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let (groups, rest) = bytes.as_chunks::<4>();
+    for group in groups {
+        let [_, a, b, c] = b64url_bits(group)?.to_be_bytes();
+        out.extend_from_slice(&[a, b, c]);
     }
-    let last = *vals.last().unwrap();
+    let last = b64url_bits(rest)?;
     if (rem == 2 && (last & 0x0F) != 0) || (rem == 3 && (last & 0x03) != 0) {
         return Err(TokenDecodeError(
             "non-zero trailing base64url bits: the token is probably truncated or corrupted"
                 .to_owned(),
         ));
     }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    let mut i = 0;
-    while i + 4 <= vals.len() {
-        let n = (u32::from(vals[i]) << 18)
-            | (u32::from(vals[i + 1]) << 12)
-            | (u32::from(vals[i + 2]) << 6)
-            | u32::from(vals[i + 3]);
-        out.push(((n >> 16) & 0xFF) as u8);
-        out.push(((n >> 8) & 0xFF) as u8);
-        out.push((n & 0xFF) as u8);
-        i += 4;
-    }
     if rem == 2 {
-        let n = (u32::from(vals[i]) << 18) | (u32::from(vals[i + 1]) << 12);
-        out.push(((n >> 16) & 0xFF) as u8);
+        out.push((last >> 4) as u8);
     } else if rem == 3 {
-        let n = (u32::from(vals[i]) << 18)
-            | (u32::from(vals[i + 1]) << 12)
-            | (u32::from(vals[i + 2]) << 6);
-        out.push(((n >> 16) & 0xFF) as u8);
-        out.push(((n >> 8) & 0xFF) as u8);
+        out.extend_from_slice(&((last >> 2) as u16).to_be_bytes());
     }
     Ok(out)
 }

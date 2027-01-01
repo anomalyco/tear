@@ -357,7 +357,8 @@ TypeScript orchestrator) set the same core variables:
 | `TEAR_CHANNEL_FDS` (Unix) or `TEAR_CHANNEL_ADDR` (Windows) | The host protocol's channel |
 | `HOME` (and `USERPROFILE` on Windows) | `<trial>/.tear-home-<host>` (`tear test` sets it when its native shim is on; a ring-2-only host keeps the inherited one) |
 | `XDG_CACHE_HOME`, `BUN_INSTALL_CACHE_DIR` | Below that private home (a ring-2-only host keeps the inherited ones) |
-| `BUN_JSC_*`, `BUN_GC_TIMER_DISABLE`, `DO_NOT_TRACK` (Bun) | The engine's determinism flags |
+| `BUN_JSC_*`, `BUN_GC_TIMER_DISABLE` | Bun's determinism flags. `tear test` sets them for every host, whatever its program is called; `openSystem()` for Bun hosts |
+| `DO_NOT_TRACK` (Bun) | `1` |
 
 `tear test` also sets `USER=tear`, `LOGNAME=tear`, `SHELL=/bin/sh`, `TEAR_DET_LIB`,
 `TEAR_SHM_PATH`, `TEAR_SEED`, `TEAR_TIMER_MODE` and `TEAR_NET_STRICT` when its native shim is on,

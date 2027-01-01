@@ -1,7 +1,10 @@
 //! The driver process of a system or component test: the test's own hooks in a process of
 //! their own, speaking the driver protocol (protocol v4) over a channel like a host.
 
-use crate::host_link::{default_call_timeout, HostCommand, HostLink, ProcessLink};
+use crate::host_link::{
+    default_call_timeout, encode_close_frame, with_timeout_hint, HostCommand, HostLink,
+    ProcessLink, CALL_TIMEOUT_ENV, MAX_CALL_TIMEOUT,
+};
 use std::time::Duration;
 use tear_mbt_core::system::{SystemAnswer, SystemNeed, SystemReply};
 use tear_protocol::{
@@ -38,15 +41,15 @@ impl DriverProcess {
         }
     }
 
-    /// How long to wait for each reply (default 10 s).
+    /// How long to wait for each reply (default 10 s, at most 24 h).
     #[must_use]
     pub fn with_call_timeout(mut self, d: Duration) -> Self {
-        self.call_timeout = d;
+        self.set_call_timeout(d);
         self
     }
 
     pub fn set_call_timeout(&mut self, d: Duration) {
-        self.call_timeout = d;
+        self.call_timeout = d.min(MAX_CALL_TIMEOUT);
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -159,14 +162,25 @@ impl DriverProcess {
             }
         };
         let mut sent = Ok(());
+        self.link.set_write_timeout(self.call_timeout);
         for chunk in &chunks {
             if let Err(e) = self.link.send(chunk) {
                 sent = Err(e);
                 break;
             }
         }
+        let close = if !matches!(request, DriverRequest::Close | DriverRequest::Describe) {
+            let close_id = self.next_id;
+            encode_close_frame(close_id).map(|f| (close_id, f))
+        } else {
+            None
+        };
+        let close_ref = close.as_ref().map(|(cid, f)| (*cid, f.as_slice()));
         let reply = sent.and_then(|()| {
-            let line = self.link.recv(self.call_timeout)?;
+            let line = self
+                .link
+                .recv_with_timeout_close(self.call_timeout, close_ref)
+                .map_err(|problem| with_timeout_hint(problem, Some(CALL_TIMEOUT_ENV)))?;
             let decoded = decode_reassembled_driver_reply(&line, self.limits)
                 .map_err(|e| self.with_output(&e.to_string()))?;
             if decoded.id != id {
@@ -199,5 +213,16 @@ impl DriverProcess {
                 tail.len()
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_timeout_above_the_maximum_is_clamped() {
+        let driver = DriverProcess::new(HostCommand::new("true")).with_call_timeout(Duration::MAX);
+        assert_eq!(driver.call_timeout, MAX_CALL_TIMEOUT);
     }
 }

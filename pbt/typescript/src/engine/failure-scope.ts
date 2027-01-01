@@ -7,7 +7,7 @@ import { normalizeIdentityFile } from "./identity.ts";
 /** Context an adapter supplies for the saved-failure database. */
 export interface FailureRunContext {
   readonly owner: object;
-  /** Fallback file for adapters that don't put the file in replay tokens (node:test). */
+  /** The file for a run whose replay token names none (a `node:test` wrapper that hides it). */
   readonly testFile?: string;
   readonly describePath?: string;
   readonly ambiguousScope?: boolean;

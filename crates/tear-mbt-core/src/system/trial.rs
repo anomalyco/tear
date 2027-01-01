@@ -4,7 +4,9 @@ use super::config::SystemConfig;
 use super::fabric::{Fabric, ReadyItem, Unhooked};
 use super::message::{HostError, HostErrorKind, HostReply};
 use super::run::{SysPort, SystemNeed, TurnItem};
-use super::{ExportServiceStep, SystemExportStep, SystemFailureKind, SystemRunConfig, SystemStep};
+use super::{
+    ExportServiceStep, StuckTimer, SystemExportStep, SystemFailureKind, SystemRunConfig, SystemStep,
+};
 use crate::actions::TrialActions;
 use crate::guided::types::Masks;
 use crate::labels::CheckPoint;
@@ -17,6 +19,7 @@ use crate::tape_walk::{draw_choice_at, draw_step_frame, stale_choice, DrawCursor
 use crate::test::{action_label, action_tag, failure_info, route_of, Name, ReplyPart};
 use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use tear_pbt_core::{derive_subseed, SplitMix64};
 use tear_protocol::{
@@ -97,6 +100,14 @@ struct NodeStream {
     log: StepLog,
 }
 
+/// The typed value lives in the snapshot map passed from step to step.
+/// Encode it on the first world that needs it: the driver can fail to open
+/// before seeing even the boot check.
+struct Observation {
+    at: u64,
+    raw: OnceCell<Option<Box<RawValue>>>,
+}
+
 /// One fake-service call the engine has seen and can address by id.
 struct OpenCallState {
     id: String,
@@ -105,7 +116,7 @@ struct OpenCallState {
     method: String,
     path: String,
     headers: BTreeMap<String, HeaderValue>,
-    body: Value,
+    body: Box<RawValue>,
 }
 
 impl OpenCallState {
@@ -116,8 +127,7 @@ impl OpenCallState {
             method: self.method.clone(),
             path: self.path.clone(),
             headers: self.headers.clone(),
-            body: serde_json::value::to_raw_value(&self.body)
-                .unwrap_or_else(|_| serde_json::value::to_raw_value(&Value::Null).expect("null")),
+            body: self.body.clone(),
             started: true,
         }
     }
@@ -134,7 +144,7 @@ pub(crate) struct Trial<'a> {
     streams: BTreeMap<String, NodeStream>,
     recorded: Option<StepFrame>,
     touched: BTreeSet<String>,
-    observed: BTreeMap<String, (Value, u64)>,
+    observed: BTreeMap<String, Observation>,
     calls: Vec<OpenCallState>,
     next_call: BTreeMap<String, u64>,
     pending: BTreeMap<u64, PendingSend>,
@@ -144,7 +154,7 @@ pub(crate) struct Trial<'a> {
     burst: bool,
     turns: usize,
     total_turns: usize,
-    last_turns: VecDeque<String>,
+    last_turns: VecDeque<LastTurn>,
     last_points: BTreeMap<String, u32>,
     carried: StepPoints,
     points: StepPoints,
@@ -237,13 +247,33 @@ impl<'a> Trial<'a> {
             let n = self.next_call.entry(req.service.clone()).or_insert(0);
             *n += 1;
             let id = format!("{}#{}", req.service, *n);
+            self.events.push(Event {
+                node: req.service.clone(),
+                name: "request".to_owned(),
+                t_ns: self.fabric.now,
+                data: serde_json::value::to_raw_value(&json!({
+                    "call": id,
+                    "method": req.method,
+                    "path": req.path,
+                }))
+                .ok(),
+            });
+            // A later message in the same batch can already have reset or replaced
+            // this connection. The request keeps its id and event, but no open body.
+            if !self.fabric.service_conn_open(req.conn) {
+                continue;
+            }
             let content_type = req
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.as_str());
             let body = decode_open_call_body(content_type, &req.body);
+            // The decoder can preserve the sender's JSON spelling. Normalize through
+            // Value once per call so every world gets the same compact driver bytes.
             let body = serde_json::from_str(body.get()).unwrap_or(Value::Null);
+            let body = serde_json::value::to_raw_value(&body)
+                .unwrap_or_else(|_| RawValue::NULL.to_owned());
             let mut headers: BTreeMap<String, HeaderValue> = BTreeMap::new();
             for (name, value) in req.headers {
                 match headers.get_mut(&name) {
@@ -258,24 +288,13 @@ impl<'a> Trial<'a> {
                 }
             }
             self.calls.push(OpenCallState {
-                id: id.clone(),
-                service: req.service.clone(),
+                id,
+                service: req.service,
                 conn: req.conn,
-                method: req.method.clone(),
-                path: req.path.clone(),
+                method: req.method,
+                path: req.path,
                 headers,
                 body,
-            });
-            self.events.push(Event {
-                node: req.service.clone(),
-                name: "request".to_owned(),
-                t_ns: self.fabric.now,
-                data: serde_json::value::to_raw_value(&json!({
-                    "call": id,
-                    "method": req.method,
-                    "path": req.path,
-                }))
-                .ok(),
             });
         }
     }
@@ -365,6 +384,7 @@ impl<'a> Trial<'a> {
                 step,
                 turns: self.turns,
                 last: vec![format!("{node}: {message}")],
+                stuck: Vec::new(),
             },
             HostErrorKind::UnhookedTraffic => SystemFailureKind::UnhookedTraffic {
                 step,
@@ -466,12 +486,22 @@ impl<'a> Trial<'a> {
             if self.last_turns.len() == 20 {
                 self.last_turns.pop_front();
             }
-            self.last_turns.push_back(item.label().to_owned());
+            self.last_turns.push_back(LastTurn {
+                label: item.label().to_owned(),
+                now: self.fabric.now,
+                timer: match &item {
+                    ReadyItem::Timers { node, .. } => {
+                        self.fabric.next_timer(node).map(|due| (node.clone(), due))
+                    }
+                    ReadyItem::Message { .. } => None,
+                },
+            });
             if self.turns.saturating_sub(settle_turns_start) > limit {
                 return Err(Box::new(SystemFailureKind::NoQuiet {
                     step: self.step,
                     turns: self.turns,
-                    last: self.last_turns.iter().cloned().collect(),
+                    last: self.last_turns.iter().map(|t| t.label.clone()).collect(),
+                    stuck: stuck_timers(&self.last_turns),
                 }));
             }
             let (node, msg) = self.fabric.take(&item);
@@ -518,17 +548,17 @@ impl<'a> Trial<'a> {
 
     /// Observes every node (skipping one that ran no turn and saw no clock move since it was
     /// last observed): the snapshots keyed by node.
-    async fn observe(&mut self) -> Result<Map<String, Value>, Fail> {
+    async fn observe(&mut self, previous: &Map<String, Value>) -> Result<Map<String, Value>, Fail> {
         let mut snap = Map::new();
         let nodes: Vec<String> = self.fabric.nodes().iter().map(|n| n.name.clone()).collect();
         for node in nodes {
             let now = self.fabric.now;
-            if !self.touched.contains(&node) {
-                if let Some((v, at)) = self.observed.get(&node) {
-                    if *at == now {
-                        snap.insert(node, v.clone());
-                        continue;
-                    }
+            if !self.touched.contains(&node)
+                && self.observed.get(&node).is_some_and(|o| o.at == now)
+            {
+                if let Some(value) = previous.get(&node) {
+                    snap.insert(node, value.clone());
+                    continue;
                 }
             }
             let reply = self
@@ -557,9 +587,14 @@ impl<'a> Trial<'a> {
                     node,
                 }));
             }
-            let v = reply.result.unwrap_or(Value::Null);
-            self.observed.insert(node.clone(), (v.clone(), now));
-            snap.insert(node, v);
+            self.observed.insert(
+                node.clone(),
+                Observation {
+                    at: now,
+                    raw: OnceCell::new(),
+                },
+            );
+            snap.insert(node, reply.result.unwrap_or(Value::Null));
         }
         self.touched.clear();
         Ok(snap)
@@ -573,12 +608,14 @@ impl<'a> Trial<'a> {
     }
 
     fn world(&self, step: usize, snapshots: &Map<String, Value>, events: &[Event]) -> World {
-        let snapshots = snapshots
+        let snapshots = self
+            .observed
             .iter()
-            .filter_map(|(node, value)| {
-                serde_json::value::to_raw_value(value)
-                    .ok()
-                    .map(|raw| (node.clone(), raw))
+            .filter_map(|(node, observation)| {
+                let raw = observation
+                    .raw
+                    .get_or_init(|| serde_json::value::to_raw_value(snapshots.get(node)?).ok());
+                raw.clone().map(|raw| (node.clone(), raw))
             })
             .collect();
         World {
@@ -889,7 +926,7 @@ impl<'a> Trial<'a> {
             }
         }
         self.settle().await?;
-        let snapshots = self.observe().await?;
+        let snapshots = self.observe(snapshots).await?;
         self.last_snapshot = Some(Value::Object(snapshots.clone()));
         let world = self.world(index + 1, &snapshots, &self.events);
         let completions = std::mem::take(&mut self.completions);
@@ -966,7 +1003,8 @@ impl<'a> Trial<'a> {
             route,
             reply,
             state,
-            snapshot: Some(Value::Object(snapshots.clone())),
+            // The check succeeded, so the step can take the snapshot kept for a failure.
+            snapshot: self.last_snapshot.take(),
             events: std::mem::take(&mut self.events),
             failures: std::mem::take(&mut self.step_failures),
             streams: frame.streams.clone(),
@@ -1444,6 +1482,41 @@ impl<'a> Trial<'a> {
     }
 }
 
+/// One of the turns a `no-quiet` failure lists.
+struct LastTurn {
+    label: String,
+    now: u64,
+    /// For a turn that fired a node's timers: the node, and the time they were set for.
+    timer: Option<(String, u64)>,
+}
+
+/// The nodes that kept setting a timer for one time that had come, if `turns` did nothing else:
+/// the clock stood still, and each of them fired more than once, always for the same time. A
+/// timer that moves forward is never one, even while it's still behind the clock.
+fn stuck_timers(turns: &VecDeque<LastTurn>) -> Vec<StuckTimer> {
+    let mut nodes: BTreeMap<&str, (u64, usize)> = BTreeMap::new();
+    for turn in turns {
+        let Some((node, due)) = &turn.timer else {
+            return Vec::new();
+        };
+        let (first_due, times) = nodes.entry(node).or_insert((*due, 0));
+        *times += 1;
+        if turn.now != turns[0].now || due != first_due {
+            return Vec::new();
+        }
+    }
+    if nodes.values().any(|(_, times)| *times < 2) {
+        return Vec::new();
+    }
+    nodes
+        .into_iter()
+        .map(|(node, (due_ns, _))| StuckTimer {
+            node: node.to_owned(),
+            due_ns,
+        })
+        .collect()
+}
+
 #[allow(clippy::type_complexity)]
 fn split_export_streams(
     streams: &[crate::tape::StreamDecisions],
@@ -1583,7 +1656,7 @@ impl<'a> Trial<'a> {
         }
         self.switch.begin(None);
         self.settle().await?;
-        let snapshots = self.observe().await?;
+        let snapshots = self.observe(&Map::new()).await?;
         self.last_snapshot = Some(Value::Object(snapshots.clone()));
         let opened = self
             .ask_driver(
@@ -2532,5 +2605,46 @@ async fn run_stepper(
             }),
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `(node, due, now)` for a timers turn; an empty node is a message.
+    fn stuck(turns: impl IntoIterator<Item = (&'static str, u64, u64)>) -> Vec<(String, u64)> {
+        let turns = turns
+            .into_iter()
+            .map(|(node, due, now)| LastTurn {
+                label: String::new(),
+                now,
+                timer: (!node.is_empty()).then(|| (node.to_owned(), due)),
+            })
+            .collect();
+        stuck_timers(&turns)
+            .into_iter()
+            .map(|t| (t.node, t.due_ns))
+            .collect()
+    }
+
+    #[test]
+    fn only_timers_set_again_for_the_same_past_time_are_stuck() {
+        assert_eq!(stuck((0..20).map(|_| ("a", 5, 9))), [("a".to_owned(), 5)]);
+        // Due now, not before: setAlarm(Date.now()).
+        assert_eq!(stuck((0..20).map(|_| ("a", 9, 9))), [("a".to_owned(), 9)]);
+        let two = (0..20).map(|i| if i % 2 == 0 { ("a", 5, 9) } else { ("b", 7, 9) });
+        assert_eq!(stuck(two), [("a".to_owned(), 5), ("b".to_owned(), 7)]);
+        // Moving forward by the least there is, with the clock or behind it.
+        assert_eq!(stuck((0..20).map(|i| ("a", i, i))), []);
+        assert_eq!(stuck((0..20).map(|i| ("a", i, 99))), []);
+        assert_eq!(stuck((0..20).map(|i| ("a", 5 + i / 19, 99))), []);
+        // Many nodes each firing once, and a node that also sends messages.
+        let names = ["a", "b", "c", "d"];
+        assert_eq!(stuck(names.map(|n| (n, 5, 9))), []);
+        assert_eq!(
+            stuck([("a", 5, 9), ("a", 5, 9), ("", 0, 9), ("a", 5, 9)]),
+            []
+        );
     }
 }

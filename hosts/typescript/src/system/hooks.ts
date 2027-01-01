@@ -28,17 +28,20 @@
  * a built-in's ESM namespace at its first import, so they're wrapped once per process before the
  * app loads ({@link wrapBuiltins}) and pass through while no handler is set.
  */
-import { getEventListeners } from "node:events";
+import { EventEmitter, getEventListeners } from "node:events";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
+import { urlToHttpOptions } from "node:url";
+import { types } from "node:util";
 import { SystemFailure } from "./contract.ts";
+import { libuvErrno } from "./errno.ts";
 import { nodeLoader, setDeterministicRuntimeActive, syncBuiltinESMExports } from "./runtime-state.ts";
 import { raw, stashInternal } from "./raw.ts";
 import { installIntlWatchHooks, rawReflectApply, rawWeakMapDelete, rawWeakMapGet, rawWeakMapSet } from "./intl-watch.ts";
 import { RUNTIME, withoutCacheBuster } from "./thrown.ts";
 import { normalizeSignal } from "./signals.ts";
 import { capturedDetLibPath, hideShmEnv, isRing1Active, restoreShmEnv, tearShm } from "./tear-shm.ts";
-import { TearBunClientWebSocket, TearClientWebSocket } from "../js/ws.ts";
+import { INSTANCE, type SocketArguments, TearBunClientWebSocket, TearClientWebSocket, WsSocket, socketArguments } from "../js/ws.ts";
 import { captureContext, isGateBypassed, withoutGate } from "../builtins/async-boundary.ts";
 import {
   clearVirtualFsWatchers,
@@ -135,8 +138,10 @@ export interface NetTarget {
   fetch(input: Request | string | URL, init: RequestInit | undefined): Promise<Response>;
   /** `Bun.serve(options)`: registers the node's inbound side and returns a stand-in server. */
   captureServe(options: unknown): unknown;
-  /** `new WebSocket(url, protocols)`: an in-band client socket, or throws an escape. */
-  webSocket?(url: string, protocols: string[]): object;
+  /** The engine whose `WebSocket` global the node has; without one, the runtime's. */
+  engine?(): "bun" | "node";
+  /** `new WebSocket()`, its arguments read: an in-band client socket, or throws an escape. */
+  webSocket?(asked: SocketArguments): object;
   /** `node:http(s)` `request`/`get`: an in-band `ClientRequest`, or throws an escape. */
   httpRequest?(module: "node:http" | "node:https", get: boolean, args: unknown[]): unknown;
   /** `node:http(s)` `createServer`: a stand-in server whose `listen` binds nothing. */
@@ -284,14 +289,17 @@ export function uninstallHooks(holder: object): void {
   s.net = null;
   const saved = s.saved ?? [];
   s.saved = null;
-  for (let i = saved.length - 1; i >= 0; i--) restore(saved[i]!);
-  syncBuiltinESMExports();
-  s.appFds.clear();
-  clearVirtualFsWatchers();
-  clearPinnedWeakRefs();
-  clearVirtualAtomicsWaiters();
-  restoreShmEnv();
-  setDeterministicRuntimeActive(false);
+  try {
+    restoreAll(saved);
+  } finally {
+    syncBuiltinESMExports();
+    s.appFds.clear();
+    clearVirtualFsWatchers();
+    clearPinnedWeakRefs();
+    clearVirtualAtomicsWaiters();
+    restoreShmEnv();
+    setDeterministicRuntimeActive(false);
+  }
 }
 
 /** Whether any holder has the wrappers installed. */
@@ -462,20 +470,160 @@ export function unwrapped<T>(fn: T): T {
 
 const HOOK_FILES = /(?:[\\/](?:src|dist[\\/]host)[\\/](?:system[\\/](?:hooks|intl-watch)|builtins[\\/](?:runtime|async-boundary|globals)|effect[\\/]system[\\/]escape-watch|js[\\/](?:ws|node-http|xhr|intercept|spawn))\.[cm]?[jt]s|(?:runners[\\/](?:jest|vitest)|@tear[\\/](?:jest-runner|vitest-pool))[\\/]src[\\/](?:environment|preload|setup|dst-bridge)\.[cm]?[jt]s|[\\/]dist[\\/]runners[\\/](?:bun|jest|vitest)[\\/](?:environment|preload|setup|dst-bridge|worker-preload|pool|index|runner)\.[cm]?[jt]s)/;
 
+type CallSiteLike = {
+  toString(): string;
+  getFileName?(): string | null;
+  getScriptNameOrSourceURL?(): string | null;
+  isEval?(): boolean;
+};
+type PrepareStackTraceFn = (err: Error, sites: CallSiteLike[]) => unknown;
+
+type CapturedStack = { readonly sites: CallSiteLike[] } | { readonly stack: string };
+const rawCaptureStackTrace = typeof Error.captureStackTrace === "function" ? Error.captureStackTrace : null;
+
+/**
+ * Reads structured call sites without trusting the app's `Error.stackTraceLimit` or
+ * `Error.prepareStackTrace`, restoring exact own property descriptors (or absence) in `finally`.
+ * Passes `omit` to `Error.captureStackTrace` so neither this helper nor its caller consumes frames
+ * when `Error.stackTraceLimit` is non-writable/non-configurable. Falls back to a safe stack string
+ * (captured while `stackTraceLimit` is raised when mutable) if `Error.prepareStackTrace` cannot be
+ * installed or does not fire (e.g. `Object.freeze(Error)` or an accessor descriptor on Bun).
+ */
+// eslint-disable-next-line @typescript-eslint/no-unsafe-function-type
+function captureStack(limit = 10, omit: Function = captureStack): CapturedStack {
+  const limitDesc = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+  const prepareDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  let sites: CallSiteLike[] | null = null;
+  let limitChanged = false;
+  let prepareChanged = false;
+  try {
+    if (limitDesc?.writable) {
+      if (limitDesc.value !== limit) {
+        Error.stackTraceLimit = limit;
+        limitChanged = true;
+      }
+    } else if (limitDesc !== undefined ? limitDesc.configurable : Object.isExtensible(Error)) {
+      Object.defineProperty(Error, "stackTraceLimit", {
+        value: limit,
+        writable: true,
+        enumerable: limitDesc?.enumerable ?? false,
+        configurable: true,
+      });
+      limitChanged = true;
+    }
+    const capture: PrepareStackTraceFn = (_err, raw) => {
+      sites = raw;
+      return "";
+    };
+    if (prepareDesc?.writable) {
+      (Error as unknown as { prepareStackTrace?: PrepareStackTraceFn }).prepareStackTrace = capture;
+      prepareChanged = true;
+    } else if (!isBunRuntime && (prepareDesc !== undefined ? prepareDesc.configurable : Object.isExtensible(Error))) {
+      Object.defineProperty(Error, "prepareStackTrace", {
+        value: capture,
+        writable: true,
+        enumerable: prepareDesc?.enumerable ?? false,
+        configurable: true,
+      });
+      prepareChanged = true;
+    }
+    let raw: unknown;
+    if (rawCaptureStackTrace !== null) {
+      const target: { stack?: unknown } = {};
+      rawCaptureStackTrace.call(Error, target, omit);
+      raw = target.stack;
+    } else {
+      raw = new Error().stack;
+    }
+    if (sites !== null) return { sites };
+    return { stack: typeof raw === "string" ? raw : "" };
+  } catch {
+    return { stack: "" };
+  } finally {
+    if (prepareChanged) {
+      try {
+        if (prepareDesc === undefined) Reflect.deleteProperty(Error, "prepareStackTrace");
+        else if (prepareDesc.writable) {
+          (Error as unknown as { prepareStackTrace?: PrepareStackTraceFn }).prepareStackTrace =
+            prepareDesc.value as PrepareStackTraceFn | undefined;
+        } else if (prepareDesc.configurable) {
+          Object.defineProperty(Error, "prepareStackTrace", prepareDesc);
+        }
+      } catch {
+        // Best-effort restore.
+      }
+    }
+    if (limitChanged) {
+      try {
+        if (limitDesc === undefined) Reflect.deleteProperty(Error, "stackTraceLimit");
+        else if (limitDesc.writable) Error.stackTraceLimit = limitDesc.value as number;
+        else if (limitDesc.configurable) Object.defineProperty(Error, "stackTraceLimit", limitDesc);
+      } catch {
+        // Best-effort restore.
+      }
+    }
+  }
+}
+
+/** Whether Node or Bun's own runtime code made this call, not the app. */
+function calledFromRuntimeInternal(): boolean {
+  const captured = captureStack(10, calledFromRuntimeInternal);
+  if ("sites" in captured) {
+    for (const site of captured.sites) {
+      const file = site.getFileName?.() ?? "";
+      if (HOOK_FILES.test(file)) continue;
+      if (site.isEval?.()) return false;
+      return file.startsWith("node:") || file.startsWith("native:") || file.startsWith("internal:");
+    }
+    return false;
+  }
+  if (!captured.stack) return false;
+  const frames = captured.stack.split("\n");
+  for (let i = 1; i < frames.length; i++) {
+    const frame = frames[i]!;
+    if (HOOK_FILES.test(frame)) continue;
+    return RUNTIME.some((r) => frame.includes(r));
+  }
+  return false;
+}
+
 /**
  * The first stack frame outside tear's hooks and the runtime's own code (Node's `node:internal`
  * and `new Promise (<anonymous>)` behind `util.promisify`, Bun's native frames): where the app
  * called the global. Without the
  * module cache-buster, so a warm host reports the same site in every trial.
  *
- * `stack` lets a test pass a fixed frame list instead of the live one.
+ * `stack` lets a test pass a fixed frame list instead of the live one. Live capture reads call
+ * sites directly so an app's `Error.stackTraceLimit` or `Error.prepareStackTrace` cannot hide or
+ * abort escape recording.
  */
-export function callSite(stack: string = new Error().stack ?? ""): string {
-  const frames = stack
-    .split("\n")
-    .slice(1)
-    .map((l) => withoutCacheBuster(l.trim()))
-    .filter((l) => l.startsWith("at "));
+export function callSite(stack?: string): string {
+  let frames: string[];
+  if (stack !== undefined) {
+    frames = stack
+      .split("\n")
+      .slice(1)
+      .map((l) => withoutCacheBuster(l.trim()))
+      .filter((l) => l.startsWith("at "));
+  } else {
+    const captured = captureStack(16, callSite);
+    if ("sites" in captured) {
+      frames = [];
+      for (const site of captured.sites) {
+        try {
+          frames.push(`at ${withoutCacheBuster(site.toString())}`);
+        } catch {
+          // Ignore an unreadable site.
+        }
+      }
+    } else {
+      frames = captured.stack
+        .split("\n")
+        .slice(1)
+        .map((l) => withoutCacheBuster(l.trim()))
+        .filter((l) => l.startsWith("at "));
+    }
+  }
   // A frame with no file (`new Promise (<anonymous>)`, under `util.promisify`) isn't a site either.
   const app = frames.find((f) => !HOOK_FILES.test(f) && !f.includes("native") && !f.endsWith("(<anonymous>)") && !RUNTIME.some((r) => f.includes(r)));
   return app ?? frames.find((f) => !HOOK_FILES.test(f)) ?? "at <unknown>";
@@ -582,6 +730,19 @@ function restore({ target, key, descriptor }: Saved): void {
   }
 }
 
+/** Restores every entry, last first, then throws the first failure: what an app froze mustn't leave the rest hooked. */
+function restoreAll(saved: readonly Saved[]): void {
+  let failure: unknown;
+  for (let i = saved.length - 1; i >= 0; i--) {
+    try {
+      restore(saved[i]!);
+    } catch (err) {
+      failure ??= err;
+    }
+  }
+  if (failure !== undefined) throw failure;
+}
+
 const msOf = (ns: bigint) => Number(ns / 1_000_000n);
 
 const TIMEOUT_MAX_MS = 2_147_483_647;
@@ -682,9 +843,6 @@ function isIntegerTypedArray(value: unknown): value is ArrayBufferView {
 let rawVmIsContext: ((sandbox: object) => boolean) | null = null;
 let rawVmRunInContext: ((code: string, contextifiedObject: object) => unknown) | null = null;
 
-type CallSiteLike = { toString(): string; getFileName?(): string | null; getScriptNameOrSourceURL?(): string | null };
-type PrepareStackTraceFn = (err: Error, sites: CallSiteLike[]) => unknown;
-
 function makePrepareStackTrace(prevPrepare: PrepareStackTraceFn | undefined): PrepareStackTraceFn {
   const scrubSite = (site: CallSiteLike): CallSiteLike =>
     new Proxy(site, {
@@ -764,7 +922,7 @@ function nextVirtualChildPid(handler: TimeHandler): number {
 function makeEsrchError(): NodeJS.ErrnoException {
   const err = new Error("kill ESRCH") as NodeJS.ErrnoException;
   err.code = "ESRCH";
-  err.errno = -3;
+  err.errno = libuvErrno("ESRCH");
   err.syscall = "kill";
   return err;
 }
@@ -856,12 +1014,22 @@ const X25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex
 
 /** Whether Node's `fetch` and `Request` code made this call, not the app. */
 function calledFromUndici(): boolean {
-  const stack = new Error().stack;
-  if (!stack) return false;
-  const frames = stack.split("\n");
+  const captured = captureStack(10, calledFromUndici);
+  if ("sites" in captured) {
+    for (const site of captured.sites) {
+      const file = site.getFileName?.() ?? "";
+      if (HOOK_FILES.test(file)) continue;
+      if (site.isEval?.()) return false;
+      return file.startsWith("node:internal/deps/undici/");
+    }
+    return false;
+  }
+  if (!captured.stack) return false;
+  const frames = captured.stack.split("\n");
   for (let i = 1; i < frames.length; i++) {
     const frame = frames[i]!;
     if (HOOK_FILES.test(frame)) continue;
+    if (/^\s*at eval \(/.test(frame)) return false;
     return frame.includes("node:internal/deps/undici/");
   }
   return false;
@@ -1282,11 +1450,6 @@ function install(s: HookState): Saved[] {
     const rawAllocUnsafe = Buffer.allocUnsafe;
     const rawAllocUnsafeSlow = Buffer.allocUnsafeSlow;
     const rawAlloc = Buffer.alloc;
-    const calledFromRuntimeInternal = (): boolean => {
-      const stack = new Error().stack ?? "";
-      const caller = stack.split("\n")[3] ?? "";
-      return RUNTIME.some((r) => caller.includes(r));
-    };
     set(Buffer, "allocUnsafe", function allocUnsafe(size: number): Buffer {
       const c = h();
       if (c === null) return rawAllocUnsafe(size);
@@ -1385,7 +1548,7 @@ function install(s: HookState): Saved[] {
     const rawDeref = RawWeakRef.prototype.deref;
     set(RawWeakRef.prototype, "deref", function deref<T extends object>(this: WeakRef<T>): T | undefined {
       const c = h();
-      if (c !== null && c.mode === "watch" && !calledFromUndici()) throw escapeOn(c, "unhooked-time", "WeakRef.prototype.deref()");
+      if (c !== null && c.mode === "watch" && (isBunRuntime || !calledFromUndici())) throw escapeOn(c, "unhooked-time", "WeakRef.prototype.deref()");
       const pinned = pinnedWeakRefs.get(this as object);
       if (pinned !== undefined) return pinned.target as T;
       return rawDeref.call(this) as T | undefined;
@@ -1393,7 +1556,7 @@ function install(s: HookState): Saved[] {
     const TearWeakRef = function WeakRef<T extends object>(this: unknown, target: T): WeakRef<T> {
       if (new.target === undefined) throw new TypeError("Constructor WeakRef requires 'new'");
       const c = h();
-      if (c !== null && c.mode === "watch" && !calledFromUndici()) throw escapeOn(c, "unhooked-time", "new WeakRef()");
+      if (c !== null && c.mode === "watch" && (isBunRuntime || !calledFromUndici())) throw escapeOn(c, "unhooked-time", "new WeakRef()");
       const targetCtor = (new.target as unknown) === (TearWeakRef as unknown) ? RawWeakRef : new.target;
       const inst = Reflect.construct(RawWeakRef, [target], targetCtor) as WeakRef<T>;
       if (c !== null && target !== null && (typeof target === "object" || typeof target === "function")) {
@@ -1528,11 +1691,6 @@ function install(s: HookState): Saved[] {
   const rawBinding = proc["binding"];
   if (typeof rawBinding === "function") {
     const BLOCKED_BINDINGS = new Set(["spawn_sync", "os", "fs", "tcp_wrap", "udp_wrap", "pipe_wrap", "cares_wrap", "process_wrap", "inspector"]);
-    const calledFromRuntimeInternalBinding = (): boolean => {
-      const stack = new Error().stack ?? "";
-      const caller = stack.split("\n")[3] ?? "";
-      return RUNTIME.some((r) => caller.includes(r));
-    };
     try {
       const bufBinding = (rawBinding as AnyFn).call(process, "buffer") as Record<string, unknown> | undefined;
       const rawCreateUnsafe = bufBinding?.["createUnsafeArrayBuffer"];
@@ -1540,7 +1698,7 @@ function install(s: HookState): Saved[] {
         set(bufBinding, "createUnsafeArrayBuffer", function createUnsafeArrayBuffer(size: number): ArrayBuffer {
           const c = h();
           if (c === null) return (rawCreateUnsafe as AnyFn)(size) as ArrayBuffer;
-          if (c.mode === "watch" && !calledFromRuntimeInternalBinding()) {
+          if (c.mode === "watch" && !calledFromRuntimeInternal()) {
             throw escapeOn(c, "unhooked-time", "process.binding('buffer').createUnsafeArrayBuffer()");
           }
           return new ArrayBuffer(size);
@@ -1622,7 +1780,9 @@ function install(s: HookState): Saved[] {
       set(bun, "gc", function gc(this: unknown, ...args: unknown[]) {
         const c = h();
         if (c === null) return rawGc.apply(bun, args);
-        throw escapeOn(c, "unhooked-time", "Bun.gc()");
+        // Only a request to free memory, and an app can't see one: WeakRef targets are pinned (T56)
+        // and FinalizationRegistry never fires. The real one returns the heap's size, which varies.
+        return 0;
       });
     }
     if (typeof bun["sleepSync"] === "function") {
@@ -1643,15 +1803,10 @@ function install(s: HookState): Saved[] {
     }
     if (typeof bun["allocUnsafe"] === "function") {
       const rawBunAllocUnsafe = bun["allocUnsafe"] as AnyFn;
-      const calledFromRuntimeInternalBun = (): boolean => {
-        const stack = new Error().stack ?? "";
-        const caller = stack.split("\n")[3] ?? "";
-        return RUNTIME.some((r) => caller.includes(r));
-      };
       set(bun, "allocUnsafe", function allocUnsafe(size: number): Uint8Array {
         const c = h();
         if (c === null) return rawBunAllocUnsafe.call(bun, size) as Uint8Array;
-        if (c.mode === "watch" && !calledFromRuntimeInternalBun()) {
+        if (c.mode === "watch" && !calledFromRuntimeInternal()) {
           throw escapeOn(c, "unhooked-time", "Bun.allocUnsafe()");
         }
         return new Uint8Array(size);
@@ -1791,26 +1946,42 @@ function install(s: HookState): Saved[] {
   if (RawWebSocket !== undefined) {
     const TearWebSocket = function WebSocket(this: unknown, url: string | URL, protocols?: string | string[] | Record<string, unknown>): unknown {
       const c = h();
-      watched(c, "unhooked-traffic", `new WebSocket(${String(url)})`);
       const t = currentNetTarget();
-      if (t !== null) {
-        if (t.webSocket === undefined) throw t.escape("WebSocket", String(url));
-        const list = typeof protocols === "string" ? [protocols] : Array.isArray(protocols) ? protocols : [];
-        return t.webSocket(String(url), list);
+      // The real one reads its own arguments.
+      if (t === null && (c === null ? state().targets.size === 0 : c.mode !== "watch" && hasRing1TrafficPolicy())) {
+        return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], new.target ?? TearWebSocket);
       }
-      refuseOffTurn(c, "WebSocket", String(url));
-      if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new WebSocket(${String(url)})`);
-      const targetCtor = (new.target as unknown) === (TearWebSocket as unknown) || new.target === undefined ? RawWebSocket : new.target;
-      return Reflect.construct(RawWebSocket, protocols === undefined ? [url] : [url, protocols], targetCtor);
+      // Bad arguments throw whatever the destination, and open nothing: they aren't an escape.
+      const asked = socketArguments(t?.engine?.() ?? (isBunRuntime ? "bun" : "node"), url, protocols);
+      watched(c, "unhooked-traffic", `new WebSocket(${asked.url})`);
+      if (t !== null) {
+        if (t.webSocket === undefined) throw t.escape("WebSocket", asked.url);
+        const socket = t.webSocket(asked) as TearClientWebSocket;
+        if (new.target === undefined || (new.target as unknown) === TearWebSocket) return socket;
+        // An object apart, so the subclass's members never replace the socket's own.
+        const instance = Reflect.construct(EventTarget, [], new.target) as EventTarget;
+        socket[INSTANCE] = instance;
+        inBandSockets.set(instance, socket);
+        routeAccessors();
+        return instance;
+      }
+      refuseOffTurn(c, "WebSocket", asked.url);
+      throw escapeOn(c!, "unhooked-traffic", `new WebSocket(${asked.url})`);
     } as unknown as typeof WebSocket;
-    Object.defineProperty(TearWebSocket, "prototype", { value: RawWebSocket.prototype, writable: false });
+    const { proto, routeAccessors } = socketPrototype(RawWebSocket.prototype, SOCKET_KEYS, inBandSocket);
+    // `proto` inherits its `constructor`, set on the native one below: an app may freeze `proto`, for good.
+    // One the app gives it goes with the trial.
+    saved.push({ target: proto, key: "constructor", descriptor: undefined });
+    Object.defineProperty(TearWebSocket, "prototype", { value: proto, writable: false });
+    // Node knows an EventTarget by a static of its class, which a subclass inherits through this one.
+    Object.setPrototypeOf(TearWebSocket, EventTarget);
     Object.defineProperty(TearWebSocket, Symbol.hasInstance, {
       value(this: unknown, value: unknown): boolean {
         if (Function.prototype[Symbol.hasInstance].call(this, value)) return true;
         if (this !== TearWebSocket || typeof value !== "object" || value === null) return false;
-        if (value === TearBunClientWebSocket.prototype) return false;
+        if (value === proto || value === TearBunClientWebSocket.prototype) return false;
         for (let p = Object.getPrototypeOf(value); p !== null; p = Object.getPrototypeOf(p)) {
-          if (p === TearClientWebSocket.prototype) return true;
+          if (p === RawWebSocket.prototype || p === TearClientWebSocket.prototype) return true;
         }
         return false;
       },
@@ -2200,6 +2371,60 @@ let tearXhr: unknown;
 /** Response headers a script never reads through XMLHttpRequest (forbidden response-header names). */
 const HIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
 
+// The text of a body follows Chromium, as `browser()`'s XMLHttpRequest does (`hosts/browser/src/page/shim.js`).
+
+const MIME_ESSENCE = /^[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+$/;
+/** A type `overrideMimeType()` takes: every parameter needs a value, and only spaces and tabs can stand around it. */
+const MEDIA_TYPE = /^[ \t]*[\w!#$%&'*+.^`|~-]+\/[\w!#$%&'*+.^`|~-]+[ \t]*(;[ \t]*[\w!#$%&'*+.^`{|}~\x7f-]+[ \t]*=[ \t]*([\w!#$%&'*+.^`{|}~\x7f-]+|"(\\[^]|[^"\\])*")[ \t]*)*$/;
+/** The encoding in an XML declaration. Only the first `encoding` counts, even if it has no value. */
+const XML_ENCODING = /^<\?xml[^>]*?encoding(?:[^!-\x7f]*=[^!-\x7f]*(["'])([^\t\n\f\r >]*?)\1)?/;
+
+/** Encodings browsers know but don't decode: a whole body becomes one U+FFFD. TextDecoder refuses the names. */
+const REPLACEMENT = /^(csiso2022kr|hz-gb-2312|iso-2022-(cn(-ext)?|kr)|replacement)$/i;
+
+/** Whether a response is XML, as one with no type or a broken one is, and the charset it names. */
+function xhrMime(own: string | null, override: string | null): { xml: boolean; charset: string } {
+  const essence = (override ?? own ?? "").split(";")[0]!.trim().toLowerCase();
+  // Chromium finds no charset in an overriding type that starts with the word, and then keeps the response's own.
+  let charset = (override !== null && !/^charset/i.test(override) && /[\0- ;]charset[\0- ]*=[\0- "']*([^\0- "';]*)/i.exec(override)?.[1]) || "";
+  for (const p of (own ?? "").split(";").slice(1)) charset ||= /^\s*charset\s*=\s*"?([^"\s]+)/i.exec(p)?.[1] ?? "";
+  return { xml: !MIME_ESSENCE.test(essence) || /^(text|application)\/xml$|[^/]\+xml$/.test(essence), charset };
+}
+
+/** Decodes a body by its byte order mark, then by its charset, then by its XML declaration if it's `xml`, then as UTF-8. */
+function xhrText(body: ArrayBuffer, { xml, charset }: { xml: boolean; charset: string }): string {
+  const bytes = new Uint8Array(body);
+  const decode = (name: string, inText = false): string | null => {
+    if (REPLACEMENT.test(name)) return bytes.length === 0 ? "" : "\ufffd";
+    let d: TextDecoder;
+    try {
+      d = new TextDecoder(name as ConstructorParameters<typeof TextDecoder>[0]);
+    } catch {
+      return null;
+    }
+    const utf16 = d.encoding.startsWith("utf-16");
+    // A declaration that could be read so far isn't in UTF-16, whatever it says.
+    if (utf16 && inText) return decode("utf-8");
+    // Half a UTF-16 character at the end is dropped, where a flushed TextDecoder gives U+FFFD.
+    return d.decode(bytes, { stream: utf16 });
+  };
+  const [a, b, c] = bytes;
+  const mark = a === 0xef && b === 0xbb && c === 0xbf ? "utf-8" : a === 0xff && b === 0xfe ? "utf-16le" : a === 0xfe && b === 0xff ? "utf-16be" : "";
+  let text = decode(mark || charset);
+  if (text === null && xml && bytes.length >= 8) {
+    const latin1 = (end: number) => new TextDecoder("latin1").decode(bytes.subarray(0, end));
+    const start = latin1(6);
+    // UTF-16 shows in the first bytes, even if the declaration never ends.
+    if (start === "<\0?\0x\0") text = decode("utf-16le");
+    else if (start === "\0<\0?\0x") text = decode("utf-16be");
+    else if (start.startsWith("<?xml")) {
+      const declared = XML_ENCODING.exec(latin1(bytes.indexOf(0x3e) + 1))?.[2];
+      if (declared !== undefined) text = decode(declared, true);
+    }
+  }
+  return text ?? decode("utf-8")!;
+}
+
 function makeXhr(): unknown {
   const UNSENT = 0;
   const OPENED = 1;
@@ -2223,7 +2448,6 @@ function makeXhr(): unknown {
     responseURL = "";
     responseType: "" | "text" | "json" | "arraybuffer" | "blob" = "";
     response: unknown = "";
-    responseText = "";
     timeout = 0;
     withCredentials = false;
     readonly upload = new EventTarget();
@@ -2237,9 +2461,11 @@ function makeXhr(): unknown {
     onprogress: ((ev: Event) => unknown) | null = null;
     private method = "GET";
     private url = "";
-    private readonly requestHeaders = new Headers();
+    private requestHeaders = new Headers();
     private responseHeaders: Headers | null = null;
+    private text = "";
     private controller: AbortController | null = null;
+    private override: string | null = null;
 
     constructor() {
       super();
@@ -2247,8 +2473,32 @@ function makeXhr(): unknown {
       watched(c, "unhooked-traffic", "new XMLHttpRequest()");
     }
 
+    get responseText(): string {
+      if (this.responseType !== "" && this.responseType !== "text") {
+        throw new DOMException(
+          `The value is only accessible if the object's 'responseType' is '' or 'text' (was '${this.responseType}').`,
+          "InvalidStateError",
+        );
+      }
+      return this.text;
+    }
+
+    private clearResponse(): void {
+      this.status = 0;
+      this.statusText = "";
+      this.responseURL = "";
+      this.responseHeaders = null;
+      this.text = "";
+      this.response = this.responseType === "" || this.responseType === "text" ? "" : null;
+    }
+
     open(method: string, url: string | URL, async = true): void {
       if (async === false) throw new DOMException("synchronous XMLHttpRequest isn't supported under tear", "InvalidAccessError");
+      const prev = this.controller;
+      this.controller = null;
+      prev?.abort(new DOMException("The operation was aborted.", "AbortError"));
+      this.clearResponse();
+      this.requestHeaders = new Headers();
       this.method = method.toUpperCase();
       this.url = String(url);
       this.readyState = OPENED;
@@ -2275,7 +2525,11 @@ function makeXhr(): unknown {
       return out;
     }
 
-    overrideMimeType(_mime: string): void {}
+    overrideMimeType(mime: string): void {
+      if (this.readyState >= LOADING) throw new DOMException("overrideMimeType once the response is loading", "InvalidStateError");
+      const type = String(mime);
+      this.override = MEDIA_TYPE.test(type) ? type : "application/octet-stream";
+    }
 
     send(body?: RequestInit["body"]): void {
       if (this.readyState !== OPENED) throw new DOMException("send before open", "InvalidStateError");
@@ -2293,8 +2547,8 @@ function makeXhr(): unknown {
       const onError = (err: unknown): void => {
         if (this.controller !== controller) return;
         this.controller = null;
+        this.clearResponse();
         this.readyState = DONE;
-        this.status = 0;
         this.fire("readystatechange");
         this.fire(err instanceof DOMException && err.name === "AbortError" ? "abort" : "error");
         this.fire("loadend");
@@ -2320,8 +2574,12 @@ function makeXhr(): unknown {
           return;
         }
         if (this.controller !== controller) return;
-        const text = new TextDecoder().decode(buf);
-        this.responseText = this.responseType === "" || this.responseType === "text" ? text : "";
+        const isText = this.responseType === "" || this.responseType === "text";
+        const mime = xhrMime(res.headers.get("content-type"), this.override);
+        // JSON is always UTF-8, and `"text"` takes no notice of an XML declaration.
+        const text = isText ? xhrText(buf, { ...mime, xml: mime.xml && this.responseType === "" }) : new TextDecoder().decode(buf);
+        this.controller = null;
+        this.text = isText ? text : "";
         this.response =
           this.responseType === "json"
             ? safeJson(text)
@@ -2340,15 +2598,19 @@ function makeXhr(): unknown {
 
     abort(): void {
       const c = this.controller;
-      if (c === null) return;
-      this.controller = null;
-      c.abort(new DOMException("The operation was aborted.", "AbortError"));
-      this.readyState = DONE;
-      this.status = 0;
-      this.fire("readystatechange");
-      this.fire("abort");
-      this.fire("loadend");
-      this.readyState = UNSENT;
+      if (c !== null) {
+        this.controller = null;
+        c.abort(new DOMException("The operation was aborted.", "AbortError"));
+        this.clearResponse();
+        this.readyState = DONE;
+        this.fire("readystatechange");
+        this.fire("abort");
+        this.fire("loadend");
+        this.readyState = UNSENT;
+      } else if (this.readyState === DONE) {
+        this.clearResponse();
+        this.readyState = UNSENT;
+      }
     }
 
     private fire(type: string): void {
@@ -2371,15 +2633,43 @@ function safeJson(text: string): unknown {
 
 // --- Destinations, for escape messages.
 
+/** What `node:http` reads of its options to connect. */
+export interface HttpOptions {
+  protocol?: unknown;
+  hostname?: unknown;
+  host?: unknown;
+  port?: unknown;
+  defaultPort?: unknown;
+  path?: unknown;
+  socketPath?: unknown;
+  agent?: { protocol?: unknown; defaultPort?: unknown } | null;
+}
+
+/** The options of a `node:http` call, over its URL's, as the engine merges them. */
+export function httpOptions(args: unknown[]): HttpOptions {
+  const [input, options] = args.map((a) => (typeof a === "function" ? undefined : a)); // a callback's properties aren't options
+  const like = input as (URL & { auth?: unknown; path?: unknown }) | null | undefined;
+  const url = typeof input === "string" ? new URL(input) : like?.href && like.protocol && like.auth === undefined && like.path === undefined ? like : null;
+  return (url === null ? { ...(input as object) } : { ...urlToHttpOptions(url), ...(options as object) }) as HttpOptions;
+}
+
+/** The URL `node:http` connects to. A host that only reads as a peer's once parsed (`peer/x`, `x@peer`) gives one that's invalid, so no node's. */
+export function httpAddress(o: HttpOptions, protocol = "http:"): string {
+  if (o.socketPath) return `unix:${o.socketPath as string}`;
+  const host = encodeURIComponent(String(o.hostname || o.host || "localhost")).replaceAll("%3A", ":");
+  const path = String(o.path || "/");
+  const scheme = (o.protocol || protocol) as string;
+  const url = `${scheme}//${host.includes(":") ? `[${host}]` : host}:${Number(o.port || o.defaultPort || o.agent?.defaultPort || (scheme === "https:" ? 443 : 80))}${path.startsWith("/") ? "" : "/"}${path}`;
+  return URL.canParse(url) ? new URL(url).href : url;
+}
+
 /** Where a `node:http`-style call was going, for the error. */
 export function httpDestination(args: unknown[], protocol = "http:"): string {
-  const [a, b] = args;
-  if (typeof a === "string") return a;
-  if (a instanceof URL) return a.href;
-  const o = (a ?? b) as { protocol?: string; host?: string; hostname?: string; port?: number | string; path?: string } | undefined;
-  if (o === undefined || typeof o !== "object") return "(no destination)";
-  const host = o.hostname ?? o.host ?? "localhost";
-  return `${o.protocol ?? protocol}//${host}${o.port === undefined ? "" : `:${o.port}`}${o.path ?? "/"}`;
+  try {
+    return httpAddress(httpOptions(args), protocol);
+  } catch {
+    return typeof args[0] === "string" ? args[0] : "(no destination)";
+  }
 }
 
 function socketDestination(args: unknown[]): string {
@@ -2443,14 +2733,26 @@ function setModuleProp(mod: Mod, key: string, value: unknown): void {
 /**
  * `original`, refused while tear's network is in charge. It keeps the original's properties, and
  * its `util.promisify.custom` is guarded the same way (`promisify(dns.lookup)` resolves to
- * `{ address, family }`, as the original's does).
+ * `{ address, family }`, as the original's does). A call `local` gives arguments for never leaves
+ * the process: while a platform runs its node, the original gets those instead.
  */
-function guardFn(api: string, original: unknown, where: (args: unknown[]) => string, policy: BlockPolicy = "traffic"): AnyFn {
+function guardFn(
+  api: string,
+  original: unknown,
+  where: (args: unknown[]) => string,
+  policy: BlockPolicy = "traffic",
+  local?: (args: unknown[]) => unknown[] | null,
+): AnyFn {
   const fn = original as AnyFn | undefined;
+  const admit = (args: unknown[]): unknown[] => {
+    const inside = local === undefined || currentNetTarget() === null ? null : local(args);
+    if (inside === null) blocked(api, where(args), policy);
+    return inside ?? args;
+  };
   const wrapped = function (this: unknown, ...args: unknown[]) {
-    blocked(api, where(args), policy);
+    const admitted = admit(args);
     if (fn === undefined) throw new TypeError(`${api} is not available`);
-    return fn.apply(this, args);
+    return fn.apply(this, admitted);
   };
   if (fn === undefined) return wrapped;
   keepProps(wrapped, fn);
@@ -2458,8 +2760,7 @@ function guardFn(api: string, original: unknown, where: (args: unknown[]) => str
   if (typeof custom === "function") {
     Object.defineProperty(wrapped, PROMISIFY_CUSTOM, {
       value: function (this: unknown, ...args: unknown[]) {
-        blocked(api, where(args), policy);
-        return (custom as AnyFn).apply(this, args);
+        return (custom as AnyFn).apply(this, admit(args));
       },
       configurable: true,
       writable: true,
@@ -2468,7 +2769,7 @@ function guardFn(api: string, original: unknown, where: (args: unknown[]) => str
   return wrapped;
 }
 
-/** `node:dns` (and `node:dns/promises`) lookups: tear's network resolves no name, so any is the real DNS. */
+/** `node:dns` (and `node:dns/promises`) lookups: tear's network resolves no name but `localhost` (`localhostLookup`), so any other is the real DNS. */
 const DNS_LOOKUPS = [
   "lookup", "lookupService", "resolve", "resolve4", "resolve6", "resolveAny", "resolveCaa", "resolveCname", "resolveMx",
   "resolveNaptr", "resolveNs", "resolvePtr", "resolveSoa", "resolveSrv", "resolveTxt", "reverse",
@@ -2484,6 +2785,17 @@ function describeArg(v: unknown): string {
   if (typeof v === "string") return `type string ('${v}')`;
   if (typeof v === "number") return `type number (${v})`;
   return v === null || v === undefined ? String(v) : `type ${typeof v}`;
+}
+
+/**
+ * `lookup("localhost")` asked for the loopback address itself: `127.0.0.1`, or `::1` for family 6.
+ * The engine still checks the options, and answers an address on the next tick, resolving nothing.
+ */
+function localhostLookup(args: unknown[]): unknown[] | null {
+  const [name, options] = args;
+  if (typeof name !== "string" || name.toLowerCase() !== "localhost") return null;
+  const family = typeof options === "object" && options !== null ? (options as { family?: unknown }).family : options;
+  return [family === 6 || family === "IPv6" ? "::1" : "127.0.0.1", ...args.slice(1)];
 }
 
 function dnsDestination(args: unknown[]): string {
@@ -2999,6 +3311,97 @@ function trackBlob<T extends Blob>(blob: T, path: string): T {
   return blob;
 }
 
+/** The in-band socket behind each instance of an app's own subclass of the `WebSocket` global. */
+const inBandSockets = new WeakMap<object, TearClientWebSocket>();
+const inBandSocket = (self: object) => rawReflectApply(rawWeakMapGet, inBandSockets, [self]) as TearClientWebSocket | undefined;
+/** What a node's socket has. The rest, like Bun's `pause`, stays native. */
+const SOCKET_KEYS = ["url", "readyState", "bufferedAmount", "protocol", "extensions", "binaryType", "onopen", "onmessage", "onerror", "onclose", "send", "close", "ping", "pong", "terminate"];
+
+interface SocketPrototype {
+  readonly proto: object;
+  /** Called for each in-band instance of a subclass. Until the first, the accessors only run the native ones, which is much faster for real sockets. */
+  readonly routeAccessors: () => void;
+}
+
+const socketPrototypes = new WeakMap<object, SocketPrototype>();
+
+/**
+ * The prototype of a hooked `WebSocket`, the global or `ws`'s, and so of the real sockets it makes.
+ * Its `keys` are those of the instance's `inBand` socket, `super` calls included, or native without
+ * one. One per native prototype, so an app's classes and patches carry over between trials. For the
+ * global it's an object over native, which uninstalling leaves as it was. For `ws`, which stays
+ * wrapped, `proto` is native itself.
+ */
+function socketPrototype(native: object, keys: readonly string[], inBand: (self: object) => object | undefined, proto = Object.create(native) as object): SocketPrototype {
+  const known = socketPrototypes.get(native);
+  if (known !== undefined) return known;
+  // Whether to run what a route replaced, as reading the key again would find the route, or an app's
+  // patch a second time. In-band sockets are on `native` too without the `ws` package.
+  const replaced = (socket: object | undefined) => proto === native && (socket === undefined || Object.prototype.isPrototypeOf.call(native, socket));
+  const routes: (() => void)[] = [];
+  for (const key of keys) {
+    const descriptor = Object.getOwnPropertyDescriptor(native, key);
+    if (descriptor === undefined) continue;
+    const { get, set, value } = descriptor;
+    if (typeof value === "function") {
+      // Routed from the start: an app's patch may keep the method it replaces, and call it on any instance.
+      const method = {
+        [key](this: object, ...args: unknown[]): unknown {
+          let socket = inBand(this);
+          if (socket !== undefined && !(key in socket)) socket = undefined;
+          // Read on each call: `native` may be patched after this, as `cloudflare()` patches `close`.
+          const run = replaced(socket) ? value : Reflect.get(socket ?? native, key);
+          return rawReflectApply(run as AnyFn, socket ?? this, args);
+        },
+      };
+      descriptor.value = Object.defineProperty(method[key]!, "length", { value: value.length });
+      Object.defineProperty(proto, key, descriptor);
+    } else if (get !== undefined) {
+      const accessor = (getter: AnyFn, setter: AnyFn): PropertyDescriptor => ({
+        ...descriptor,
+        get: Object.defineProperty(getter, "name", { value: get.name }),
+        set: set && Object.defineProperty(setter, "name", { value: set.name }),
+      });
+      // In place at once, as an app may wrap it or freeze `proto`: from then on, only `slot` can change.
+      // It's a property of a constant object because a variable is slow on Node, and a flag on Bun.
+      const slot = { get, set };
+      const forward = accessor(
+        function (this: object) {
+          return slot.get.call(this);
+        },
+        function (this: object, value: unknown) {
+          slot.set!.call(this, value);
+        },
+      );
+      const routed = accessor(
+        function (this: object) {
+          const socket = inBand(this);
+          if (socket === undefined) return get.call(this);
+          return replaced(socket) ? get.call(socket) : Reflect.get(socket, key);
+        },
+        function (this: object, value: unknown) {
+          const socket = inBand(this);
+          if (socket === undefined || replaced(socket)) set!.call(socket ?? this, value);
+          else Reflect.set(socket, key, value);
+        },
+      );
+      Object.defineProperty(proto, key, forward);
+      routes.push(() => {
+        slot.get = routed.get!;
+        slot.set = routed.set;
+        // Without the forwarder, which is slow on Node once `slot` has changed. Not over what an app or a
+        // spy put there, and a frozen `proto` keeps the forwarder. Only `get` and `set`: an app may have
+        // changed `enumerable`.
+        const now = Object.getOwnPropertyDescriptor(proto, key);
+        if (now?.get === forward.get && now?.set === forward.set) Reflect.defineProperty(proto, key, { get: routed.get, set: routed.set });
+      });
+    }
+  }
+  const made = { proto, routeAccessors: () => routes.forEach((route) => route()) };
+  socketPrototypes.set(native, made);
+  return made;
+}
+
 type BlobClass = new (parts?: Iterable<unknown>, ...rest: unknown[]) => Blob;
 const blobClasses = new WeakMap<BlobClass, BlobClass>();
 
@@ -3058,8 +3461,9 @@ function wrapFs(fs: Mod): void {
   const openAsBlob = fs["openAsBlob"];
   if (typeof openAsBlob === "function") {
     fs["openAsBlob"] = keepProps(function (this: unknown, ...args: unknown[]) {
-      const opened = () => (openAsBlob as AnyFn).apply(this, args) as Promise<Blob>;
-      return gateLocalIo(opLabel("fs.openAsBlob", args[0]), opened).then((blob) => trackBlob(blob, String(args[0])));
+      // Node checks the file in the call itself, and throws there: only the promise is held.
+      const opened = (openAsBlob as AnyFn).apply(this, args) as Promise<Blob>;
+      return gateLocalIo(opLabel("fs.openAsBlob", args[0]), () => opened).then((blob) => trackBlob(blob, String(args[0])));
     }, openAsBlob as AnyFn);
   }
   const s = state();
@@ -3931,6 +4335,8 @@ function wrapHttp(name: "node:http" | "node:https", m: Mod): void {
 }
 
 const WRAPPED_WS = new WeakSet<object>();
+/** On each instance of an app's own subclass of `ws`'s `WebSocket`: its in-band socket. A property, so it's there through a `Proxy` too. */
+const WS_SOCKET: unique symbol = Symbol("tear.ws.socket");
 
 /**
  * Bun's built-in `ws` (its `WebSocketServer` and `WebSocket` exports): in-band through the
@@ -3940,7 +4346,7 @@ const WRAPPED_WS = new WeakSet<object>();
 export function wrapWs(m: Mod): void {
   if (WRAPPED_WS.has(m)) return;
   WRAPPED_WS.add(m);
-  const wrap = (key: string, make: (t: NetTarget) => ((args: unknown[]) => object) | undefined, api: string, checks: readonly string[] = []) => {
+  const wrap = (key: string, make: (t: NetTarget) => ((args: unknown[], target: Function | undefined) => object) | undefined, api: string, checks: readonly string[] = []) => {
     const Raw = m[key] as (new (...args: unknown[]) => object) | undefined;
     if (typeof Raw !== "function") return;
     const Wrapped = function (this: unknown, ...args: unknown[]) {
@@ -3953,7 +4359,7 @@ export function wrapWs(m: Mod): void {
         // The stand-in isn't an instance of the app's subclass, so it would skip a check made there.
         const own = checks.find((name) => new.target !== undefined && (new.target.prototype as Mod)[name] !== (Raw.prototype as Mod)[name]);
         if (own !== undefined) throw t.escape(api, `a subclass's ${own}() (not hooked: it would never check a client)`);
-        return f(args);
+        return f(args, new.target);
       }
       refuseOffTurn(c, api, String(args[0] ?? "a server"));
       if (c !== null && !hasRing1TrafficPolicy()) throw escapeOn(c, "unhooked-traffic", `new ${api}()`);
@@ -3984,7 +4390,39 @@ export function wrapWs(m: Mod): void {
   }
   wrap("WebSocketServer", (t) => t.wsServer?.bind(t), "ws WebSocketServer", ["shouldHandle", "handleUpgrade"]);
   wrap("Server", (t) => t.wsServer?.bind(t), "ws WebSocketServer", ["shouldHandle", "handleUpgrade"]);
-  wrap("WebSocket", (t) => t.wsClient?.bind(t), "ws WebSocket");
+  const native = (m["WebSocket"] as Mod | undefined)?.["prototype"] as Mod | undefined;
+  if (native !== undefined) {
+    const keys = Object.getOwnPropertyNames(native).filter((key) => key !== "constructor");
+    const inBand = (self: object) => {
+      const socket = (self as { [WS_SOCKET]?: unknown })[WS_SOCKET];
+      // An app's `Proxy` may answer for any key. `undefined` first: on Node, `instanceof` alone makes a real socket's reads five times slower.
+      return socket !== undefined && socket instanceof WsSocket ? socket : undefined;
+    };
+    const { routeAccessors } = socketPrototype(native, keys, inBand, native);
+    const client = (t: NetTarget) =>
+      t.wsClient &&
+      ((args: unknown[], target: Function | undefined) => {
+        const socket = t.wsClient!(args) as WsSocket;
+        if (target === undefined || target.prototype === native) return socket;
+        // An object apart, so the app's members never replace the socket's own.
+        const instance = Reflect.construct(EventEmitter, [], target) as EventEmitter & Mod;
+        Object.defineProperty(instance, WS_SOCKET, { value: socket, configurable: true });
+        // The socket has neither, and `ws`'s own would throw here: `s.pause?.()` skips them, as on the socket.
+        for (const key of ["pause", "resume"]) {
+          if (instance[key] === native[key]) Object.defineProperty(instance, key, { value: undefined, writable: true, configurable: true });
+        }
+        socket[INSTANCE] = instance;
+        routeAccessors();
+        return instance;
+      });
+    wrap("WebSocket", client, "ws WebSocket");
+    Object.defineProperty(m["WebSocket"], Symbol.hasInstance, {
+      value(this: Function, value: unknown): boolean {
+        // A node's plain socket too, which isn't on the package's prototype.
+        return Function.prototype[Symbol.hasInstance].call(this, value) || (this.prototype === native && value instanceof WsSocket);
+      },
+    });
+  }
   const wsCtor = m["WebSocket"] as Mod | undefined;
   if (typeof wsCtor === "function") {
     for (const k of [
@@ -4067,8 +4505,7 @@ function wrapSqlite(req: ReturnType<typeof createRequire>): void {
       out[0] !== undefined &&
       out[0] !== null &&
       typeof out[0] !== "string" &&
-      !(out[0] instanceof Uint8Array) &&
-      !(out[0] instanceof ArrayBuffer) &&
+      !types.isAnyArrayBuffer(out[0]) &&
       !ArrayBuffer.isView(out[0])
     ) {
       out[0] = out[0] instanceof URL ? out[0].href : String(out[0]);
@@ -4175,7 +4612,9 @@ export function wrapBuiltins(): void {
   wrapChildProcess(require("node:child_process") as Mod);
   for (const mod of ["node:dns", "node:dns/promises"]) {
     const m = require(mod) as Mod;
-    for (const name of DNS_LOOKUPS) if (typeof m[name] === "function") m[name] = guardFn(`${mod} ${name}`, m[name], dnsDestination);
+    for (const name of DNS_LOOKUPS) {
+      if (typeof m[name] === "function") m[name] = guardFn(`${mod} ${name}`, m[name], dnsDestination, "traffic", name === "lookup" ? localhostLookup : undefined);
+    }
     if (typeof m["Resolver"] === "function") m["Resolver"] = guardClass(`${mod} Resolver`, m["Resolver"] as new (...args: unknown[]) => object, () => "a DNS resolver");
   }
   const net = require("node:net") as { Socket: { prototype: Mod }; Server?: { prototype: Mod } };
@@ -4381,17 +4820,12 @@ export function wrapBuiltins(): void {
     const vm = require("node:vm") as Mod;
     if (typeof vm["isContext"] === "function") rawVmIsContext = (vm["isContext"] as AnyFn).bind(vm) as (s: object) => boolean;
     if (typeof vm["runInContext"] === "function") rawVmRunInContext = (vm["runInContext"] as AnyFn).bind(vm) as (code: string, ctx: object) => unknown;
-    const calledFromNodeInternal = (): boolean => {
-      const stack = new Error().stack ?? "";
-      const caller = stack.split("\n")[3] ?? "";
-      return RUNTIME.some((r) => caller.includes(r));
-    };
     for (const name of ["createContext", "runInNewContext", "runInContext", "compileFunction", "measureMemory"] as const) {
       const orig = vm[name];
       if (typeof orig !== "function") continue;
       vm[name] = keepProps(function (this: unknown, ...args: unknown[]) {
         const c = currentTimeHandler();
-        if (c === null || calledFromNodeInternal()) return (orig as AnyFn).apply(this, args);
+        if (c === null || calledFromRuntimeInternal()) return (orig as AnyFn).apply(this, args);
         if (name !== "measureMemory" && c.mode === "patch" && hasAllowVmRealms()) {
           return (orig as AnyFn).apply(this, args);
         }
@@ -4405,7 +4839,7 @@ export function wrapBuiltins(): void {
         if (typeof orig !== "function") continue;
         const wrapped = keepProps(function (this: unknown, ...args: unknown[]) {
           const c = currentTimeHandler();
-          if (c === null || calledFromNodeInternal()) return (orig as AnyFn).apply(this, args);
+          if (c === null || calledFromRuntimeInternal()) return (orig as AnyFn).apply(this, args);
           if (c.mode === "patch" && hasAllowVmRealms()) return (orig as AnyFn).apply(this, args);
           throw escapeOn(c, "unhooked-time", `node:vm Script.prototype.${name}()`);
         }, orig as AnyFn);
@@ -4690,6 +5124,6 @@ export function attachRealm(realmGlobal: Record<string, unknown>): () => void {
   return () => {
     if (detached) return;
     detached = true;
-    for (let i = saved.length - 1; i >= 0; i--) restore(saved[i]!);
+    restoreAll(saved);
   };
 }

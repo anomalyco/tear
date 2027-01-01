@@ -158,6 +158,52 @@ describe("copyShared", () => {
     expect(copyShared(named).byteLength).toBe(8);
   });
 
+  test("copies a Node Buffer as a Buffer, not shared with the original", () => {
+    const value = { bytes: Buffer.from([1, 2, 3]) };
+    const copy = copyShared(value);
+    expect(Buffer.isBuffer(copy.bytes)).toBe(true);
+    expect(copy.bytes).not.toBe(value.bytes);
+    copy.bytes[0] = 7;
+    expect(value.bytes[0]).toBe(1);
+    expect(copy.bytes.toString("hex")).toBe("070203");
+
+    // A Buffer covering its whole backing buffer keeps aliasing with sibling views.
+    const buffer = new ArrayBuffer(2);
+    const over = { buffer, bytes: Buffer.from(buffer), view: new Uint8Array(buffer) };
+    const overCopy = copyShared(over);
+    expect(overCopy.bytes.buffer).toBe(overCopy.buffer);
+    overCopy.bytes[0] = 9;
+    expect(overCopy.view[0]).toBe(9);
+    expect(new Uint8Array(buffer)).toEqual(new Uint8Array(2));
+
+    // A Buffer inside a larger backing store, such as Node's pool, is byte-copied
+    // on its own, so a draw does not copy the whole pool.
+    const pooled = Buffer.from(new ArrayBuffer(64), 10, 3);
+    pooled.set([4, 5, 6]);
+    const seen = new Map<object, unknown>();
+    const pooledCopy = copyShared(pooled, seen);
+    // The backing store itself is never copied or cached for a pooled Buffer.
+    expect(seen.has(pooled.buffer)).toBe(false);
+    expect(Buffer.isBuffer(pooledCopy)).toBe(true);
+    expect(pooledCopy).not.toBe(pooled);
+    expect(pooledCopy.buffer.byteLength).toBe(3);
+    pooledCopy[0] = 7;
+    expect(pooled[0]).toBe(4);
+    expect(pooledCopy.toString("hex")).toBe("070506");
+
+    // A Buffer subclass keeps its class: like other subclasses, it is shared as is.
+    class Tagged extends Buffer {
+      tag(): string {
+        return "tagged";
+      }
+    }
+    const tagged = Buffer.from([1, 2, 3]);
+    Object.setPrototypeOf(tagged, Tagged.prototype);
+    const taggedCopy = copyShared(tagged);
+    expect(taggedCopy).toBe(tagged);
+    expect((taggedCopy as Tagged).tag()).toBe("tagged");
+  });
+
   test("shares detached buffers, shared memory and objects with another type's prototype", () => {
     const detached = new Uint8Array(4);
     structuredClone(detached.buffer, { transfer: [detached.buffer] });

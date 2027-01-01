@@ -7,14 +7,15 @@
  * `getAlarm`, `setAlarm`, `deleteAlarm`, `transaction`, `sync`) suspends the invocation (the
  * platform completes it on a later settle round, never synchronously) and closes the object's input
  * gate while it's in flight; `blockConcurrencyWhile` and `transaction` keep it closed until their
- * callback settles, even across an outbound `fetch`.
+ * callback settles, even across an outbound `fetch`. `sql.exec` and `transactionSync` are
+ * synchronous: they finish before anything else can run.
  */
 import type { SQLQueryBindings } from "bun:sqlite";
-import { tearStorage } from "@tear/host/builtins";
-import type { DoStore, ListOptions } from "./storage.ts";
+import { packageStorage } from "@tear/host/builtins";
+import { copyListOptions, type DoStore, type ListOptions, encodeValue } from "./storage.ts";
 import type { WebSocketRequestResponsePair } from "./websocket.ts";
 
-const activeTxn = tearStorage<GatedStorage>("cloudflare.transaction");
+const activeTxn = packageStorage<GatedStorage>("@anomaly/tear-cloudflare", "transaction");
 
 const MAX_BATCH_KEYS = 128;
 
@@ -71,6 +72,7 @@ export interface DurableObjectStorage {
   deleteAll(): Promise<void>;
   list<T = unknown>(options?: ListOptions): Promise<Map<string, T>>;
   transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T>;
+  transactionSync<T>(closure: () => T): T;
   sync(): Promise<void>;
   getAlarm(): Promise<number | null>;
   setAlarm(scheduledTime: number | Date): Promise<void>;
@@ -78,7 +80,7 @@ export interface DurableObjectStorage {
   readonly sql: SqlStorage;
 }
 
-export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "transaction" | "sql"> {
+export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "transaction" | "transactionSync" | "sql"> {
   rollback(): void;
 }
 
@@ -98,6 +100,11 @@ export interface HibernatableWebSocket {
 export interface DurableObjectState {
   readonly id: DurableObjectId;
   readonly storage: DurableObjectStorage;
+  /**
+   * Runs `callback` with the input gate closed. As in workerd, a throw in it resets the object as
+   * `abort` does, with the error as its callers' error: the promise never settles, so code after it
+   * (a `catch` too) doesn't run.
+   */
   blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
   waitUntil(promise: Promise<unknown>): void;
   /**
@@ -149,9 +156,11 @@ export interface GatedObject {
   readonly writes: WriteLog;
   readonly kick: () => void;
   readonly unqueueAlarm: () => void;
+  readonly alarmQueued: () => boolean;
   readonly hasAlarm: () => boolean;
   readonly ops: Array<() => void>;
-  readonly tx: { owner: object | null; waiters: Array<() => void> };
+  /** `alarmChanged`: the open transaction changed the alarm, which it may still undo. */
+  readonly tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
   readonly generation: number;
 }
 
@@ -171,8 +180,6 @@ export class GatedStorage implements DurableObjectStorage {
   private rolledBack = false;
   /** A transaction's: whether one of its operations wrote. */
   private wrote = false;
-  /** A transaction's: whether it deleted or moved the alarm (a queued one goes once it commits). */
-  private alarmDirty = false;
   /** Counter for nested transaction SQLite SAVEPOINT names. */
   private savepointSeq = 0;
 
@@ -196,7 +203,8 @@ export class GatedStorage implements DurableObjectStorage {
 
   /**
    * One storage operation: closes the gate and suspends the caller until the platform completes
-   * it (on a later settle round, after the caller and everything else runnable went quiet).
+   * it (on a later settle round, after the caller and everything else runnable went quiet). `f`
+   * runs then, so the caller copies the arguments it uses first: the app may change them meanwhile.
    */
   private op<T>(f: () => T, write = false): Promise<T> {
     this.live();
@@ -260,10 +268,17 @@ export class GatedStorage implements DurableObjectStorage {
     if (Array.isArray(k) && k.length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot get more than ${MAX_BATCH_KEYS} keys at once (got ${k.length}).`));
     }
+    if (!Array.isArray(k)) return this.op(() => this.o.store.get(k));
+    this.live();
+    let keys: string[];
+    try {
+      keys = [...k];
+    } catch (err) {
+      return Promise.reject(err);
+    }
     return this.op(() => {
-      if (!Array.isArray(k)) return this.o.store.get(k);
       // T70: Cloudflare returns get(keys) sorted by UTF-8 bytes (matching SQLite ORDER BY / list()).
-      const sorted = [...k].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+      const sorted = keys.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
       const out = new Map<string, unknown>();
       for (const key of sorted) {
         if (out.has(key)) continue;
@@ -280,10 +295,15 @@ export class GatedStorage implements DurableObjectStorage {
     if (typeof k !== "string" && Object.keys(k).length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot put more than ${MAX_BATCH_KEYS} keys at once (got ${Object.keys(k).length}).`));
     }
-    return this.op(() => {
-      if (typeof k === "string") this.o.store.put(k, value);
-      else this.atomically(() => Object.entries(k).forEach(([key, v]) => this.o.store.put(key, v)));
-    }, true);
+    this.live();
+    let encoded: [key: string, value: string][];
+    try {
+      encoded = (typeof k === "string" ? [[k, value] as const] : Object.entries(k)).map(([key, v]) => [key, encodeValue(v)]);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    const write = () => encoded.forEach(([key, v]) => this.o.store.putEncoded(key, v));
+    return this.op(() => (encoded.length === 1 ? write() : this.atomically(write)), true);
   }
 
   delete(key: string): Promise<boolean>;
@@ -292,10 +312,13 @@ export class GatedStorage implements DurableObjectStorage {
     if (Array.isArray(k) && k.length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot delete more than ${MAX_BATCH_KEYS} keys at once (got ${k.length}).`));
     }
+    if (!Array.isArray(k)) return this.op(() => this.o.store.delete(k), true);
+    this.live();
+    // Unlike get(keys), an array that can't be read throws here, as in workerd.
+    const keys = [...k];
     return this.op(() => {
-      if (!Array.isArray(k)) return this.o.store.delete(k);
       let n = 0;
-      this.atomically(() => k.forEach((key) => (n += this.o.store.delete(key) ? 1 : 0)));
+      this.atomically(() => keys.forEach((key) => (n += this.o.store.delete(key) ? 1 : 0)));
       return n;
     }, true);
   }
@@ -308,7 +331,14 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   list<T = unknown>(options?: ListOptions): Promise<Map<string, T>> {
-    return this.op(() => this.o.store.list(options) as Map<string, T>);
+    this.live();
+    let opts: ListOptions;
+    try {
+      opts = copyListOptions(options ?? {});
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return this.op(() => this.o.store.list(opts) as Map<string, T>);
   }
 
   /** Resolves once no transaction owns the connection. */
@@ -333,6 +363,7 @@ export class GatedStorage implements DurableObjectStorage {
       const db = o.store.db;
       // Flush any pending ops before creating the savepoint so they belong to the outer scope.
       if (o.ops.length > 0) await this.barrier();
+      const { alarmChanged } = o.tx;
       db.run(`savepoint ${sp}`);
       try {
         const res = await activeTxn.run(parent, () => closure(parent));
@@ -347,6 +378,7 @@ export class GatedStorage implements DurableObjectStorage {
           if (db.inTransaction) {
             db.run(`rollback to savepoint ${sp}`);
             db.run(`release savepoint ${sp}`);
+            o.tx.alarmChanged = alarmChanged;
           }
         }
         throw err;
@@ -383,6 +415,7 @@ export class GatedStorage implements DurableObjectStorage {
       return `${n}:${v}`;
     };
     const before = stamp();
+    o.tx.alarmChanged = false;
     db.run("begin");
     const release = () => {
       o.gate.transactions -= 1;
@@ -421,21 +454,74 @@ export class GatedStorage implements DurableObjectStorage {
       o.gate.storage -= 1;
       try {
         db.run("commit");
-        if (txn.alarmDirty) o.unqueueAlarm();
+        this.dropStaleAlarm();
       } catch {
         if (db.inTransaction) db.run("rollback");
       }
       o.writes.confirmed = commitId;
-      o.tx.owner = null;
-      for (const wake of o.tx.waiters.splice(0)) wake();
     });
+    // Operations complete in order, so those from here on queue behind the commit.
+    o.tx.owner = null;
+    for (const wake of o.tx.waiters.splice(0)) wake();
     return out;
   }
 
-  /** The stored alarm was deleted or moved: one queued at the gate is stale (inside a transaction, once it commits). */
+  /**
+   * Runs `closure` in one SQLite savepoint and returns its result; a throw undoes what it wrote.
+   * It never suspends, so nothing interleaves and the gate has no part in it. As in workerd, an
+   * async closure commits at its first `await`.
+   */
+  transactionSync<T>(closure: () => T): T {
+    this.live();
+    if (typeof closure !== "function") {
+      throw new TypeError("Failed to execute 'transactionSync' on 'DurableObjectStorage': parameter 1 is not of type 'function'.");
+    }
+    const o = this.o;
+    const db = o.store.db;
+    // Operations issued before it belong outside the savepoint, and those issued inside it, inside.
+    this.flushOps();
+    const { alarmChanged } = o.tx;
+    // Savepoints with one name nest: SQLite takes the innermost.
+    db.run("savepoint _tear_sync");
+    try {
+      const out = closure();
+      this.flushOps();
+      db.run("release savepoint _tear_sync");
+      this.dropStaleAlarm();
+      return out;
+    } catch (err) {
+      // After ctx.abort() the object was reset, and its transaction rolled back with it.
+      if (o.generation === this.gen) {
+        this.flushOps();
+        if (db.inTransaction) {
+          db.run("rollback to savepoint _tear_sync");
+          db.run("release savepoint _tear_sync");
+          o.tx.alarmChanged = alarmChanged;
+        }
+      }
+      throw err;
+    }
+  }
+
+  /** Completes the operations issued so far now, in order, ahead of synchronous SQL. */
+  private flushOps(): void {
+    const o = this.o;
+    if (o.ops.length === 0) return;
+    while (o.ops.length > 0) o.ops.shift()!();
+    o.kick();
+  }
+
   private alarmChanged(): void {
-    if (this.inTransaction) this.alarmDirty = true;
-    else this.o.unqueueAlarm();
+    this.o.tx.alarmChanged = true;
+    this.dropStaleAlarm();
+  }
+
+  /**
+   * Drops the alarm queued at the gate if it was deleted or moved. While a transaction is open that
+   * may still be undone, so the outermost commit decides.
+   */
+  private dropStaleAlarm(): void {
+    if (!this.o.store.db.inTransaction) this.o.unqueueAlarm();
   }
 
   /** Undoes the transaction now: its later operations reject. */
@@ -453,7 +539,8 @@ export class GatedStorage implements DurableObjectStorage {
   getAlarm(): Promise<number | null> {
     return this.op(() => {
       const row = this.o.store.alarm();
-      return row === null || row.running ? null : Number(row.alarmNs / 1_000_000n);
+      // One that waits at the gate is marked running, but `alarm()` hasn't started.
+      return row === null || (row.running && !this.o.alarmQueued()) ? null : Number(row.alarmNs / 1_000_000n);
     });
   }
 
@@ -476,9 +563,9 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   get sql(): SqlStorage {
-    const o = this.o;
-    const store = o.store;
+    const store = this.o.store;
     const live = () => this.live();
+    const flushOps = () => this.flushOps();
     return {
       get databaseSize(): number {
         live();
@@ -486,10 +573,7 @@ export class GatedStorage implements DurableObjectStorage {
       },
       exec<Row>(query: string, ...bindings: SQLQueryBindings[]): SqlCursor<Row> {
         live();
-        if (o.ops.length > 0) {
-          while (o.ops.length > 0) o.ops.shift()!();
-          o.kick();
-        }
+        flushOps();
         const run = store.exec<Row>(query, bindings);
         return cursor(run.rows, run.rawRows, run.columnNames, run.rowsRead, run.rowsWritten);
       },
@@ -534,6 +618,8 @@ function cursor<Row>(rows: Row[], rawRows: unknown[][], columnNames: string[], r
 export interface StateHooks {
   waitUntil(p: Promise<unknown>): void;
   abort(reason: string): void;
+  /** A `blockConcurrencyWhile` callback threw `err`: the object is reset once this turn of it ends. */
+  fail(err: unknown): void;
   acceptWebSocket(ws: unknown, tags: readonly string[]): void;
   getWebSockets(tag?: string): HibernatableWebSocket[];
   getTags(ws: unknown): string[];
@@ -568,11 +654,17 @@ export function makeState(o: GatedObject, id: DurableObjectId, hooks: StateHooks
     async blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
       if (o.generation !== gen) throw new Evicted();
       o.gate.blocks += 1;
+      let out: T;
       try {
-        return await callback();
-      } finally {
-        if (o.generation === gen) o.gate.blocks -= 1;
+        out = await callback();
+      } catch (err) {
+        if (o.generation !== gen) throw err;
+        // The gate stays closed until the reset, and the caller never resumes, not even in a `catch`.
+        hooks.fail(err);
+        return new Promise<never>(() => {});
       }
+      if (o.generation === gen) o.gate.blocks -= 1;
+      return out;
     },
     waitUntil,
   };

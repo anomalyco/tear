@@ -4,6 +4,8 @@
  * is the reference for the tear run's event order and errors.
  */
 import { getEventListeners } from "node:events";
+import { Readable, Stream, pipeline } from "node:stream";
+import { parse } from "node:url";
 
 const mode = process.argv[2];
 // Loaded only when this file runs as a process: the test imports it for the table, and node:http
@@ -22,6 +24,7 @@ interface Scenario {
   route: string;
   ms?: number;
   opts?: Record<string, unknown> | ((s: State) => Record<string, unknown>);
+  args?: (url: string) => unknown[]; // what the request is called with, instead of its URL and `opts`
   noEnd?: boolean;
   noResponseListener?: boolean;
   unread?: boolean; // attach res listeners but never read the body
@@ -30,6 +33,13 @@ interface Scenario {
   onResponse?: (res: any, req: any, c: Ctx, s: State) => void;
 }
 
+/** Pipes `text` through an old-style stream, as form-data does. */
+const pipeOld = (text: string, into: any) => {
+  const old = new Stream();
+  old.pipe(into);
+  old.emit("data", text);
+  old.emit("end");
+};
 const boom = (code = "CUSTOM") => Object.assign(new Error("boom"), { code });
 const destroyInAborted = (res: any, c: Ctx) => res.once("aborted", () => (c.mark(`destroyed=${res.destroyed}`), res.destroy()));
 const destroyOnTimeout = (req: any) => req.on("timeout", () => req.destroy());
@@ -57,6 +67,10 @@ const unread = (fn: NonNullable<Scenario["onResponse"]>): Scenario => ({
   unread: true,
   onResponse: (res, req, c, s) => c.after(400, () => (c.mark(`complete=${res.complete}`), fn(res, req, c, s))),
 });
+
+/** A request made with `args`. The server answers with what it got. */
+const echo = (args: NonNullable<Scenario["args"]>): Scenario => ({ route: "/echo", args });
+const withLogin = (url: string, login: string) => url.replace("//", `//${login}@`);
 
 export const SCENARIOS: Record<string, Scenario> = {
   "timeout-wait-no-destroy": { route: "/slow", ms: 1300, opts: { timeout: 500 } },
@@ -120,6 +134,9 @@ export const SCENARIOS: Record<string, Scenario> = {
       c.after(1300, () => req.end("c"));
     },
   },
+  "old-style-stream-pipe": { route: "/old", noEnd: true, opts: { method: "POST" }, setup: (req) => pipeOld("a", req) },
+  "readable-pipe": { route: "/old", noEnd: true, opts: { method: "POST" }, setup: (req) => Readable.from(["a"]).pipe(req) },
+  "pipeline": { route: "/old", noEnd: true, opts: { method: "POST" }, setup: (req, c) => pipeline(Readable.from(["a"]), req, (err) => c.mark(`pipeline(${err})`)) },
   "timeout-two-pauses": { route: "/pauses", opts: { timeout: 500 } },
   "setTimeout-after-timeout": { route: "/slow", ms: 1800, opts: { timeout: 500 }, setup: (req) => req.once("timeout", () => req.setTimeout(500)) },
   "timeout-too-long": { route: "/slow", ms: 1300, opts: { timeout: 2 ** 31 } },
@@ -140,6 +157,16 @@ export const SCENARIOS: Record<string, Scenario> = {
       }
     },
   },
+  "options-url-parse": echo((url) => [parse(withLogin(url, "u%40:p"))]),
+  "options-null": echo((url) => [url, { signal: null, method: null, protocol: null, headers: null, host: null, agent: null }]),
+  "options-over-url": echo((url) => {
+    const { hostname, port, pathname, search } = new URL(url);
+    return ["http://u:p@elsewhere.test:9/x", { host: "other.test", hostname, port, path: pathname + search, method: "put" }];
+  }),
+  "options-auth": echo((url) => [withLogin(url, "u:p"), { auth: "ü:%40" }]),
+  "options-login": echo((url) => [withLogin(url, "%C3%BC"), { headers: { Authorization: "" } }]),
+  "options-login-under-header": echo((url) => [withLogin(url, "u:p"), { headers: { AUTHORIZATION: ["mine"] } }]),
+  "options-login-under-list": echo((url) => [withLogin(url, "u:p"), { headers: ["Host", "x.test"] }]),
 };
 
 const fmtErr = (e: any): string => (e ? `${e.name}/${e.code ?? "-"}/${JSON.stringify(e.message)}` : "none");
@@ -157,11 +184,15 @@ function handler(slog: (id: string, ev: string) => void): (req: any, res: any) =
     res.on("close", () => slog(id, `res.close ended=${res.writableEnded}`));
     res.on("finish", () => slog(id, "res.finish"));
     if (route === "/ok") res.end("ok");
+    else if (route === "/echo") res.end(`${req.method} ${req.url} ${req.headers.authorization}`);
     else if (route === "/slow") setTimeout(() => res.end("slow"), ms);
     else if (route === "/slowstream") slowStream(res, ms);
     else if (route === "/hold") res.writeHead(200, { "content-type": "text/plain" }).write("a");
     else if (route === "/buffered") {
       req.resume().on("end", () => res.end("ok"));
+    } else if (route === "/old") {
+      let body = "";
+      req.on("data", (c: Buffer) => (body += c)).on("end", () => pipeOld(`got ${body}`, res));
     } else if (route === "/pauses") {
       res.writeHead(200, { "content-type": "text/plain" }).write("a");
       setTimeout(() => res.write("b"), 900);
@@ -238,7 +269,8 @@ function startClient(app: ClientApp, name: string, def: Scenario, base: string) 
     r.on("close", () => mark("res.close"));
     def.onResponse?.(r, req, ctx, state);
   };
-  const req: any = def.noResponseListener === true ? http.request(url, opts) : http.request(url, opts, onResponse);
+  const args = def.args?.(url) ?? [url, opts];
+  const req: any = (http.request as any)(...args, ...(def.noResponseListener === true ? [] : [onResponse]));
   app.req = req;
   req.on("timeout", () => mark("req.timeout"));
   req.on("error", (e: Error) => mark(`req.error(${fmtErr(e)})`));

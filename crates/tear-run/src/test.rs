@@ -145,6 +145,8 @@ pub struct BatchReport {
     /// One entry per seed: the seeds range, or the one batch seed.
     pub seeds: Vec<SeedReport>,
     pub runs_executed: usize,
+    /// Total trials planned for the batch (across all seeds when `--seeds` is set).
+    pub runs_planned: usize,
     pub failed_runs: usize,
     pub total_steps: usize,
     pub masked_bugs: BTreeMap<String, usize>,
@@ -162,6 +164,8 @@ pub struct BatchReport {
     pub boot_snapshot: Option<Value>,
     /// The batch stopped for its stop callback before it ran every trial.
     pub stopped_early: bool,
+    /// A failure without `--keep-going` stopped the batch before it ran every planned trial.
+    pub stopped_on_failure: bool,
     /// Collected labels over passing trials, merged in seed order.
     pub labels: Vec<LabelSummary>,
     /// Distinct dropped labels when the 256-key cap was reached.
@@ -318,6 +322,12 @@ impl<L: HostLink> SingleTest<L> {
     /// Runs the configured batch (or its trials for each seed), shrinking failures.
     pub fn run(&mut self, cfg: &BatchConfig<'_>) -> BatchReport {
         let runs = cfg.runs.max(1);
+        let runs_planned = match cfg.seeds {
+            Some((first, last)) => usize::try_from(last.saturating_sub(first).saturating_add(1))
+                .unwrap_or(usize::MAX)
+                .saturating_mul(runs),
+            None => runs,
+        };
         let mut stopped_early = false;
         let seeds: Vec<SeedReport> = match cfg.seeds {
             Some((first, last)) => {
@@ -369,10 +379,12 @@ impl<L: HostLink> SingleTest<L> {
                 }]
             }
         };
+        let stopped_on_failure = seeds.iter().any(|s| s.report.stopped_on_failure);
         let mut out = BatchReport {
             test_id: cfg.test.clone().unwrap_or_default(),
             seeds,
             runs_executed: 0,
+            runs_planned,
             failed_runs: 0,
             total_steps: 0,
             masked_bugs: BTreeMap::new(),
@@ -385,6 +397,7 @@ impl<L: HostLink> SingleTest<L> {
             boot_state: None,
             boot_snapshot: None,
             stopped_early,
+            stopped_on_failure,
             labels: Vec::new(),
             labels_dropped: 0,
             labels_dropped_at_least: false,
@@ -471,7 +484,8 @@ impl<L: HostLink> SingleTest<L> {
             out.labels_dropped = out.seeds.iter().map(|s| s.report.labels_dropped).sum();
             out.labels_dropped_at_least =
                 out.seeds.iter().any(|s| s.report.labels_dropped_at_least);
-            let (coverage, verdict, message, token) = merge_seed_coverage(&out.seeds, &out.labels);
+            let (coverage, verdict, message, token) =
+                merge_seed_coverage(&out.seeds, &out.labels, out.stopped_on_failure);
             out.coverage = coverage;
             out.coverage_verdict = verdict;
             out.coverage_message = message;
@@ -551,6 +565,7 @@ impl<L: HostLink> SingleTest<L> {
 fn merge_seed_coverage(
     seeds: &[SeedReport],
     labels: &[LabelSummary],
+    stopped_on_failure: bool,
 ) -> (
     Vec<CoverageOutcome>,
     Option<CoverageVerdict>,
@@ -585,7 +600,11 @@ fn merge_seed_coverage(
             } else {
                 trials as f64 / total as f64 * 100.0
             };
-            let status = coverage_status(total, trials, req.min_percent);
+            let status = if stopped_on_failure {
+                CoverageStatus::Skipped
+            } else {
+                coverage_status(total, trials, req.min_percent)
+            };
             CoverageOutcome {
                 label: req.label.clone(),
                 min_percent: req.min_percent,
@@ -595,7 +614,7 @@ fn merge_seed_coverage(
             }
         })
         .collect();
-    if total == 0 {
+    if stopped_on_failure || total == 0 {
         return (results, None, None, None);
     }
     let all_met = results.iter().all(|r| r.status == CoverageStatus::Met);
@@ -1206,6 +1225,7 @@ mod tests {
             failed_runs: 0,
             occurrences: Vec::new(),
             stopped_early: false,
+            stopped_on_failure: false,
             labels: Vec::new(),
             labels_dropped: 0,
             labels_dropped_at_least: false,
@@ -1286,5 +1306,75 @@ mod tests {
         assert_eq!(reverse.first, None);
         assert_eq!(reverse.second, Some(Value::Null));
         assert_eq!(reverse.describe(), "step 1 reply.a: (missing) -> null");
+    }
+
+    #[test]
+    fn merge_seed_coverage_skips_verdict_when_any_seed_stopped_on_failure() {
+        let mut s1 = report();
+        s1.runs_executed = 3;
+        s1.failed_runs = 1;
+        s1.stopped_on_failure = true;
+        s1.coverage = vec![
+            CoverageOutcome {
+                label: "hit".to_owned(),
+                min_percent: 50.0,
+                trials: 2,
+                percent: 100.0,
+                status: CoverageStatus::Skipped,
+            },
+            CoverageOutcome {
+                label: "rare".to_owned(),
+                min_percent: 50.0,
+                trials: 0,
+                percent: 0.0,
+                status: CoverageStatus::Skipped,
+            },
+        ];
+        let mut s2 = report();
+        s2.runs_executed = 10;
+        s2.failed_runs = 0;
+        s2.coverage = vec![
+            CoverageOutcome {
+                label: "hit".to_owned(),
+                min_percent: 50.0,
+                trials: 10,
+                percent: 100.0,
+                status: CoverageStatus::Met,
+            },
+            CoverageOutcome {
+                label: "rare".to_owned(),
+                min_percent: 50.0,
+                trials: 0,
+                percent: 0.0,
+                status: CoverageStatus::Insufficient,
+            },
+        ];
+        let seeds = vec![
+            SeedReport {
+                seed: 1,
+                runs: 3,
+                report: s1,
+            },
+            SeedReport {
+                seed: 2,
+                runs: 10,
+                report: s2,
+            },
+        ];
+        let (cov, verdict, msg, token) = merge_seed_coverage(&seeds, &[], true);
+        assert_eq!(cov.len(), 2);
+        assert!(cov.iter().all(|c| c.status == CoverageStatus::Skipped));
+        assert_eq!(cov[0].trials, 12);
+        assert_eq!(cov[1].trials, 0);
+        assert_eq!(verdict, None);
+        assert!(msg.is_none());
+        assert!(token.is_none());
+
+        // When stopped_on_failure is false (e.g. --keep-going or full sweep), coverage evaluates.
+        let (cov, verdict, msg, _) = merge_seed_coverage(&seeds, &[], false);
+        assert_eq!(cov[0].status, CoverageStatus::Met);
+        assert_eq!(cov[1].status, CoverageStatus::Insufficient);
+        assert_eq!(verdict, Some(CoverageVerdict::Fail));
+        assert!(msg.is_some());
     }
 }

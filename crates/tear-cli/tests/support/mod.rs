@@ -68,14 +68,45 @@ pub fn bun() -> String {
         .unwrap_or_else(|| "bun".to_owned())
 }
 
-fn symlink_dir(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
+pub fn symlink_dir(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(src, dst)
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_dir(src, dst)
+        // NTFS directory junctions work without elevated privileges or Developer Mode,
+        // and `std::fs::remove_dir_all` removes the junction itself without recursing into
+        // the target directory.
+        fn normalize_for_mklink(path: &Path) -> PathBuf {
+            let stripped = match path.to_str() {
+                Some(s) if s.starts_with(r"\\?\UNC\") => {
+                    PathBuf::from(format!(r"\\{}", &s[r"\\?\UNC\".len()..]))
+                }
+                Some(s) if s.starts_with(r"\\?\") => PathBuf::from(&s[r"\\?\".len()..]),
+                _ => path.to_path_buf(),
+            };
+            stripped.components().collect()
+        }
+
+        let src = normalize_for_mklink(src.as_ref());
+        let dst = normalize_for_mklink(dst.as_ref());
+        let output = Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&dst)
+            .arg(&src)
+            .output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::other(format!(
+                "mklink /J {} {} failed ({}): stdout={} stderr={}",
+                dst.display(),
+                src.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim(),
+            )));
+        }
+        Ok(())
     }
 }
 

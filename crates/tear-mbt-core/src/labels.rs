@@ -76,11 +76,13 @@ pub struct LabelSummary {
     pub witness: Option<LabelWitness>,
 }
 
-/// Whether one declared cover requirement is met by the run's passing trials.
+/// Whether one declared cover requirement is met by the run's passing trials, or skipped when
+/// no trial passed or the batch stopped early at its first failure without `--keep-going`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverageStatus {
     Met,
     Insufficient,
+    Skipped,
 }
 
 impl CoverageStatus {
@@ -88,14 +90,19 @@ impl CoverageStatus {
         match self {
             Self::Met => "met",
             Self::Insufficient => "insufficient",
+            Self::Skipped => "skipped",
         }
     }
 }
 
-/// Decides one cover requirement from the observed passing-trial percentage. A requirement
-/// with `min_percent == 0` needs at least one passing trial to hit the label.
+/// Decides one cover requirement from the observed passing-trial percentage. Returns
+/// [`CoverageStatus::Skipped`] when `passing_trials == 0`. Otherwise a requirement with
+/// `min_percent == 0` needs at least one passing trial to hit the label.
 pub fn coverage_status(passing_trials: usize, trials: usize, min_percent: f64) -> CoverageStatus {
-    if passing_trials == 0 || trials == 0 {
+    if passing_trials == 0 {
+        return CoverageStatus::Skipped;
+    }
+    if trials == 0 {
         return CoverageStatus::Insufficient;
     }
     if min_percent <= 0.0 {
@@ -476,7 +483,7 @@ pub fn evaluate_coverage(
 pub fn format_coverage_failure(results: &[CoverageOutcome], passing_trials: usize) -> String {
     let unmet: Vec<String> = results
         .iter()
-        .filter(|r| r.status != CoverageStatus::Met)
+        .filter(|r| r.status == CoverageStatus::Insufficient)
         .map(|r| {
             let need = if r.min_percent == 0.0 {
                 "at least one".to_owned()
@@ -515,8 +522,9 @@ impl CoverageTracker {
         &self.requirements
     }
 
-    /// The final coverage report on the run's counts. A run with no passing trials reports its
-    /// coverage without a verdict, so it stays an inconclusive run rather than a cover failure.
+    /// The final coverage report on the run's counts. A run with no passing trials marks every
+    /// requirement [`CoverageStatus::Skipped`] and leaves the verdict unset, so it stays an
+    /// inconclusive or failing run rather than a cover failure.
     pub fn finalize(&self, aggregate: &LabelAggregate) -> CoverageReport {
         if !self.enabled() {
             return CoverageReport::default();
@@ -540,7 +548,9 @@ impl CoverageTracker {
         let (message, replay_token) = match verdict {
             Some(CoverageVerdict::Fail) => {
                 let message = format_coverage_failure(&results, passing);
-                let first_unmet = results.iter().find(|r| r.status != CoverageStatus::Met);
+                let first_unmet = results
+                    .iter()
+                    .find(|r| r.status == CoverageStatus::Insufficient);
                 let replay_token = first_unmet.and_then(|r| {
                     let key = LabelKey {
                         category: None,
@@ -557,6 +567,26 @@ impl CoverageTracker {
             verdict,
             message,
             replay_token,
+        }
+    }
+
+    /// Records declared cover counts without evaluating pass/fail thresholds (used when a batch
+    /// stopped early at its first failure without `--keep-going`). Every requirement is marked
+    /// [`CoverageStatus::Skipped`] and the verdict is left unset so the original failure stays
+    /// the run's failure.
+    pub fn finalize_skipped(&self, aggregate: &LabelAggregate) -> CoverageReport {
+        if !self.enabled() {
+            return CoverageReport::default();
+        }
+        let mut results = evaluate_coverage(&self.requirements, aggregate);
+        for outcome in &mut results {
+            outcome.status = CoverageStatus::Skipped;
+        }
+        CoverageReport {
+            results,
+            verdict: None,
+            message: None,
+            replay_token: None,
         }
     }
 }

@@ -96,6 +96,8 @@ A model test never calls your code directly: it talks to **hosts**. A host wraps
 | Any process, via `tear test --host 'cmd'` or `--listen ADDR` | Anything that speaks tear's JSON-lines host protocol (spawned or dialing in over Unix socket / loopback TCP) | [host-protocol.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/reference/host-protocol.mdx) |
 | Fake services (`services: ["llm"]`) | Stand-ins for external APIs the app calls, answered by the test | [external-services.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/external-services.mdx), example [llm-chat](https://github.com/anomalyco/tear/tree/dev/examples/llm-chat) |
 
+A host call times out after 10 seconds. Set `TEAR_CALL_TIMEOUT_MS` (milliseconds, up to 24 hours) to change it; a fresh host's first `open` gets 120 seconds, set by `TEAR_OPEN_TIMEOUT_MS` (also up to 24 hours).
+
 Use a local host until you need more: one app in one process covers most first tests. Reach for process hosts and a system (`*.system.ts`, several hosts plus `links`) when the bug lives between processes.
 
 A `*.system.ts` routes each action by the shape `choices()` returns, never by `act`: exactly one key naming a node (`{ <node>: action }`, the node name, usually the host's key), `service(name, call, part)`, or an `env.*` action. A custom `act(w, a)` only carries out the command; any other shape fails the step as `unknownRoute` (`unknown-route`).
@@ -158,7 +160,7 @@ Run it: `npx tear test test/queue.tear.ts --runs 200` (`--seed N`; `--json` for 
 Each step runs one action, or with `concurrency: N` (2 or 3 is enough) a **round** of up to N actions at once. tear draws the round's actions from `choices`, hands them to the host's `round(app, actions, ctx)`, waits until everything is quiet, calls `reply` for each reply that arrived, and runs `check` once for the whole round. The failure report prints a round as `[a | b]`.
 
 - **The default `round`** starts every action's `act` in the same tick, with no microtask between them. That is where a JavaScript check-then-act race lives: two calls that each `await` between reading and writing see each other's half-done state. Offer the racing action more than once in `choices` (two workers claiming) so both halves of a round can be it.
-- **Override `round`** when the app needs real overlap or a specific shape, e.g. `round: (app, actions) => Promise.all(actions.map((a) => app.apply(a)))`.
+- **Override `round`** when the app needs real overlap or a specific shape, e.g. `round: (app, actions) => Promise.all(actions.map((a) => app.apply(a)))`. On `EffectHostScheduler`, a `round` that makes one `sched.run` call at a time calls `sched.expectCalls(1)` first, or it waits for one call per action.
 - **Within a round, order is not guaranteed**: assert what the round as a whole must preserve in `check`, not one action's reply, unless the reply is wrong whatever the order (like a task claimed twice).
 - **Task order inside the app**: `--schedule random` or `pct` lets tear choose which of the app's pending tasks runs next when the host provides a **scheduler** ([hosts.mdx#schedulers](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/hosts.mdx), [concurrency.mdx](https://github.com/anomalyco/tear/blob/dev/web/book/src/content/docs/mbt/concurrency.mdx)). The choices are recorded in the token, so a race found this way replays exactly.
 - `tear test --concurrency N` changes the width for one run (`--concurrency 1` turns rounds off).

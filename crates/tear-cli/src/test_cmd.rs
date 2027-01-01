@@ -213,7 +213,10 @@ pub fn command(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     if opts.listen.is_some() && plans.len() != 1 {
         return Err(CliError::new("--listen takes one test"));
     }
-    check_mode_flags(&opts, matches!(plans[0].kind, PlanKind::System(_)))?;
+    let all_systems = plans
+        .iter()
+        .all(|plan| matches!(plan.kind, PlanKind::System(_)));
+    check_mode_flags(&opts, all_systems)?;
     for plan in &plans {
         if let PlanKind::Ts { test, .. }
         | PlanKind::Crate { test, .. }
@@ -452,6 +455,11 @@ impl Opts {
         if seen_seed && seen_seeds {
             return Err(CliError::new(
                 "choose either --seed N or --seeds A..B for 'tear test', not both",
+            ));
+        }
+        if seen_no_shrink && matches!(o.mode, Mode::Shrink(_)) {
+            return Err(CliError::new(
+                "--shrink cannot be combined with --no-shrink in 'tear test'",
             ));
         }
         if seen_no_shrink && seen_shrink_budget {
@@ -1495,6 +1503,14 @@ mod tests {
             ),
             (&["--bug-name=late", "--fixed"], "choose either --plant-bug"),
             (&["--fixed", "--bug-name=late"], "choose either --plant-bug"),
+            (
+                &["--shrink", "token", "--no-shrink"],
+                "--shrink cannot be combined with --no-shrink",
+            ),
+            (
+                &["--no-shrink", "--shrink=token"],
+                "--shrink cannot be combined with --no-shrink",
+            ),
             (
                 &["--no-shrink", "--max-trials", "5"],
                 "--max-trials and --max-stalls cannot be combined with --no-shrink",

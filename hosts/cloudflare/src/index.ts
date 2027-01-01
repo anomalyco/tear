@@ -54,6 +54,8 @@ export {
   type QueueConsumer,
   type QueueProducer,
   type ServiceBinding,
+  type JsonTable,
+  type JsonValue,
   TomlError,
   type TomlTable,
   type TomlValue,

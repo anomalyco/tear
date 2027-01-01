@@ -172,7 +172,7 @@ describe("Phase 2A Timers (T01, T02, T08)", () => {
 });
 
 describe("Phase 2A Bucket-2 Determinism Guards (T14, T20, T25, T34, T37, T39, T41, T42, T56)", () => {
-  test("T14 & T42: process.memoryUsage() and .rss() are virtualized; watch mode & v8/Bun.gc/sleepSync throw unhooked-time", async () => {
+  test("T14 & T42: process.memoryUsage() and .rss() are virtualized; Bun.gc() does nothing; watch mode & v8/sleepSync throw unhooked-time", async () => {
     const h = track(
       drive(
         js<null, string>({
@@ -189,7 +189,7 @@ describe("Phase 2A Bucket-2 Determinism Guards (T14, T20, T25, T34, T37, T39, T4
               return { before, after, rssBefore, rssAfter, sum: big[0] };
             }
             if (kind === "v8") return v8.getHeapStatistics();
-            if (kind === "bun-gc") return (globalThis as { Bun?: { gc?: () => void } }).Bun?.gc?.();
+            if (kind === "bun-gc") return [Bun.gc(), Bun.gc(true)];
             if (kind === "sleep-sync") return (globalThis as { Bun?: { sleepSync?: (ms: number) => void } }).Bun?.sleepSync?.(1);
             return null;
           },
@@ -208,24 +208,30 @@ describe("Phase 2A Bucket-2 Determinism Guards (T14, T20, T25, T34, T37, T39, T4
     expect(mem.rssBefore).toBe(67_108_864);
     expect(mem.rssAfter).toBe(67_108_864);
 
-    for (const bad of ["v8", "bun-gc", "sleep-sync"]) {
+    expect(ok(await h.act("bun-gc")).result).toEqual([0, 0]);
+
+    for (const bad of ["v8", "sleep-sync"]) {
       const r = await h.act(bad);
       expect(r.ok).toBe(false);
       if (!r.ok) expect(r.error.kind).toBe("unhooked-time");
     }
+    ok(await h.close());
 
-    // In watch mode (pure effect()), process.memoryUsage.rss() throws unhooked-time.
+    // In watch mode (pure effect()), process.memoryUsage.rss() throws unhooked-time; Bun.gc() still does nothing.
     const ew = track(
       drive(
         js<null, string>({
           runtime: effect(),
           start: () => null,
-          act: () => process.memoryUsage.rss(),
+          act: (_app, kind) => (kind === "bun-gc" ? [Bun.gc(), Bun.gc(true)] : process.memoryUsage.rss()),
         }),
         "app",
       ),
     );
     ok(await ew.open());
+    expect(ok(await ew.act("bun-gc")).result).toEqual([0, 0]);
+    // Outside the app's turns it's the real one, which returns the heap's size.
+    expect(Bun.gc(true)).toBeGreaterThan(0);
     const rWatch = await ew.act("rss");
     expect(rWatch.ok).toBe(false);
     if (!rWatch.ok) expect(rWatch.error.kind).toBe("unhooked-time");

@@ -212,7 +212,7 @@ Because a token replays **choices**, it stays valid only while the test offers t
 ## Other kinds, briefly
 
 - **`error:<phase>`**: a hook threw something that isn't an assertion (a bug in the test or a broken app handle). The message, its `cause` chain and the stack are printed under the identity (see [failure identities](/tear-docs/reference/failure-identities/#the-other-failure-kinds)).
-- **`no-quiet` / `timer-storm`**: the app never settled, or its timers fed themselves without time moving. Usually an app stuck in a loop; the message says which node and how many rounds.
+- **`no-quiet` / `timer-storm`**: the app never settled, or its timers fed themselves without time moving. Usually an app stuck in a loop; the message says which node and how many rounds. `timers@<node>` is a turn in which that node's timers or alarm fired. If they are only ever set again for the same time, already past (an `alarm()` that sets the next alarm from a date it never moves), the message names the node and that time.
 - **`unhooked-traffic` / `unhooked-time`**: the app escaped the hooks. The message names the API and destination or call site; see [Platform and runtime adapters](/tear-docs/mbt/adapters/).
 - **`node:<node>`**: the host failed. The message and, with `--host-stderr`, the host's own output say where.
 - **`pending-act:<host>:<tag>`**: a send never got its reply, and no open call, held link or timer explained it at the end of the trial. The message names the host and action, and the sent step.

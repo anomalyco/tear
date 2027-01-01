@@ -569,7 +569,8 @@ export class Probe {
       case "/ws": {
         const pair = new (globalThis as unknown as { WebSocketPair: new () => [unknown, { serializeAttachment(v: unknown): void }] }).WebSocketPair();
         this.state.acceptWebSocket(pair[1], [url.searchParams.get("tag") ?? "t"]);
-        pair[1].serializeAttachment({ n: 0 });
+        const token = req.headers.get("authorization");
+        pair[1].serializeAttachment({ n: 0, ...(token === null ? {} : { token }) });
         return new (Response as unknown as new (b: null, i: unknown) => Response)(null, { status: 101, webSocket: pair[0] });
       }
       case "/stream/start": {

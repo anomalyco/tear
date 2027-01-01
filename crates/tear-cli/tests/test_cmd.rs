@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 #[cfg(unix)]
-use std::process::Stdio;
-use std::process::{Child, Command, Output};
+use std::process::{Child, Stdio};
+use std::process::{Command, Output};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 use support::{
@@ -590,7 +590,9 @@ fn a_seed_range_runs_runs_trials_per_seed() {
     assert_eq!(human.status.code(), Some(1), "{}", said(&human));
     let text = String::from_utf8_lossy(&human.stdout).into_owned();
     assert!(text.contains("0/3 passed"), "{text}");
-    assert!(text.contains("seed 1: FAIL (1 runs"), "{text}");
+    assert!(text.contains("seeds 1\u{2013}3 (3 of 3)"), "{text}");
+    assert_eq!(text.matches("  replay: ").count(), 1, "{text}");
+    assert!(!text.contains("seed 1: FAIL"), "{text}");
 
     let both = project.tear(&["test", "counter.tear.ts", "--seed", "1", "--seeds", "1..2"]);
     assert_eq!(both.status.code(), Some(3), "{}", said(&both));
@@ -1453,6 +1455,72 @@ fn a_host_command_serves_its_tests_to_tear() {
 }
 
 #[test]
+fn a_host_command_that_throws_in_describe_shows_the_throwing_line() {
+    let project = Project::new();
+    project.write(
+        "host.ts",
+        r#"import { host, serveTests } from "@tear/host";
+const app = host({ open: () => 0, act: () => 0 });
+function limit(): number {
+  throw new Error("no limit is set");
+}
+await serveTests([{ id: "m", get maxSteps() { return limit(); }, hosts: { app }, choices: () => [] }]);
+"#,
+    );
+    let out = project.tear_human(&["test", "--host", &format!("{} host.ts", support::bun())]);
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert!(lines[0].ends_with("no limit is set"), "{err}");
+    assert!(lines[1].starts_with("  at limit ("), "{err}");
+    assert!(lines[1].contains("host.ts:4:"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_stack_that_starts_with_the_message_shows_the_message_once() {
+    let project = Project::new();
+    // A host with no helper, whose errors carry the whole `Error.stack`: the message, then the frames.
+    project.write(
+        "host.ts",
+        r#"import { createReadStream, writeSync } from "node:fs";
+import { createInterface } from "node:readline";
+const [read, write] = process.env.TEAR_CHANNEL_FDS!.split(",").map(Number) as [number, number];
+const none = { decisions: [] };
+const rest = { idle: true, out: [], nextTimerNs: null, timers: {}, events: [], done: [], decisions: { platform: none, runtime: none }, nodes: [] };
+const results: Record<string, unknown> = { describe: { tests: [{ id: "raw", hosts: ["app"] }] }, choices: { choices: [{ action: "go" }] } };
+const error = { kind: "defect", message: "no limit\nis set", stack: "Error: no limit\r\nis set\r\n\r\n    at limit (app.ts:4:9)\r\n    at no limit (app.ts:9:1)" };
+for await (const line of createInterface({ input: createReadStream("", { fd: read }) })) {
+  const { id, op } = JSON.parse(line);
+  const reply = op === process.argv[2] ? { ok: false, error } : { ok: true, result: results[op] };
+  writeSync(write, JSON.stringify({ v: 4, id, ...reply, ...rest }) + "\n");
+}
+"#,
+    );
+    let run = |fail_in: &str| {
+        let host = format!("{} host.ts {fail_in}", support::bun());
+        project.tear_human(&["test", "--host", &host, "--runs", "1"])
+    };
+
+    let out = run("describe");
+    assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error: describe (id 1): host error (defect): no limit\nis set\n  at limit (app.ts:4:9)\n  at no limit (app.ts:9:1)\n"
+    );
+
+    let out = run("act");
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains(
+            "host error (defect): no limit\nis set\n      at limit (app.ts:4:9)\n      at no limit (app.ts:9:1)\n  steps:"
+        ),
+        "{report}"
+    );
+}
+
+#[test]
 fn a_host_inherits_the_parent_environment_and_passes_through_listed_variables() {
     let root = repo_root();
     let built = json(
@@ -1710,6 +1778,27 @@ fn usage_errors_name_the_flag_and_the_command() {
     let both = project.tear(&["test", "counter.tear.ts", "--plant-bug", "--fixed"]);
     assert_eq!(both.status.code(), Some(3), "{}", said(&both));
     assert!(said(&both).contains("--plant-bug"), "{}", said(&both));
+}
+
+#[test]
+fn twice_refuses_mixed_system_and_single_host_targets_in_either_order() {
+    let project = Project::new();
+    project.install("counter.tear.ts", fixtures::COUNTER);
+    project.install("explore.system.ts", fixtures::SYSTEM);
+
+    for (first, second) in [
+        ("counter.tear.ts", "explore.system.ts"),
+        ("explore.system.ts", "counter.tear.ts"),
+    ] {
+        let out = project.tear(&["test", first, second, "--runs", "1", "--twice"]);
+        let text = said(&out);
+        assert_eq!(out.status.code(), Some(3), "{first}, {second}: {text}");
+        assert!(out.stdout.is_empty(), "{text}");
+        assert!(
+            text.contains("--twice compares a replayed trial or a system run"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -2670,7 +2759,7 @@ fn a_zero_trial_run_reports_cover_without_failing_on_it() {
     );
     assert_eq!(rep["status"], "unknown", "{rep}");
     assert_eq!(rep["runs"], 0, "{rep}");
-    assert_eq!(rep["coverage"][0]["status"], "insufficient", "{rep}");
+    assert_eq!(rep["coverage"][0]["status"], "skipped", "{rep}");
     assert_eq!(rep["coverage"][0]["trials"], 0, "{rep}");
     assert_eq!(rep["labels"][0]["tag"], "never", "{rep}");
     assert_eq!(rep["labels"][0]["trials"], 0, "{rep}");
@@ -2691,8 +2780,143 @@ fn a_zero_trial_run_reports_cover_without_failing_on_it() {
     assert_eq!(human.status.code(), Some(2), "{}", said(&human));
     let text = said(&human);
     assert!(
-        text.contains("coverage: FAIL never 0.0% < 50% (insufficient)"),
+        text.contains("coverage: skipped (no passing trials)"),
         "{text}"
+    );
+    assert!(!text.contains("coverage: FAIL"), "{text}");
+    assert!(!text.contains("(insufficient)"), "{text}");
+}
+
+fn build_failing_single_host_fixtures(base: &str) -> (String, String) {
+    const COUNT_ASSERT: &str = r#"assert(w.apps.counter.count === w.state.count, "count-agrees", `${w.apps.counter.count} != ${w.state.count}`);"#;
+    const HOSTS_LINE: &str = "  hosts: { counter: counterHost },";
+    assert!(
+        base.contains(COUNT_ASSERT),
+        "counter fixture missing expected assertion line"
+    );
+    assert!(
+        base.contains(HOSTS_LINE),
+        "counter fixture missing expected hosts line"
+    );
+    let plain_fail = base.replace(COUNT_ASSERT, r#"assert(false, "always", "always fails");"#);
+    let covered_fail = plain_fail
+        .replace(
+            HOSTS_LINE,
+            "  hosts: { counter: counterHost },\n  cover: { never: 0, rare: 50 },",
+        )
+        .replace(
+            r#"assert(false, "always", "always fails");"#,
+            "w.collect(\"seen\");\n    assert(false, \"always\", \"always fails\");",
+        );
+    assert!(plain_fail.contains(r#"assert(false, "always", "always fails");"#));
+    assert!(!plain_fail.contains(COUNT_ASSERT));
+    assert!(covered_fail.contains("cover: { never: 0, rare: 50 },"));
+    assert!(covered_fail.contains(r#"w.collect("seen");"#));
+    assert!(covered_fail.contains(r#"assert(false, "always", "always fails");"#));
+    (plain_fail, covered_fail)
+}
+
+#[test]
+fn failing_single_host_fixture_rewrite_handles_lf_and_crlf() {
+    let lf = fixtures::COUNTER.replace("\r\n", "\n");
+    let crlf = lf.replace('\n', "\r\n");
+    for src in [fixtures::COUNTER, lf.as_str(), crlf.as_str()] {
+        let (plain_fail, covered_fail) = build_failing_single_host_fixtures(src);
+        assert_ne!(plain_fail, src);
+        assert_ne!(covered_fail, plain_fail);
+    }
+}
+
+#[test]
+fn failing_single_host_run_skips_coverage_without_coverage_failure() {
+    let project = Project::new();
+    let (plain_fail, covered_fail) = build_failing_single_host_fixtures(fixtures::COUNTER);
+    project.install("covered-fail.tear.ts", &covered_fail);
+    project.install("plain-fail.tear.ts", &plain_fail);
+
+    // Single seed (--keep-going) and multi-seed runs with 0 passing trials skip coverage
+    // across all failing trials and keep the original assertion failure.
+    for args in [
+        &[
+            "test",
+            "covered-fail.tear.ts",
+            "--runs",
+            "2",
+            "--seed",
+            "1",
+            "--keep-going",
+        ][..],
+        &[
+            "test",
+            "covered-fail.tear.ts",
+            "--seeds",
+            "1..2",
+            "--runs",
+            "1",
+        ][..],
+    ] {
+        let rep = json(&project.tear(args), 1);
+        assert_eq!(rep["status"], "fail", "{rep}");
+        assert_eq!(rep["runs"], 2, "{rep}");
+        assert_eq!(rep["passed"], 0, "{rep}");
+        assert_eq!(rep["failedRuns"], 2, "{rep}");
+        assert_eq!(rep["failure"]["origin"]["verdict"], "assert", "{rep}");
+        assert!(rep.get("coverageFailure").is_none(), "{rep}");
+        let cov = rep["coverage"].as_array().expect("coverage array");
+        assert_eq!(cov.len(), 2, "{rep}");
+        for entry in cov {
+            assert_eq!(entry["status"], "skipped", "{rep}");
+            assert_eq!(entry["trials"], 0, "{rep}");
+        }
+
+        let human = project.tear_human(args);
+        assert_eq!(human.status.code(), Some(1), "{}", said(&human));
+        let text = said(&human);
+        assert_eq!(
+            text.matches("coverage: skipped (no passing trials)")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("coverage: FAIL"), "{text}");
+        assert!(!text.contains("(insufficient)"), "{text}");
+        assert!(!text.contains("coverage not met"), "{text}");
+    }
+
+    // Control without cover rules stays untouched.
+    let plain = json(
+        &project.tear(&[
+            "test",
+            "plain-fail.tear.ts",
+            "--runs",
+            "2",
+            "--seed",
+            "1",
+            "--keep-going",
+        ]),
+        1,
+    );
+    assert_eq!(plain["status"], "fail", "{plain}");
+    assert_eq!(plain["runs"], 2, "{plain}");
+    assert_eq!(plain["passed"], 0, "{plain}");
+    assert_eq!(plain["failedRuns"], 2, "{plain}");
+    assert_eq!(plain["failure"]["origin"]["verdict"], "assert", "{plain}");
+    assert!(plain.get("coverage").is_none(), "{plain}");
+    assert!(plain.get("coverageFailure").is_none(), "{plain}");
+    let plain_human = project.tear_human(&[
+        "test",
+        "plain-fail.tear.ts",
+        "--runs",
+        "2",
+        "--seed",
+        "1",
+        "--keep-going",
+    ]);
+    assert_eq!(plain_human.status.code(), Some(1), "{}", said(&plain_human));
+    assert!(
+        !said(&plain_human).contains("coverage:"),
+        "{}",
+        said(&plain_human)
     );
 }
 
@@ -2751,7 +2975,7 @@ export default test<Act, {}>({
   maxSteps: 1,
   hosts: { app },
   state: () => ({}),
-  cover: { "never": 0 },
+  cover: { "never": 0, "rare": 50 },
   choices(_w) {
     return [choice<Act>({ app: { op: "Inc" } })];
   },
@@ -2793,7 +3017,7 @@ fn system_labels_cover_zero_seed_and_failed_runs_reach_the_human_replay() {
     assert_eq!(sweep["coverage"], one["coverage"], "{sweep} vs {one}");
     assert_eq!(sweep["labels"][0]["tag"], "step", "{sweep}");
     assert_eq!(sweep["labels"][0]["trials"], 0, "{sweep}");
-    assert_eq!(sweep["coverage"][0]["status"], "insufficient", "{sweep}");
+    assert_eq!(sweep["coverage"][0]["status"], "skipped", "{sweep}");
 
     // A passing replay's human output shows boot and step labels, with categories.
     let passed = json(
@@ -2814,37 +3038,65 @@ fn system_labels_cover_zero_seed_and_failed_runs_reach_the_human_replay() {
     assert!(text.contains("boot labels: step, phase/p"), "{text}");
     assert!(text.contains("labels: step, phase/p"), "{text}");
 
-    // Multi-seed failedRuns counts every failing trial, so passing trials and the label
-    // summary header stay right when more than one trial fails.
-    let failed = json(
-        &project.tear(&[
-            "test",
-            "system-labels-fail.system.ts",
-            "--seeds",
-            "1..2",
-            "--runs",
-            "1",
-        ]),
-        1,
-    );
-    assert_eq!(failed["runs"], 2, "{failed}");
-    assert_eq!(failed["failedRuns"], 2, "{failed}");
-    let failed_human = project.tear_human(&[
-        "test",
-        "system-labels-fail.system.ts",
-        "--seeds",
-        "1..2",
-        "--runs",
-        "1",
-    ]);
-    assert_eq!(
-        failed_human.status.code(),
-        Some(1),
-        "{}",
-        said(&failed_human)
-    );
-    let text = said(&failed_human);
-    assert!(text.contains("labels (0 passing trials):"), "{text}");
+    // Single-seed and multi-seed all-failing system runs skip coverage without a coverageFailure
+    // and keep the original assertion failure.
+    for (args, expected_runs) in [
+        (
+            &[
+                "test",
+                "system-labels-fail.system.ts",
+                "--runs",
+                "1",
+                "--seed",
+                "1",
+            ][..],
+            1u64,
+        ),
+        (
+            &[
+                "test",
+                "system-labels-fail.system.ts",
+                "--seeds",
+                "1..2",
+                "--runs",
+                "1",
+            ][..],
+            2u64,
+        ),
+    ] {
+        let failed = json(&project.tear(args), 1);
+        assert_eq!(failed["status"], "fail", "{failed}");
+        assert_eq!(failed["runs"], expected_runs, "{failed}");
+        if expected_runs > 1 {
+            assert_eq!(failed["failedRuns"], expected_runs, "{failed}");
+        }
+        assert_eq!(failed["failure"]["origin"]["verdict"], "assert", "{failed}");
+        assert!(failed.get("coverageFailure").is_none(), "{failed}");
+        let cov = failed["coverage"].as_array().expect("coverage array");
+        assert_eq!(cov.len(), 2, "{failed}");
+        for entry in cov {
+            assert_eq!(entry["status"], "skipped", "{failed}");
+            assert_eq!(entry["trials"], 0, "{failed}");
+        }
+        let failed_human = project.tear_human(args);
+        assert_eq!(
+            failed_human.status.code(),
+            Some(1),
+            "{}",
+            said(&failed_human)
+        );
+        let text = said(&failed_human);
+        assert!(text.contains("labels (0 passing trials):"), "{text}");
+        assert_eq!(
+            text.matches("coverage: skipped (no passing trials)")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(!text.contains("coverage: FAIL"), "{text}");
+        assert!(!text.contains("(insufficient)"), "{text}");
+        assert!(!text.contains("coverage not met"), "{text}");
+    }
 }
 
 #[test]
@@ -3057,12 +3309,13 @@ export default test({ id: "m", choices: () => [] });
     project.install("startup.tear.ts", caused);
     let out = project.tear_human(&["test", "startup.tear.ts", "--runs", "1"]);
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let (message, stack) = err.split_once("\n  at ").expect(&err);
     assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim_end(),
-        "error: service did not start\ncaused by: connect refused (code ECONNREFUSED)",
-        "{}",
-        said(&out)
+        message, "error: service did not start\ncaused by: connect refused (code ECONNREFUSED)",
+        "{err}"
     );
+    assert!(stack.contains("startup.tear.ts:2:"), "{err}");
 
     let bare =
         r#", { cause: Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" }) }"#;
@@ -3070,12 +3323,10 @@ export default test({ id: "m", choices: () => [] });
     project.install("startup.tear.ts", &caused.replace(bare, ""));
     let out = project.tear_human(&["test", "startup.tear.ts", "--runs", "1"]);
     assert_eq!(out.status.code(), Some(3), "{}", said(&out));
-    assert_eq!(
-        String::from_utf8_lossy(&out.stderr).trim_end(),
-        "error: service did not start",
-        "{}",
-        said(&out)
-    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    let (message, stack) = err.split_once("\n  at ").expect(&err);
+    assert_eq!(message, "error: service did not start", "{err}");
+    assert!(stack.contains("startup.tear.ts:2:"), "{err}");
 }
 
 /// `tear test` with `--concurrency` (`--json` unless `human`), expected to stop as a usage error.

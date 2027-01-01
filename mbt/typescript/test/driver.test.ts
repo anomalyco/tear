@@ -657,4 +657,138 @@ describe("the driver protocol", () => {
     expect(replies[1]).toEqual({ id: 0, ok: true });
     expect(replies[2]).toMatchObject({ ok: false, error: { kind: "not-open" } });
   });
+
+  test("preemptClose answers close immediately while act() is hung and drops late replies", async () => {
+    let releaseAct!: () => void;
+    const hanging = declare<{ op: "hang" }, undefined, { app: ProcessHost }>({
+      id: "hang-driver",
+      hosts: { app: host },
+      choices: () => [choice({ op: "hang" as const })],
+      async act() {
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+      },
+    });
+
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+
+    const writes: string[] = [];
+    const loop = serveDriverOn(hanging, lines, (frame) => void writes.push(frame), { preemptClose: true });
+
+    push(encodeDriverRequest(1, { op: "open", seed: 1n, bug: null }).trimEnd());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(writes).toHaveLength(1);
+
+    push(encodeDriverRequest(2, { op: "act", world: world(1), actions: [{ op: "hang" }] }).trimEnd());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(writes).toHaveLength(1);
+
+    push(encodeDriverRequest(3, { op: "close" }).trimEnd());
+    await Promise.race([
+      loop,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out waiting for preempted driver close")), 300)),
+    ]);
+
+    const replies = writes.map((f) => decodeDriverReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+
+    releaseAct();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(writes).toHaveLength(2);
+  });
+
+  test("preemptClose propagates write failures immediately without unhandled rejections", async () => {
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+    let writes = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const loop = serveDriverOn(
+        chat,
+        lines,
+        () => {
+          writes += 1;
+          throw new Error("write failed");
+        },
+        { preemptClose: true },
+      );
+      push(encodeDriverRequest(1, { op: "open", seed: 1n, bug: null }).trimEnd());
+      await expect(
+        Promise.race([
+          loop,
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timed out")), 300)),
+        ]),
+      ).rejects.toThrow("write failed");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(writes).toBe(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("preemptDelayMs lets fast pipelined open+choices+close finish in order without preempting", async () => {
+    const writes: string[] = [];
+    const input = (async function* () {
+      yield encodeDriverRequest(1, { op: "open", seed: 1n, bug: null }).trimEnd();
+      yield encodeDriverRequest(2, { op: "choices", world: world(0) }).trimEnd();
+      yield encodeDriverRequest(3, { op: "close" }).trimEnd();
+    })();
+    await serveDriverOn(chat, input, (frame) => void writes.push(frame), { preemptClose: true, preemptDelayMs: 40 });
+    const replies = writes.map((f) => decodeDriverReply(f));
+    expect(replies.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [2, true],
+      [3, true],
+    ]);
+  });
 });

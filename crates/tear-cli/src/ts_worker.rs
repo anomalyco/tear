@@ -2,7 +2,7 @@
 //! and its host runs as a warm Bun process (`bun @tear/mbt/cli host <file> <id>`) that tear drives
 //! over the host protocol.
 
-use crate::output::{CliError, CliResult};
+use crate::output::{with_stack, CliError, CliResult};
 use serde_json::Value;
 use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Path, PathBuf};
@@ -113,7 +113,7 @@ impl<'a> MbtCliResolver<'a> {
 }
 
 /// Reads a file's declaration: `{tests}` for a test file, a system's declaration for
-/// `*.system.ts`, a component's for `*.tear.tsx`, or `{error}`.
+/// `*.system.ts`, a component's for `*.tear.tsx`, or `{error, stack?}`.
 fn describe_file(file: &Path, dir: &Path, cli: &Path, conditions: &[String]) -> CliResult<Value> {
     let out = private_temp_dir("describe")
         .map_err(CliError::new)?
@@ -144,7 +144,8 @@ fn describe_file(file: &Path, dir: &Path, cli: &Path, conditions: &[String]) -> 
     };
     let listed = listed.ok_or_else(failed)?;
     if let Some(error) = listed.get("error").and_then(Value::as_str) {
-        return Err(CliError::new(error));
+        let stack = listed.get("stack").and_then(Value::as_str);
+        return Err(CliError::new(with_stack(error, stack)));
     }
     Ok(listed)
 }

@@ -93,8 +93,8 @@ const microtasks = async (n = 4): Promise<void> => {
  *
  * Return it from `Host.scheduler` and the host library drives it: `begin(schedule)` on each step,
  * `settle(due)` before `observe`, `log()` on every reply and `teardown()` at `close`. Your
- * `act` runs the step's effects with `run(effect)` (a round's calls start together once all of
- * them have arrived).
+ * `act` runs the step's effects with `run(effect)` (a round's calls start together once every
+ * call that can still arrive has: see {@link EffectHostScheduler.expectCalls}).
  * When no fiber can run: open I/O (wrapped in `io`) is awaited up to a deadline; with none open,
  * the virtual clock moves to the next timer (unless `autoAdvance` is off). Before each choice
  * between runnable fibers, open I/O is drained first, so what completes in the background joins
@@ -108,6 +108,10 @@ export class EffectHostScheduler implements HostScheduler {
   private readonly pendingIo = new Map<number, OpenIo>();
   private nextIo = 1;
   private running: Running[] = [];
+  /** How many calls `run` waits for before it starts them. */
+  private expected = 1;
+  /** The `pump` loops waiting for their turn; null while no loop is taking one. */
+  private turns: { readonly until: () => boolean; readonly go: () => void }[] | null = null;
   private readonly maxQuanta: number;
   private readonly ioDeadlineMs: number;
   private readonly settleHorizonNs: bigint;
@@ -163,6 +167,18 @@ export class EffectHostScheduler implements HostScheduler {
   begin(schedule: Schedule | undefined, continuation = false): void {
     this.steps.begin(schedule, continuation);
     this.running = [];
+    this.expected = this.steps.expectedCalls();
+  }
+
+  /**
+   * Sets how many calls `run` waits for in a concurrent round, at most one per action of the round.
+   * The library passes how many acts of the hosts that use this scheduler haven't ended. A host
+   * whose own `round` makes fewer calls at once sets it itself, for example `expectCalls(1)` before
+   * running one effect at a time.
+   */
+  expectCalls(calls: number): void {
+    this.expected = Math.min(calls, this.steps.expectedCalls());
+    if (this.running.length > 0 && this.running.length >= this.expected) void this.startCalls();
   }
 
   /**
@@ -238,8 +254,8 @@ export class EffectHostScheduler implements HostScheduler {
   }
 
   /**
-   * Forks `effect` and runs the scheduler until it completes (with a round, until every call of
-   * the round has arrived and completed). Throws when it can't complete: no fiber runnable, no
+   * Forks `effect` and runs the scheduler until it completes (with a round, until every call
+   * it waits for has arrived and completed). Throws when it can't complete: no fiber runnable, no
    * timer pending and no I/O arriving before the deadline. With `autoAdvance` off, an effect
    * waiting on a timer that isn't due (or on something tear hasn't delivered) isn't stuck: the
    * scheduler returns control once quiet and the promise stays pending until a later turn.
@@ -263,21 +279,30 @@ export class EffectHostScheduler implements HostScheduler {
       },
     );
     this.running.push(entry);
-    if (this.running.length >= this.steps.expectedCalls()) {
-      const batch = this.running;
-      this.running = [];
-      const out = await this.pump(() => batch.every((e) => e.done), { advanceTimers: this.autoAdvance, due: [] });
-      if (!out.done && !(out.reason === "idle" && !this.autoAdvance)) {
-        const why =
-          out.reason === "io"
-            ? `I/O still open after ${this.ioDeadlineMs}ms: ${out.pendingIo.join(", ")}`
-            : out.reason === "quanta"
-              ? `no result after ${this.maxQuanta} scheduler quanta`
-              : "no fiber runnable, no timer pending and no I/O open";
-        for (const e of batch) if (!e.done) e.fail(new Error(`effect is blocked: ${why}`));
-      }
-    }
+    if (this.running.length >= this.expected) await this.startCalls();
     return Promise.race([result, entry.blocked]);
+  }
+
+  /** Runs the scheduler until the calls that have arrived complete, or fails those that can't. */
+  private async startCalls(): Promise<void> {
+    const batch = this.running;
+    this.running = [];
+    let out: PumpOutcome;
+    try {
+      out = await this.pump(() => batch.every((e) => e.done), { advanceTimers: this.autoAdvance, due: [] });
+    } catch (err) {
+      for (const e of batch) if (!e.done) e.fail(err as Error);
+      return;
+    }
+    if (!out.done && !(out.reason === "idle" && !this.autoAdvance)) {
+      const why =
+        out.reason === "io"
+          ? `I/O still open after ${this.ioDeadlineMs}ms: ${out.pendingIo.join(", ")}`
+          : out.reason === "quanta"
+            ? `no result after ${this.maxQuanta} scheduler quanta`
+            : "no fiber runnable, no timer pending and no I/O open";
+      for (const e of batch) if (!e.done) e.fail(new Error(`effect is blocked: ${why}`));
+    }
   }
 
   /**
@@ -470,46 +495,67 @@ export class EffectHostScheduler implements HostScheduler {
     return this.runtime.pendingWork().runnableTasks;
   }
 
+  /**
+   * Runs fibers and moves the clock until `until` holds or nothing more can happen. Calls that
+   * don't start together each have a loop here. The loops take turns, so none of them moves the
+   * clock or reports the step stuck while another is in the middle of a fiber's turn. A loop that
+   * waits for open I/O lets the others go on, since that I/O may need their fibers. The clock
+   * doesn't move while a waiting loop is done, since its caller may run more.
+   */
   private async pump(
     until: () => boolean,
     mode: { readonly advanceTimers: boolean; readonly due: readonly string[]; readonly horizonNs?: bigint },
   ): Promise<PumpOutcome> {
     const open = () => [...this.pendingIo.values()].map((e) => e.key).filter((k) => !mode.due.includes(k));
+    const more = () => until() || this.runnable() > 0 || this.turns!.some((t) => t.until());
     for (let q = 0; q < this.maxQuanta; q++) {
-      if (until()) return { done: true, reason: "done", pendingIo: [] };
-      if (this.runnable() > 0) {
-        // Local I/O completing in the background joins this choice instead of racing it.
-        await this.drainLocalIo();
-        await this.runtime.settleStep(this.picker);
-        continue;
+      if (this.turns === null) this.turns = [];
+      else await new Promise<void>((resolve) => this.turns!.push({ until, go: resolve }));
+      try {
+        if (until()) return { done: true, reason: "done", pendingIo: [] };
+        if (this.runnable() > 0) {
+          // Local I/O completing in the background joins this choice instead of racing it.
+          await this.drainLocalIo();
+          await this.runtime.settleStep(this.picker);
+          continue;
+        }
+        await microtasks();
+        if (more()) continue;
+        // Due timers fire at the current virtual time.
+        const now = this.runtime.nowNs();
+        const due = this.runtime.nextTimerNs();
+        if (due !== null && due <= now) {
+          this.runtime.advanceClockToNs(now);
+          continue;
+        }
+        if (open().length === 0) {
+          // Callbacks of I/O nobody wrapped in `io` that already completed. They may start I/O too.
+          await rawMacrotask();
+          await microtasks();
+          if (more() || open().length > 0) continue;
+          const next = this.runtime.nextTimerNs();
+          if (mode.advanceTimers && next !== null && (mode.horizonNs === undefined || next <= mode.horizonNs)) {
+            this.runtime.advanceClockToNs(next);
+            continue;
+          }
+          return { done: until(), reason: until() ? "done" : "idle", pendingIo: [] };
+        }
+      } finally {
+        this.endTurn();
       }
-      await microtasks();
-      if (until() || this.runnable() > 0) continue;
-      // Due timers fire at the current virtual time.
-      const now = this.runtime.nowNs();
-      const next = this.runtime.nextTimerNs();
-      if (next !== null && next <= now) {
-        this.runtime.advanceClockToNs(now);
-        continue;
-      }
-      if (open().length > 0) {
-        const gaveUp = await this.waitOpenIo(until, mode.due);
-        if (this.runnable() > 0 || until()) continue;
-        // Without giving up, what is open now started after the last of it settled.
-        if (gaveUp && open().length > 0) return { done: false, reason: "io", pendingIo: open() };
-        continue;
-      }
-      // Callbacks of I/O nobody wrapped in `io` that already completed. They may start I/O too.
-      await rawMacrotask();
-      await microtasks();
-      if (until() || this.runnable() > 0 || open().length > 0) continue;
-      if (mode.advanceTimers && next !== null && (mode.horizonNs === undefined || next <= mode.horizonNs)) {
-        this.runtime.advanceClockToNs(next);
-        continue;
-      }
-      return { done: until(), reason: until() ? "done" : "idle", pendingIo: [] };
+      const gaveUp = await this.waitOpenIo(until, mode.due);
+      if (this.runnable() > 0 || until()) continue;
+      // Without giving up, what is open now started after the last of it settled.
+      if (gaveUp && open().length > 0) return { done: false, reason: "io", pendingIo: open() };
     }
     return { done: until(), reason: until() ? "done" : "quanta", pendingIo: open() };
+  }
+
+  /** Hands the turn to the loop that has waited longest, if one has. */
+  private endTurn(): void {
+    const next = this.turns!.shift();
+    if (next === undefined) this.turns = null;
+    else next.go();
   }
 
   /**

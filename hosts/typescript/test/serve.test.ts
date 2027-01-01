@@ -495,6 +495,55 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect(got[4]!.nowNs).toBe(T0 + 20_000_000n);
   });
 
+  test("a plain service response has one of each framing header, whatever its own headers are", async () => {
+    const app = counter();
+    const t: Test<Record<string, unknown>, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "framing",
+      services: ["llm"],
+      hosts: { app },
+      choices: () => [],
+    };
+    const own = [
+      { "Content-Length": "999", Connection: "keep-alive", "X-Tag": ["a", "b"] },
+      { "content-length": "999", connection: "keep-alive", "X-Tag": ["a", "b"] },
+      { "Transfer-Encoding": "chunked", "X-Tag": ["a", "b"] },
+      { "TRANSFER-ENCODING": ["gzip", "chunked"], "X-Tag": ["a", "b"] },
+      { "X-Tag": ["a", "b"] },
+    ];
+    const parts = own.map((headers) => ({ status: 200, headers, json: { ok: true } }));
+    const got = await run([t], [open(1), ...parts.map((part, i) => act(2 + i, { llm: { call: "llm#1", part } })), close(9)]);
+    for (const { commands } of got.slice(1, -1)) {
+      const { text } = (commands as unknown as { serviceReply: { part: { text: string } } }[])[0]!.serviceReply.part;
+      const [head, body] = text.split("\r\n\r\n");
+      expect(head!.toLowerCase().split("\r\n").slice(1).sort()).toEqual([
+        "connection: close",
+        "content-length: 11",
+        "content-type: application/json",
+        "x-tag: a",
+        "x-tag: b",
+      ]);
+      expect(body).toBe('{"ok":true}');
+    }
+  });
+
+  test("a plain service response ignores headers that aren't an object", async () => {
+    const app = counter();
+    const t: Test<Record<string, unknown>, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "header-shapes",
+      services: ["llm"],
+      hosts: { app },
+      choices: () => [],
+    };
+    const parts = ["x", [["x-tag", "a"]], 7, null].map((headers) => ({ status: 200, headers, text: "ok" }));
+    const got = await run([t], [open(1), ...parts.map((part, i) => act(2 + i, { llm: { call: "llm#1", part } })), close(9)]);
+    const text = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+    for (const { commands } of got.slice(1, -1)) {
+      expect(commands).toEqual([{ serviceReply: { service: "llm", call: "llm#1", part: { kind: "respond", text } } }]);
+    }
+  });
+
   test("a local act can't send to a host after replying to a service", async () => {
     const app = counter();
     const t: Test<number, undefined, { app: typeof app }> = {
@@ -869,6 +918,554 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect(high[3]).toMatchObject({ error: { kind: "assert", failure: { name: "invariant", message: "it broke" } } });
     expect(high[4]).toMatchObject({ error: { kind: "assert", failure: { name: "planted", message: "boom" } } });
     expect(high[5]).toMatchObject({ error: { kind: "assert", failure: { name: "stale", message: "known bug: stale (TICKET-1)", knownBug: true, issue: "TICKET-1" } } });
+  });
+
+  test("a failed expect keeps its name when its values or message can't be sent as they are", async () => {
+    const cycle = (v: number) => {
+      const node: Record<string, unknown> = { v };
+      node.self = node;
+      return node;
+    };
+    let calls = 0;
+    const onlyOnce = {
+      toJSON: () => {
+        if (++calls > 1) throw new Error("toJSON ran twice");
+        return { calls };
+      },
+    };
+    const t: Test<unknown, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "unencodable",
+      hosts: { app: counter() },
+      choices: () => [],
+      act(_w, action) {
+        if (action === "bigint") tearExpect({ total: 10n }, "balance").toEqual({ total: 11n });
+        if (action === "cycle") tearExpect<unknown>(cycle(1), "node").toMatch({ v: 2 });
+        // The message is cut at 2,000 characters, here inside the emoji.
+        if (action === "cut") tearExpect("x".repeat(1998) + "👋", "title").toEqual("");
+        if (action === "lone") tearExpect("hello\uD83D", "lone").toEqual("");
+        if (action === "once") tearExpect<unknown>(onlyOnce, "once").toEqual({});
+      },
+    };
+    const got = await run([t], [open(1), act(2, "bigint"), act(3, "cycle"), act(4, "cut"), act(5, "lone"), act(6, "once")]);
+    expect(got[1]).toMatchObject({ error: { kind: "assert", failure: { name: "balance", expected: "{ total: 11n }", observed: "{ total: 10n }" } } });
+    expect(got[2]).toMatchObject({ error: { kind: "assert", failure: { name: "node", pattern: { v: 2 } } } });
+    // Cut before the emoji, with no replacement character left in its place.
+    expect(got[3]).toMatchObject({ error: { kind: "assert", message: expect.stringMatching(/^[^\uFFFD]*x…$/), failure: { name: "title", expected: "" } } });
+    expect(got[4]).toMatchObject({ error: { kind: "assert", failure: { name: "lone", expected: "" } } });
+    expect(got[5]).toMatchObject({ error: { kind: "assert", failure: { name: "once", expected: {}, observed: { calls: 1 } } } });
+  });
+
+  test("expect compares Maps, Sets, Dates and other built-ins by content", () => {
+    const fails = (actual: unknown, expected: unknown) => {
+      for (const [a, b] of [[actual, expected], [expected, actual]]) {
+        expect(() => tearExpect(a, "value").toEqual(b)).toThrow(TestFailure);
+        expect(() => tearExpect({ v: a }, "value").toEqual({ v: b })).toThrow(TestFailure);
+        expect(() => tearExpect({ v: a, more: 1 }, "value").toMatch({ v: b } as never)).toThrow(TestFailure);
+      }
+    };
+    const passes = (actual: unknown, expected: unknown) => {
+      for (const [a, b] of [[actual, expected], [expected, actual]]) {
+        tearExpect(a, "value").toEqual(b);
+        tearExpect({ v: a, more: 1 }, "value").toMatch({ v: b } as never);
+      }
+    };
+    fails(new Set(["a", "b"]), new Set(["a"]));
+    fails(new Set(["a", "b"]), new Set(["a", "c"]));
+    fails(new Map([["a", 1]]), new Map([["a", 2]]));
+    fails(new Map([["a", { n: [1] }]]), new Map([["a", { n: [2] }]]));
+    fails(new Date(1), new Date(2));
+    fails(new Date(1), new Date(NaN));
+    fails(new Error("a"), new Error("b"));
+    fails(/a/, /a/g);
+    fails(new URL("http://a.test/"), new URL("http://b.test/"));
+    fails(new Headers({ "x-id": "1" }), new Headers({ "x-id": "2" }));
+    fails(new Headers({ "x-id": "1" }), new Headers());
+    fails(new URLSearchParams("q=1"), new URLSearchParams("q=2"));
+    fails(new URLSearchParams("q=1&q=2"), new URLSearchParams("q=2&q=1"));
+    const form = (value: string) => {
+      const data = new FormData();
+      data.set("name", value);
+      return data;
+    };
+    fails(form("a"), form("b"));
+    fails(new Headers(), new URLSearchParams());
+    passes(new Headers({ "X-Id": "1", accept: "*/*" }), new Headers({ accept: "*/*", "x-id": "1" }));
+    passes(new URLSearchParams("q=1&p=%20"), new URLSearchParams("q=1&p=+"));
+    passes(form("a"), form("a"));
+    const upload = (name: string, text: string, type = "text/plain") => {
+      const data = new FormData();
+      data.set("file", new File([text], name, { type }));
+      return data;
+    };
+    fails(upload("a.txt", "x"), upload("b.txt", "x"));
+    fails(upload("a.txt", "x"), upload("a.txt", "xy"));
+    fails(upload("a.txt", "x"), upload("a.txt", "x", "text/csv"));
+    passes(upload("a.txt", "x"), upload("a.txt", "x"));
+    fails(new Blob(["x"]), new Blob(["xy"]));
+    // The tag alone gives no entries to read, so these are plain objects and nothing throws.
+    for (const tag of ["Headers", "URLSearchParams", "FormData", "Blob", "File"]) passes({ [Symbol.toStringTag]: tag }, {});
+    fails(Uint8Array.of(1).buffer, Uint8Array.of(2).buffer);
+    fails(new Map([["a", undefined]]), new Map([["b", undefined]]));
+    // Their own properties count too.
+    fails(Object.assign(new Map([["a", 1]]), { extra: 1 }), Object.assign(new Map([["a", 1]]), { extra: 2 }));
+    fails(Object.assign(new Set(["a"]), { extra: 1 }), new Set(["a"]));
+    // Different kinds with the same content.
+    const bytes = (text: string) => new TextEncoder().encode(text).buffer;
+    fails(new Error("a"), bytes("Error: a"));
+    fails(/a/g, bytes("/a/g"));
+    fails(new ArrayBuffer(4), new SharedArrayBuffer(4));
+    fails(new Map(), new Set());
+    // Nothing here may throw anything but a TestFailure.
+    const unprintable = (message: string) => Object.assign(new Error(message), { toString: () => { throw new Error("toString ran"); } });
+    fails(unprintable("a"), unprintable("b"));
+    const detached = () => {
+      const buffer = new ArrayBuffer(4);
+      structuredClone(buffer, { transfer: [buffer] });
+      return buffer;
+    };
+    fails(detached(), new ArrayBuffer(0));
+    // A URL from another realm is no instance of this one's URL.
+    class ForeignURL {
+      #href: string;
+      constructor(href: string) { this.#href = href; }
+      get href() { return this.#href; }
+      get [Symbol.toStringTag]() { return "URL"; }
+    }
+    fails(new ForeignURL("http://a.test/"), new ForeignURL("http://b.test/"));
+    // The same object twice on one side must not match two different ones on the other.
+    const shared = { id: 1 };
+    fails(new Set([shared, { id: 1 }]), new Set([shared, { id: 2 }]));
+
+    passes(new Set(["a", "b"]), new Set(["b", "a"]));
+    passes(new Set([{ id: 1 }, { id: 2 }]), new Set([{ id: 2 }, { id: 1 }]));
+    passes(new Map([["a", { n: 1 }], ["b", { n: 2 }]]), new Map([["b", { n: 2 }], ["a", { n: 1 }]]));
+    passes(new Map([[{ id: 1 }, new Set([1])]]), new Map([[{ id: 1 }, new Set([1])]]));
+    passes(new Date(1), new Date(1));
+    passes(new Date(NaN), new Date(NaN));
+    passes(new Error("a"), new Error("a"));
+    passes(detached(), detached());
+    passes(new URL("http://a.test/"), new ForeignURL("http://a.test/"));
+    // Values from another realm, as Jest gives a test, are equal by content too.
+    passes(new Date(1), runInNewContext("new Date(1)"));
+    passes(new Map([["a", { n: 1 }]]), runInNewContext("new Map([['a', { n: 1 }]])"));
+
+    for (const value of [new Set(["a"]), new Map([["a", 1]]), new Date(1), new Error("a"), Headers.prototype, URLSearchParams.prototype, FormData.prototype]) {
+      expect(() => tearExpect<unknown>(value, "value").toEqual({})).toThrow(TestFailure);
+      expect(() => tearExpect<unknown>({}, "value").toEqual(value)).toThrow(TestFailure);
+    }
+  });
+
+  test("a failed expect shows what Headers, URLSearchParams, FormData, Blob and File hold", () => {
+    const failed = (run: () => void) => {
+      try {
+        run();
+      } catch (err) {
+        if (err instanceof TestFailure) return err.failure;
+        throw err;
+      }
+      throw new Error("the values are equal");
+    };
+    const equal = (observed: unknown, expected: unknown) => failed(() => tearExpect(observed, "value").toEqual(expected));
+    const filled = <T extends { append(name: string, value: string): void }>(into: T, ...entries: [string, unknown][]) => {
+      for (const [name, value] of entries) into.append(name, value as string);
+      return into;
+    };
+    const form = (...entries: [string, unknown][]) => filled(new FormData(), ...entries);
+    const headers = (...entries: [string, unknown][]) => filled(new Headers(), ...entries);
+
+    // Repeated keys that only differ in how they interleave: order shows in the message, grouped object stays in JSON.
+    const [aba, aab]: [string, unknown][][] = [[["a", "1"], ["b", "2"], ["a", "3"]], [["a", "1"], ["a", "3"], ["b", "2"]]];
+    const groupedAba = { a: ["1", "3"], b: "2" };
+    for (const [kind, of] of [["FormData", form], ["URLSearchParams", (...entries: [string, unknown][]) => filled(new URLSearchParams(), ...entries)]] as const) {
+      const message = `expected ${kind} { 'a' => '1', 'b' => '2', 'a' => '3' }, observed ${kind} { 'a' => '1', 'a' => '3', 'b' => '2' }`;
+      expect(equal(of(...aab!), of(...aba!))).toEqual({ name: "value", message, expected: groupedAba, observed: groupedAba });
+    }
+
+    expect(equal(headers(["X-Id", "1"], ["accept", "*/*"]), headers(["x-id", "2"]))).toEqual({
+      name: "value",
+      message: "expected Headers { 'x-id' => '2' }, observed Headers { 'accept' => '*/*', 'x-id' => '1' }",
+      expected: { "x-id": "2" },
+      observed: { accept: "*/*", "x-id": "1" },
+    });
+    // Two cookies, and one whose value has a comma.
+    expect(equal(headers(["set-cookie", "a=1, b=2"]), headers(["set-cookie", "a=1"], ["set-cookie", "b=2"]))).toEqual({
+      name: "value",
+      message: "expected Headers { 'set-cookie' => 'a=1', 'set-cookie' => 'b=2' }, observed Headers { 'set-cookie' => 'a=1, b=2' }",
+      expected: { "set-cookie": ["a=1", "b=2"] },
+      observed: { "set-cookie": ["a=1, b=2"] },
+    });
+
+    const file = (name: string, text: string) => new File([text], name, { type: "text/csv" });
+    expect(equal(form(["f", file("a.csv", "x")]), form(["f", file("b.csv", "xy")]))).toEqual({
+      name: "value",
+      message: "expected FormData { 'f' => File { name: 'b.csv', size: 2, type: 'text/csv' } }, observed FormData { 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' } }",
+      expected: { f: { name: "b.csv", size: 2, type: "text/csv" } },
+      observed: { f: { name: "a.csv", size: 1, type: "text/csv" } },
+    });
+    expect(equal(form(["f", file("a.csv", "x")], ["f", file("c.csv", "xyz")]), form(["f", file("b.csv", "xy")]))).toEqual({
+      name: "value",
+      message:
+        "expected FormData { 'f' => File { name: 'b.csv', size: 2, type: 'text/csv' } }, observed FormData { 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' }, 'f' => File { name: 'c.csv', size: 3, type: 'text/csv' } }",
+      expected: { f: { name: "b.csv", size: 2, type: "text/csv" } },
+      observed: { f: [{ name: "a.csv", size: 1, type: "text/csv" }, { name: "c.csv", size: 3, type: "text/csv" }] },
+    });
+    expect(equal(new Blob(["x"]), new Blob(["xy"]))).toMatchObject({
+      message: "expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '' }",
+      expected: { size: 2, type: "" },
+      observed: { size: 1, type: "" },
+    });
+
+    // Inside objects, arrays and class instances, and in a toMatch pattern.
+    class Reply {
+      #id: string;
+      status = 200;
+      headers: Headers;
+      constructor(id: string) {
+        this.#id = id;
+        this.headers = headers(["x-id", id]);
+      }
+      toJSON() {
+        return { id: this.#id };
+      }
+    }
+    class Price {
+      #cents = 5;
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return this.#cents + " cents";
+      }
+    }
+    const nested = (n: string) => ({ forms: [form(["a", n])], reply: new Reply(n), price: new Price() });
+    const text = (n: string) => `{ forms: [ FormData { 'a' => '${n}' } ], reply: Reply { status: 200, headers: Headers { 'x-id' => '${n}' } }, price: 5 cents }`;
+    expect(equal(nested("1"), nested("2"))).toEqual({
+      name: "value",
+      message: `expected ${text("2")}, observed ${text("1")}`,
+      expected: { forms: [{ a: "2" }], reply: { id: "2" }, price: {} },
+      observed: { forms: [{ a: "1" }], reply: { id: "1" }, price: {} },
+    });
+    expect(failed(() => tearExpect({ ok: true, form: form(...aab!) }, "value").toMatch({ form: form(...aba!) }))).toMatchObject({
+      message: "observed { ok: true, form: FormData { 'a' => '1', 'a' => '3', 'b' => '2' } } does not match pattern { form: FormData { 'a' => '1', 'b' => '2', 'a' => '3' } }",
+      pattern: { form: groupedAba },
+      observed: { ok: true, form: groupedAba },
+    });
+
+    // A cycle still prints as one, and a getter runs once: for the JSON, not for the message.
+    const cycle = (n: string) => {
+      const node: Record<string, unknown> = { form: form(["a", n]) };
+      node["self"] = node;
+      return node;
+    };
+    expect(equal({ n: 1, node: cycle("1") }, { n: 2, node: cycle("1") }).observed).toBe("{ n: 1, node: <ref *1> { form: FormData { 'a' => '1' }, self: [Circular *1] } }");
+    let reads = 0;
+    const counted = Object.defineProperty({ form: form(["a", "1"]) }, "reads", { enumerable: true, get: () => ++reads });
+    expect(equal(counted, {})).toMatchObject({ message: "expected {}, observed { form: FormData { 'a' => '1' }, reads: [Getter] }", observed: { form: { a: "1" }, reads: 1 } });
+    expect(reads).toBe(1);
+
+    // Too deep to copy: printed as it was before.
+    let deep: unknown = form(["a", "1"]);
+    for (let i = 0; i < 30_000; i++) deep = [deep];
+    expect(equal([1, deep], [2, deep]).message).toBe("expected [ 2, [ [ [ [ [ [ [Array] ] ] ] ] ] ] ], observed [ 1, [ [ [ [ [ [ [Array] ] ] ] ] ] ] ]");
+
+    // Only the tag, or entries that aren't pairs: shown as they are, and nothing else is thrown.
+    const claims = (n: number, more = {}) => ({ [Symbol.toStringTag]: "Headers", n, ...more });
+    expect(equal(claims(1), claims(2))).toMatchObject({ expected: { n: 2 }, observed: { n: 1 } });
+    const odd = (n: number) => claims(n, { *[Symbol.iterator]() { yield n; } });
+    expect(equal(odd(1), odd(2))).toMatchObject({ expected: { n: 2 }, observed: { n: 1 } });
+    expect(equal(odd(1), odd(2)).message).toStartWith("expected { n: 2, Symbol(Symbol.toStringTag): 'Headers'");
+
+    // A non-pair iterator without own enumerable fields still fails toEqual/toMatch as before.
+    const bareOdd = (n: number) => ({ [Symbol.toStringTag]: "Headers", *[Symbol.iterator]() { yield n; } });
+    expect(equal(bareOdd(1), bareOdd(2)).name).toBe("value");
+    expect(failed(() => tearExpect(bareOdd(1), "value").toMatch(bareOdd(2))).name).toBe("value");
+
+    // User custom inspect and toJSON on web built-in subclasses are preserved.
+    class Masked extends Headers {
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return "MASKED";
+      }
+      override toJSON() {
+        return { masked: "yes" };
+      }
+    }
+    expect(equal(new Masked({ "x-test": "a" }), new Masked({ "x-test": "b" }))).toEqual({
+      name: "value",
+      message: "expected MASKED, observed MASKED",
+      expected: { masked: "yes" },
+      observed: { masked: "yes" },
+    });
+
+    // Subclasses that also define Symbol.toStringTag on their prototype keep custom formatting too.
+    class TaggedMasked extends Headers {
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return "TAGGED_MASKED";
+      }
+      override toJSON() {
+        return { masked: "tagged" };
+      }
+    }
+    Object.defineProperty(TaggedMasked.prototype, Symbol.toStringTag, { value: "Headers" });
+    expect(equal(new TaggedMasked({ "x-test": "a" }), new TaggedMasked({ "x-test": "b" }))).toEqual({
+      name: "value",
+      message: "expected TAGGED_MASKED, observed TAGGED_MASKED",
+      expected: { masked: "tagged" },
+      observed: { masked: "tagged" },
+    });
+
+    // Colliding own properties on Headers/Blob/File keep both the built-in value and the own property in JSON.
+    const collideH = (val: string) => Object.assign(headers(["extra", val]), { extra: 3 });
+    expect(equal(collideH("a"), collideH("b"))).toMatchObject({
+      expected: { headers: { extra: "b" }, extra: { extra: 3 } },
+      observed: { headers: { extra: "a" }, extra: { extra: 3 } },
+    });
+    const shadowedBlob = Object.defineProperty(new Blob(["x"]), "size", { value: 3, enumerable: true });
+    expect(equal(shadowedBlob, new Blob(["xy"]))).toMatchObject({
+      observed: { blob: { size: 1, type: "" }, extra: { size: 3 } },
+    });
+    const shadowedFile = Object.defineProperty(file("real.csv", "x"), "name", { value: "fake.csv", enumerable: true });
+    expect(equal(shadowedFile, file("other.csv", "x"))).toMatchObject({
+      observed: { file: { name: "real.csv", size: 1, type: "text/csv" }, extra: { name: "fake.csv" } },
+    });
+
+    // A Blob subclass tagged "File" with name/lastModified getters still keeps its custom inspect/toJSON.
+    class MaskedFileBlob extends Blob {
+      get name() {
+        return "secret.txt";
+      }
+      get lastModified() {
+        return 1;
+      }
+      [Symbol.for("nodejs.util.inspect.custom")]() {
+        return "MASKED_FILE_BLOB";
+      }
+      toJSON() {
+        return { masked: "file-blob" };
+      }
+    }
+    Object.defineProperty(MaskedFileBlob.prototype, Symbol.toStringTag, { value: "File" });
+    expect(equal(new MaskedFileBlob(["x"]), new MaskedFileBlob(["xy"]))).toEqual({
+      name: "value",
+      message: "expected MASKED_FILE_BLOB, observed MASKED_FILE_BLOB",
+      expected: { masked: "file-blob" },
+      observed: { masked: "file-blob" },
+    });
+
+    // Self-referential and indirectly cyclic web built-ins print [Circular] without overflowing or repeating getters.
+    const cyclicBlob = new Blob(["x"]) as Blob & { self?: unknown };
+    let cyclicReads = 0;
+    Object.defineProperty(cyclicBlob, "name", { enumerable: true, get: () => `c${++cyclicReads}` });
+    cyclicBlob.self = cyclicBlob;
+    expect(equal(cyclicBlob, new Blob(["xy"])).message).toBe("expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '', name: [Getter], self: [Circular] }");
+    expect(cyclicReads).toBe(2);
+
+    const indirectBlob = new Blob(["x"]) as Blob & { h?: unknown; self?: unknown };
+    indirectBlob.h = { b: indirectBlob };
+    indirectBlob.self = indirectBlob;
+    expect(equal(indirectBlob, new Blob(["xy"])).message).toBe(
+      "expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '', h: { b: [Circular] }, self: [Circular] }",
+    );
+    expect(equal({ wrap: indirectBlob }, { wrap: new Blob(["xy"]) }).message).toBe(
+      "expected { wrap: Blob { size: 2, type: '' } }, observed { wrap: Blob { size: 1, type: '', h: { b: [Circular] }, self: [Circular] } }",
+    );
+    const holderBlob = new Blob(["x"]) as Blob & { holder?: unknown };
+    holderBlob.holder = { b: holderBlob };
+    expect(equal(holderBlob, new Blob(["xy"])).message).toBe(
+      "expected Blob { size: 2, type: '' }, observed Blob { size: 1, type: '', holder: { b: [Circular] } }",
+    );
+    const containerCycle: { b?: unknown } = {};
+    const backBlob = new Blob(["x"]) as Blob & { o?: unknown; wrap?: unknown };
+    containerCycle.b = backBlob;
+    backBlob.o = containerCycle;
+    backBlob.wrap = { o: containerCycle };
+    expect(equal(containerCycle, {}).message).toBe(
+      "expected {}, observed { b: Blob { size: 1, type: '', o: [Circular], wrap: { o: [Circular] } } }",
+    );
+
+    // A self-deleting toJSON() on a web built-in subclass is still honored in JSON payloads.
+    class SelfDeletingBlob extends Blob {
+      get name() {
+        return "secret.txt";
+      }
+      get lastModified() {
+        return 1;
+      }
+    }
+    Object.defineProperty(SelfDeletingBlob.prototype, Symbol.toStringTag, { value: "File" });
+    const selfDeleting = new SelfDeletingBlob(["x"]) as SelfDeletingBlob & { toJSON?: () => unknown };
+    selfDeleting.toJSON = function () {
+      delete this.toJSON;
+      return { masked: "once" };
+    };
+    expect(equal({ b: selfDeleting }, { b: new Blob(["xy"]) }).observed).toEqual({ b: { masked: "once" } });
+    // Non-enumerable array elements and web built-ins with extras + self-deleting toJSON() are honored too.
+    const nonEnumHdr = Object.assign(headers(["authorization", "secret"]), { extra: 7 }) as unknown as { toJSON?: () => unknown };
+    nonEnumHdr.toJSON = function () {
+      delete this.toJSON;
+      return { masked: true };
+    };
+    const nonEnumArr = Object.defineProperty([] as unknown[], 0, { value: nonEnumHdr });
+    expect(equal(nonEnumArr, []).observed).toEqual([{ masked: true }]);
+    const extraFormMask = Object.assign(form(["foo", "real"]), { extra: 7 }) as unknown as { toJSON?: () => unknown };
+    Object.defineProperty(extraFormMask, "toJSON", {
+      configurable: true,
+      writable: true,
+      value(this: { toJSON?: () => unknown }) {
+        delete this.toJSON;
+        return { masked: "form" };
+      },
+    });
+    expect(equal(extraFormMask, form()).observed).toEqual({ masked: "form" });
+
+    // Prototype-level self-deleting toJSON() at the root too.
+    class SelfDeletingProtoBlob extends Blob {
+      toJSON() {
+        delete (SelfDeletingProtoBlob.prototype as { toJSON?: unknown }).toJSON;
+        return { masked: "proto" };
+      }
+    }
+    expect(equal(new SelfDeletingProtoBlob(["x"]), new Blob(["xy"])).observed).toEqual({ masked: "proto" });
+
+    // An enumerable own "__proto__" property on a web built-in is preserved in JSON payloads.
+    const protoBlob = Object.defineProperty(new Blob(["x"]), "__proto__", { value: 42, enumerable: true, configurable: true });
+    const protoObserved = equal(protoBlob, new Blob(["xy"])).observed as Record<string, unknown>;
+    expect(Object.getOwnPropertyDescriptor(protoObserved, "__proto__")?.value).toBe(42);
+
+    // Deep chains of web built-ins respect remaining inspect depth instead of overflowing the stack.
+    let blobChain: Blob & { next?: unknown } = new Blob(["x"]);
+    for (let i = 0; i < 2_000; i++) {
+      const next = new Blob(["x"]) as Blob & { next?: unknown };
+      next.next = blobChain;
+      blobChain = next;
+    }
+    const chainMsg = equal(blobChain, new Blob(["xy"])).message;
+    expect(chainMsg).toContain("next: [Blob]");
+    expect(chainMsg).not.toContain("[object Blob]");
+
+    // A web built-in at depth 7 collapses to [FormData] instead of falling through to native inspection.
+    const d7Form = form(["f", file("a.csv", "x")]);
+    const atD7 = { d0: { d1: { d2: { d3: { d4: { d5: { d6: d7Form } } } } } } };
+    expect(equal(atD7, {}).message).toBe(
+      "expected {}, observed { d0: { d1: { d2: { d3: { d4: { d5: { d6: [FormData] } } } } } } }",
+    );
+
+    // Shared containers render at each occurrence's own depth (whether visited deep-first or shallow-first).
+    let shortChain: Blob & { next?: unknown } = new Blob(["x"]);
+    for (let i = 0; i < 4; i++) {
+      const next = new Blob(["x"]) as Blob & { next?: unknown };
+      next.next = shortChain;
+      shortChain = next;
+    }
+    const sharedChain = { b: shortChain };
+    const deepFirstMsg = equal({ deep: { a: { b: { c: { d: sharedChain } } } }, shallow: sharedChain }, {}).message;
+    const shallowFirstMsg = equal({ shallow: sharedChain, deep: { a: { b: { c: { d: sharedChain } } } } }, {}).message;
+    expect(deepFirstMsg).toContain("deep: { a: { b: { c: { d: { b: Blob { size: 1, type: '', next: [Blob] } } } } } }");
+    expect(deepFirstMsg).toContain("shallow: { b: Blob { size: 1, type: '', next: Blob { size: 1, type: '', next: Blob {");
+    expect(shallowFirstMsg).toContain("deep: { a: { b: { c: { d: { b: Blob { size: 1, type: '', next: [Blob] } } } } } }");
+    expect(shallowFirstMsg).toContain("shallow: { b: Blob { size: 1, type: '', next: Blob { size: 1, type: '', next: Blob {");
+
+    // Non-array Object.create(Array.prototype) and functions with toJSON() still pass through the web replacer.
+    let fakeLenReads = 0;
+    const fakeArr = Object.create(Array.prototype) as Record<string, unknown>;
+    Object.defineProperty(fakeArr, "length", { enumerable: true, get: () => { fakeLenReads++; return 0; } });
+    fakeArr["blob"] = new Blob(["x"]);
+    expect(equal(fakeArr, {}).observed).toEqual({ length: 0, blob: { size: 1, type: "" } });
+    expect(fakeLenReads).toBe(1);
+    const fnWithBlob = Object.assign(() => {}, { toJSON: () => ({ b: new Blob(["xy"]) }) });
+    expect(equal({ fn: fnWithBlob }, {}).observed).toEqual({ fn: { b: { size: 2, type: "" } } });
+
+    // Empty FormData, URLSearchParams, and Headers still preserve own enumerable properties on Bun and Node.
+    expect(equal(Object.assign(new FormData(), { extra: 1 }), new FormData())).toEqual({
+      name: "value",
+      message: "expected FormData {}, observed FormData { extra: 1 }",
+      expected: {},
+      observed: { extra: 1 },
+    });
+    expect(equal(Object.assign(new URLSearchParams(), { extra: 1 }), new URLSearchParams())).toEqual({
+      name: "value",
+      message: "expected URLSearchParams {}, observed URLSearchParams { extra: 1 }",
+      expected: {},
+      observed: { extra: 1 },
+    });
+    expect(equal(Object.assign(new Headers(), { extra: 1 }), new Headers())).toEqual({
+      name: "value",
+      message: "expected Headers {}, observed Headers { extra: 1 }",
+      expected: {},
+      observed: { extra: 1 },
+    });
+
+    // Own enumerable properties on web built-ins stay visible in both message and JSON.
+    const taggedBlob = (extra: number) => Object.assign(new Blob(["x"]), { extra });
+    expect(equal(taggedBlob(1), taggedBlob(2))).toEqual({
+      name: "value",
+      message: "expected Blob { size: 1, type: '', extra: 2 }, observed Blob { size: 1, type: '', extra: 1 }",
+      expected: { size: 1, type: "", extra: 2 },
+      observed: { size: 1, type: "", extra: 1 },
+    });
+    const taggedForm = (extra: number) => Object.assign(form(["a", "1"], ["f", file("a.csv", "x")]), { extra });
+    expect(equal(taggedForm(1), taggedForm(2))).toEqual({
+      name: "value",
+      message:
+        "expected FormData { 'a' => '1', 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' }, extra: 2 }, observed FormData { 'a' => '1', 'f' => File { name: 'a.csv', size: 1, type: 'text/csv' }, extra: 1 }",
+      expected: { a: "1", f: { name: "a.csv", size: 1, type: "text/csv" }, extra: 2 },
+      observed: { a: "1", f: { name: "a.csv", size: 1, type: "text/csv" }, extra: 1 },
+    });
+    const collidingForm = (val: string) => Object.assign(form(["extra", val]), { extra: 3 });
+    expect(equal(collidingForm("a"), collidingForm("b"))).toMatchObject({
+      expected: { formdata: { extra: "b" }, extra: { extra: 3 } },
+      observed: { formdata: { extra: "a" }, extra: { extra: 3 } },
+    });
+
+    // A revoked Proxy inside a null-prototype object stays an assertion failure, never a TypeError.
+    const rev = Proxy.revocable({}, {});
+    rev.revoke();
+    const nullWithRevoked = Object.assign(Object.create(null) as Record<string, unknown>, { p: rev.proxy });
+    expect(equal(nullWithRevoked, {}).name).toBe("value");
+
+    // Passing comparisons do not read Symbol.toStringTag extra times, and a Blob's own name getter runs once.
+    let tagReads = 0;
+    const tagObj = () => ({
+      get [Symbol.toStringTag]() {
+        tagReads++;
+        return "Custom";
+      },
+    });
+    tearExpect(tagObj(), "same").toEqual(tagObj());
+    expect(tagReads).toBe(2);
+
+    // One read in hiddenContent during comparison, zero in preview, one in jsonSafe (same 2 reads as dev).
+    let nameReads = 0;
+    const countedBlob = Object.defineProperty(new Blob(["x"]), "name", { enumerable: true, get: () => `b${++nameReads}` });
+    expect(equal({ b: countedBlob }, { b: new Blob(["xy"]) })).toMatchObject({
+      message: "expected { b: Blob { size: 2, type: '' } }, observed { b: Blob { size: 1, type: '', name: [Getter] } }",
+      observed: { b: { size: 1, type: "", name: "b2" } },
+    });
+    expect(nameReads).toBe(2);
+
+    // Array custom properties, sparse arrays, reordered Proxy ownKeys, and shared objects reached at deep then shallow depths.
+    const arrExtra = Object.assign([1, 2], { extra: form(["a", "1"]) });
+    expect(equal(arrExtra, []).message).toContain("FormData { 'a' => '1' }");
+    const sparse = new Array<unknown>(200);
+    sparse[100] = form(["a", "1"]);
+    expect(equal(sparse, []).message).toContain("FormData { 'a' => '1' }");
+    const reorderedBase = Object.assign(Array.from({ length: 101 }, (_, i) => i), { extra: form(["a", "1"], ["b", "2"], ["a", "3"]) });
+    const reorderedProxy = new Proxy(reorderedBase, {
+      ownKeys(target) {
+        return [...Reflect.ownKeys(target).filter((k) => k !== "length"), "length"];
+      },
+    });
+    expect(equal(reorderedProxy, []).message).toContain("FormData { 'a' => '1', 'b' => '2', 'a' => '3' }");
+    let pastLimitTagReads = 0;
+    const pastLimitBase = Array.from({ length: 102 }, (_, i) =>
+      i === 0 ? 1n : i === 101 ? { get [Symbol.toStringTag]() { pastLimitTagReads++; return "Late"; } } : i,
+    );
+    const lengthFirstProxy = new Proxy(pastLimitBase, {
+      ownKeys(target) {
+        return ["length", ...Reflect.ownKeys(target).filter((k) => k !== "length")];
+      },
+    });
+    equal(lengthFirstProxy, []);
+    expect(pastLimitTagReads).toBe(0);
+    const shared = { inner: { fd: form(["a", "1"]) } };
+    expect(equal({ deep: [[[[[[shared]]]]]], shallow: shared }, {}).message).toContain("FormData { 'a' => '1' }");
   });
 
   test("an unnamed act failure takes the action's tag", async () => {
@@ -1681,4 +2278,619 @@ describe("serveTestsOn: virtual clock and scheduler", () => {
     expect((got[4] as unknown as { error: { message: string } }).error.message).toContain("c1: SELECT");
   });
 
+});
+
+describe("serveTestsOn: preemptClose on timeout", () => {
+  function lineQueue() {
+    const queued: string[] = [];
+    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    let ended = false;
+    const push = (line: string) => {
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: line, done: false });
+      } else {
+        queued.push(line);
+      }
+    };
+    const end = () => {
+      ended = true;
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        w({ value: undefined, done: true });
+      }
+    };
+    const lines: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next(): Promise<IteratorResult<string>> {
+            if (queued.length > 0) return Promise.resolve({ value: queued.shift()!, done: false });
+            if (ended) return Promise.resolve({ value: undefined, done: true });
+            return new Promise((resolve) => {
+              waiter = resolve;
+            });
+          },
+        };
+      },
+    };
+    return { lines, push, end };
+  }
+
+  async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms)),
+    ]);
+  }
+
+  test("preemptClose runs close() immediately while act() is hung and drops late replies", async () => {
+    let releaseAct!: () => void;
+    let closed = 0;
+    const app = host<{ id: number }, string, string>({
+      open: () => ({ id: 1 }),
+      async act() {
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+        return "late";
+      },
+      close() {
+        closed += 1;
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "hang-act",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "hang-act" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies(frames)).toHaveLength(1);
+
+    q.push(act(2, "hang"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies(frames)).toHaveLength(1);
+
+    q.push(close(3));
+    await withTimeout(loop, 300);
+
+    expect(closed).toBe(1);
+    const got = replies(frames);
+    expect(got.map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+
+    // Resolving the abandoned act must not emit a late reply or trigger an unhandled rejection.
+    releaseAct();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies(frames)).toHaveLength(2);
+  });
+
+  test("preemptClose runs close() immediately while a concurrent round is hung", async () => {
+    const releases: Array<() => void> = [];
+    let closed = 0;
+    const app = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      async act() {
+        await new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
+        return "late";
+      },
+      close() {
+        closed += 1;
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "hang-round",
+      concurrency: 2,
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "hang-round" }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    q.push(act(2, "a", { replay: [], calls: 2 }));
+    q.push(act(3, "b"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(releases).toHaveLength(2);
+    expect(replies(frames)).toHaveLength(1);
+
+    q.push(close(4));
+    await withTimeout(loop, 300);
+
+    expect(closed).toBe(1);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [4, true],
+    ]);
+
+    for (const release of releases) release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(replies(frames)).toHaveLength(2);
+  });
+
+  test("preemptClose during open() closes already-opened hosts and waits for late open cleanup before replying", async () => {
+    let releaseSecondOpen!: () => void;
+    const events: string[] = [];
+    const first = host<{ name: string }, string, string>({
+      open: () => ({ name: "first" }),
+      act: () => "ok",
+      close(app) {
+        events.push("close:" + app.name);
+      },
+    });
+    const second = host<{ name: string }, string, string>({
+      async open() {
+        events.push("begin:second");
+        await new Promise<void>((resolve) => {
+          releaseSecondOpen = resolve;
+        });
+        return { name: "second" };
+      },
+      act: () => "ok",
+      close(app) {
+        events.push("close:" + app.name);
+      },
+    });
+    const t: Test<string, undefined, { first: typeof first; second: typeof second }> = {
+      kind: "tear-test",
+      id: "hang-open",
+      hosts: { first, second },
+      choices: () => [],
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "hang-open" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(events).toEqual(["begin:second"]);
+
+    q.push(close(2));
+    await new Promise((r) => setTimeout(r, 30));
+    // Already-opened host cleaned up immediately; close reply waits for late-open cleanup.
+    expect(events).toEqual(["begin:second", "close:first"]);
+    expect(replies(frames)).toHaveLength(0);
+
+    releaseSecondOpen();
+    await withTimeout(loop, 300);
+
+    expect(events).toEqual(["begin:second", "close:first", "close:second"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose waits for an in-flight open-failure rollback close() to finish before replying", async () => {
+    const log: string[] = [];
+    let releaseRollbackClose!: () => void;
+    const first = host<{ name: string }, string, string>({
+      open: () => ({ name: "first" }),
+      act: () => "ok",
+      async close() {
+        log.push("close:start");
+        await new Promise<void>((resolve) => {
+          releaseRollbackClose = resolve;
+        });
+        log.push("close:done");
+      },
+    });
+    const second = host<{ name: string }, string, string>({
+      async open() {
+        throw new Error("boom");
+      },
+      act: () => "ok",
+      close() {
+        log.push("close:second-unexpected");
+      },
+    });
+    const t: Test<string, undefined, { first: typeof first; second: typeof second }> = {
+      kind: "tear-test",
+      id: "rollback-open",
+      hosts: { first, second },
+      choices: () => [],
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "rollback-open" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(log).toEqual(["close:start"]);
+
+    q.push(close(2));
+    await new Promise((r) => setTimeout(r, 30));
+    // Must not reply ok before rollback close finishes.
+    expect(replies(frames)).toHaveLength(0);
+
+    releaseRollbackClose();
+    await withTimeout(loop, 300);
+    expect(log).toEqual(["close:start", "close:done"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose prevents a suspended test.act() from calling host.act() after close()", async () => {
+    let releaseAct!: () => void;
+    const log: string[] = [];
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        log.push("open");
+        return {};
+      },
+      act() {
+        log.push("host.act");
+        return "ok";
+      },
+      close() {
+        log.push("close");
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "post-close-act",
+      hosts: { app },
+      choices: () => [],
+      async act(w, action) {
+        w.hosts.app.send(action);
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+      },
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "post-close-act" }));
+    await new Promise((r) => setTimeout(r, 20));
+    q.push(act(2, "go"));
+    await new Promise((r) => setTimeout(r, 20));
+    q.push(close(3));
+    await withTimeout(loop, 300);
+
+    releaseAct();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(log).toEqual(["open", "close"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+  });
+
+  test("preemptClose during open() settle does not call subsequent host settle() after close()", async () => {
+    const log: string[] = [];
+    let releaseFirstSettle!: () => void;
+    const first = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      act: () => "ok",
+      async settle() {
+        log.push("A.settle");
+        await new Promise<void>((resolve) => {
+          releaseFirstSettle = resolve;
+        });
+      },
+      async close() {
+        log.push("A.close:start");
+        releaseFirstSettle?.();
+        await new Promise((r) => setTimeout(r, 30));
+        log.push("A.close:done");
+      },
+    });
+    const second = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      act: () => "ok",
+      settle() {
+        log.push("B.settle-unexpected");
+      },
+      close() {
+        log.push("B.close");
+      },
+    });
+    const t: Test<string, undefined, { first: typeof first; second: typeof second }> = {
+      kind: "tear-test",
+      id: "settle-during-open",
+      hosts: { first, second },
+      choices: () => [],
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "settle-during-open" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(log).toEqual(["A.settle"]);
+
+    q.push(close(2));
+    await withTimeout(loop, 300);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(log).toEqual(["A.settle", "B.close", "A.close:start", "A.close:done"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([[2, true]]);
+  });
+
+  test("preemptClose arriving during an in-flight async close joins cleanup instead of replying not-open", async () => {
+    const log: string[] = [];
+    let releaseClose!: () => void;
+    let liveApps = 0;
+    const first = host<Record<string, never>, string, string>({
+      open() {
+        liveApps += 1;
+        return {};
+      },
+      act: () => "ok",
+      async close() {
+        log.push("A.close:start");
+        await new Promise<void>((resolve) => {
+          releaseClose = resolve;
+        });
+        liveApps -= 1;
+        log.push("A.close:done");
+      },
+    });
+    const second = host<Record<string, never>, string, string>({
+      open() {
+        liveApps += 1;
+        return {};
+      },
+      act: () => "ok",
+      close() {
+        liveApps -= 1;
+        log.push("B.close");
+      },
+    });
+    const t: Test<string, undefined, { first: typeof first; second: typeof second }> = {
+      kind: "tear-test",
+      id: "slow-close",
+      hosts: { first, second },
+      choices: () => [],
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "slow-close" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(liveApps).toBe(2);
+
+    q.push(close(2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(log).toEqual(["B.close", "A.close:start"]);
+
+    q.push(close(3));
+    await new Promise((r) => setTimeout(r, 30));
+    // Must not reply not-open or exit early while A.close is still running.
+    expect(replies(frames)).toHaveLength(1);
+    expect(liveApps).toBe(1);
+
+    releaseClose();
+    await withTimeout(loop, 300);
+    expect(liveApps).toBe(0);
+    expect(log).toEqual(["B.close", "A.close:start", "A.close:done"]);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+  });
+
+  test("preemptClose arriving during partial-round close joins cleanup instead of replying not-open", async () => {
+    let releaseClose!: () => void;
+    let liveApps = 0;
+    const app = host<Record<string, never>, string, string>({
+      open() {
+        liveApps += 1;
+        return {};
+      },
+      act: () => "ok",
+      async close() {
+        await new Promise<void>((resolve) => {
+          releaseClose = resolve;
+        });
+        liveApps -= 1;
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "partial-round-close",
+      concurrency: 2,
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+
+    q.push(open(1, { test: "partial-round-close" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(liveApps).toBe(1);
+
+    // Send only 1 of 2 acts in a round, let it settle into roundBatch, then close #3 (enters partial-round close path).
+    q.push(act(2, "a", { replay: [], calls: 2 }));
+    await new Promise((r) => setTimeout(r, 20));
+    q.push(close(3));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Preempting close #4 arrives while partial-round close #3 is still awaiting app.close().
+    q.push(close(4));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(replies(frames)).toHaveLength(1);
+    expect(liveApps).toBe(1);
+
+    releaseClose();
+    await withTimeout(loop, 300);
+    expect(liveApps).toBe(0);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [4, true],
+    ]);
+  });
+
+  test("preemptClose propagates write failures immediately without unhandled rejections or double writes", async () => {
+    const t: Test<number, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "write-fail",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const q = lineQueue();
+    let writes = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const loop = serveTestsOn(
+        [t],
+        q.lines,
+        () => {
+          writes += 1;
+          throw new Error("write failed");
+        },
+        { preemptClose: true },
+      );
+      q.push(open(1, { test: "write-fail" }));
+      await expect(withTimeout(loop, 300)).rejects.toThrow("write failed");
+      await new Promise((r) => setTimeout(r, 20));
+      expect(writes).toBe(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("preemptClose keeps stop priority when not-open is followed by invalid JSON", async () => {
+    const t: Test<number, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "stop-priority",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+    q.push(act(1, 1));
+    q.push("{not-json");
+    q.end();
+    await withTimeout(loop, 300);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([[1, false]]);
+    expect(replies(frames)[0]).toMatchObject({ error: { kind: "not-open" } });
+  });
+
+  test("preemptDelayMs lets fast pipelined open+act+close finish in order without cutting off subsequent trials", async () => {
+    const t: Test<number, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "pipelined-fast",
+      hosts: { app: counter() },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const frames: string[] = [];
+    await serveTestsOn(
+      [t],
+      fromLines([
+        open(1, { test: "pipelined-fast" }),
+        act(2, 5),
+        close(3),
+        open(4, { test: "pipelined-fast" }),
+        close(5),
+      ]),
+      (f) => frames.push(f),
+      { preemptClose: true, preemptDelayMs: 40 },
+    );
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [2, true],
+      [3, true],
+      [4, true],
+      [5, true],
+    ]);
+  });
+
+  test("preemptDelayMs still preempts a hung act after the delay window elapses", async () => {
+    let releaseAct!: () => void;
+    let closed = 0;
+    const app = host<Record<string, never>, string, string>({
+      open: () => ({}),
+      async act() {
+        await new Promise<void>((resolve) => {
+          releaseAct = resolve;
+        });
+        return "late";
+      },
+      close() {
+        closed += 1;
+      },
+    });
+    const t: Test<string, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "delayed-preempt",
+      hosts: { app },
+      choices: () => [],
+      act(w, action) {
+        w.hosts.app.send(action);
+      },
+    };
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true, preemptDelayMs: 40 });
+    q.push(open(1, { test: "delayed-preempt" }));
+    await new Promise((r) => setTimeout(r, 20));
+    q.push(act(2, "hang"));
+    await new Promise((r) => setTimeout(r, 20));
+    const started = Date.now();
+    q.push(close(3));
+    await withTimeout(loop, 300);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(30);
+    expect(closed).toBe(1);
+    expect(replies(frames).map((r) => [r.id, r.ok])).toEqual([
+      [1, true],
+      [3, true],
+    ]);
+    releaseAct();
+  });
+
+  test("preemptClose handles many sequential requests without accumulating read waiters", async () => {
+    const t: Test<number, undefined, { app: ReturnType<typeof counter> }> = {
+      kind: "tear-test",
+      id: "many-reqs",
+      hosts: { app: counter() },
+      choices: () => [],
+    };
+    const q = lineQueue();
+    const frames: string[] = [];
+    const loop = serveTestsOn([t], q.lines, (f) => frames.push(f), { preemptClose: true });
+    for (let i = 1; i <= 500; i++) q.push(describeReq(i));
+    q.end();
+    await withTimeout(loop, 2000);
+    expect(frames).toHaveLength(500);
+  });
 });

@@ -11,7 +11,7 @@ const client = messageHost("client", (ctx) => {
   return {
     deliver(item) {
       if (item !== "timers" && item.kind === "response" && "body" in item) {
-        received = [item.headers["content-type"], "text" in item.body ? item.body.text : null];
+        received = [item.headers["content-type"], item.headers["content-length"], "text" in item.body ? item.body.text : null];
       }
     },
     act: () => received,
@@ -31,6 +31,6 @@ export default test({
     return call ? [choice({ api: { call: call.id, part: { kind: "respond", text } } })] : [choice({ client: { op: "read" } })];
   },
   reply(_w, _sent, value) {
-    assert(JSON.stringify(value) !== JSON.stringify([type, body]), "exact-reply", "the app got the recorded reply");
+    assert(JSON.stringify(value) !== JSON.stringify([type, String(body.length), body]), "exact-reply", "the app got the recorded reply");
   },
 });

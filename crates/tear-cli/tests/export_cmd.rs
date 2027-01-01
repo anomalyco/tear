@@ -548,6 +548,44 @@ fn export_refuses_a_malformed_service_reply_and_writes_no_file() {
 }
 
 #[test]
+fn an_exported_app_gets_every_repeated_header_of_a_service_reply() {
+    let project = Project::new();
+    let service = fixtures::SERVICE_EXPORT
+        .replace(
+            "reply.json(200, { ok: true })",
+            r#"{ kind: "respond", text: "HTTP/1.1 200 OK\r\nSet-Cookie: sid=1; Expires=Wed, 01 Jan 2031 00:00:00 GMT\r\nX-Trace: a\r\nset-cookie: csrf=2\r\nSET-COOKIE: sid=3\r\nx-trace: b\r\nContent-Length: 2\r\n\r\n{}" }"#,
+        )
+        .replace(
+            "body.ok !== true",
+            r#"body.ok || [...res.headers.getSetCookie(), res.headers.get("x-trace")].join("|") !== "sid=1; Expires=Wed, 01 Jan 2031 00:00:00 GMT|csrf=2|sid=3|a, b""#,
+        );
+    assert!(service.contains("Set-Cookie") && service.contains("getSetCookie"));
+    project.install("service.tear.ts", &service);
+    json(
+        &project.tear(&["test", "service.tear.ts", "--runs", "20"]),
+        0,
+    );
+    let token = capture_token_for(
+        &project,
+        "service.tear.ts",
+        &["--plant-bug", "--runs", "20"],
+    );
+    let export = ["export", "service.tear.ts", "--replay", &token, "--out"];
+    let fixed = json(
+        &project.tear(&[&export[..], &["service.fixed.test.ts"]].concat()),
+        0,
+    );
+    assert_valid_ts(fixed["code"].as_str().unwrap());
+    let run = project.bun("service.fixed.test.ts");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "the fixed app gets both headers whole: {}",
+        said(&run)
+    );
+}
+
+#[test]
 fn export_decodes_a_chunked_service_reply_and_the_app_gets_the_recorded_body() {
     let project = Project::new();
     let chunked_reply = r#"{ kind: "respond", text: "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Keep: yes\r\n\r\n4\r\n{\"ok\r\n7\r\n\":true}\r\n0\r\n\r\n" }"#;

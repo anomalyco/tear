@@ -154,21 +154,40 @@ const ACT_POLL_MS = 100;
 const ACT_STILL_MS = 1_500;
 const ACT_TIMEOUT_MS = 30_000;
 const REPORT_TIMEOUT_MS = 10_000;
+const CALL_TIMEOUT_MS = Number(process.env["TEAR_CALL_TIMEOUT_MS"]);
+/** Frames are drawn one after another. `end` rejects those that aren't answered yet, and no more are drawn from this queue. */
+const frameQueue = () => {
+  let end!: (reason: Error) => void;
+  const ended = new Promise<never>((_, reject) => { end = reject; });
+  ended.catch(() => {});
+  return { last: Promise.resolve() as Promise<unknown>, ended, end };
+};
+/** Half of tear's call timeout (10 s unless set, at most a day), so a clock step that never ends is reported before tear gives up on the host. */
+const CLOCK_TIMEOUT_MS = (Number.isFinite(CALL_TIMEOUT_MS) && CALL_TIMEOUT_MS > 0 ? Math.min(CALL_TIMEOUT_MS, 86_400_000) : 10_000) / 2;
 const SETTLE_ROUNDS = 20;
 const GONE_WAIT_MS = 1_000;
+const NAVIGATION_WAIT_MS = 2_000;
+const HELD_TIMER_WAIT_MS = 5_000;
+/** How long an advance in which a navigation got stuck can go on waiting for others: tear's call timeout less 500 ms to finish the call, or half of a timeout under a second. */
+const STUCK_ADVANCE_MS = Math.max(CLOCK_TIMEOUT_MS, 2 * CLOCK_TIMEOUT_MS - 500);
 const MAX_RAF_STEPS = 64;
 const MAX_VIRTUAL_CHUNK_MS = 7 * 24 * 60 * 60 * 1000;
 const NS_PER_MS = 1_000_000n;
 
+/** Whether a due timer is still held, or a pending navigation's id and the document whose due timer it holds. */
+type MoreHeld = boolean | { readonly navigation: string; readonly holding: string | null };
 type ShimGlobal = {
   __tear?: {
     settled(): Promise<Settled>;
     deliver(r: unknown): Promise<Settled>;
     sync(tNs: string | null): void;
     pinned?(): string | null;
+    markClock(): void;
+    clockMoved(): boolean;
+    documentSettled(): boolean;
     state(from: number, fromTimer?: number, fromRaf?: number): PageState;
     setCeiling(ms: number, inAct: boolean): void;
-    flushHeld(targetMs: number): boolean | Promise<boolean>;
+    flushHeld(targetMs: number): MoreHeld | Promise<MoreHeld>;
     cancelTimerNavigation(url: string): void;
     hasObservers?(): boolean;
     needsAnimFrame?(): boolean;
@@ -182,6 +201,7 @@ type ShimGlobal = {
   __tearFlushObservers?: (nowMs?: number) => void;
   __tearFlushFrame?: (upToMs?: number) => void;
   __tearWaitCompositorCommit?: () => Promise<void>;
+  __tearWaitFrame?: () => Promise<void>;
 };
 
 let shimSource: string | null = null;
@@ -227,13 +247,28 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private context: PwContext | null = null;
   private pageRef: Page | null = null;
   private cdp: CDPSession | null = null;
+  /** Settles once no virtual-time step is in flight. */
+  private clockStep: Promise<void> = Promise.resolve();
   private readonly popupCdps = new Map<Page, CDPSession>();
   private readonly popupInits = new Set<Promise<void>>();
+  /** When the host first saw each pending navigation, by id. */
+  private readonly navigatingSince = new Map<string, number>();
+  /** Real time at which the current advance started. */
+  private advanceStart = 0;
+  /** Whether a navigation that started in this advance got stuck. Replacing one again and again could then use up tear's call timeout. */
+  private advanceStuck = false;
   private baseFrameTicksMs = 1000;
   /** tear's virtual clock in ms (never drifts from T). */
   private virtualMs = 0;
   private virtualElapsedMs = 0;
   private frameTickSeq = 0;
+  /** Whether a `start` or `act` hook is running. */
+  private hookRunning = false;
+  private frames = frameQueue();
+  /** What the running hook waits for that needs frames in a window, and whether they have to be displayed. */
+  private waiting = new Set<{ page: Page; displayed: boolean }>();
+  /** Each window's document, and whether it has had a frame. Chromium drops input to it before that. */
+  private documents = new WeakMap<Page, { drawn: boolean; drawing?: Promise<void> }>();
   private app: App | undefined;
   private started = false;
   private nextTimer: bigint | null = null;
@@ -260,6 +295,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private routeSeq = 0;
   private routeChain: Promise<void> = Promise.resolve();
   private clockUnpinned: { virtualMs: number; rawMs: number } | null = null;
+  /** The time the windows were last pinned to. During a step it can be ahead of `virtualMs`. */
+  private pinnedNs: string | null = null;
   private subframeDocChains = new WeakMap<Frame, Promise<void>>();
   private readonly heldFrames = new Map<Frame, number>();
   private readonly frameNavGen = new Map<Frame, number>();
@@ -412,6 +449,13 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         void request.frame().evaluate((url) => (globalThis as unknown as ShimGlobal).__tear?.cancelTimerNavigation(url), original.url()).catch(() => {});
       } catch { /* A popup's first request can fail before it has a frame. */ }
     });
+    context.on("download", (download) => {
+      if (this.context !== context) return;
+      // Playwright doesn't say which frame started the download; the shim ignores a URL that isn't its own pending navigation.
+      for (const frame of download.page().frames()) {
+        void frame.evaluate((url) => (globalThis as unknown as ShimGlobal).__tear?.cancelTimerNavigation(url), download.url()).catch(() => {});
+      }
+    });
     await context.route("**/*", (route) => (this.context === context ? this.serve(route) : route.abort("blockedbyclient").catch(() => {})));
     await context.routeWebSocket(/.*/, (ws) => {
       if (this.context === context) this.escape("WebSocket (native)", ws.url());
@@ -438,15 +482,22 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const extra = typeof o.initScript === "function" ? o.initScript(this.ctx) : o.initScript;
     if (extra !== undefined) await context.addInitScript({ content: extra });
 
+    if (beginFrameControlEnabled()) this.watchTouch(context);
     const page = await context.newPage();
+    if (beginFrameControlEnabled()) this.watchWindow(page);
     this.pageRef = page;
     const cdp = await context.newCDPSession(page);
     this.cdp = cdp;
+    this.watchDocument(page, cdp);
     this.virtualMs = Number(initialNs / NS_PER_MS);
     this.virtualElapsedMs = 0;
     this.frameTickSeq = 0;
     context.on("page", (popup) => {
       if (this.context !== context || popup === this.pageRef) return;
+      if (beginFrameControlEnabled()) {
+        this.watchWindow(popup);
+        this.drawBeforeInput(popup);
+      }
       const init = this.configurePopupPage(context, popup).finally(() => {
         this.popupInits.delete(init);
       });
@@ -456,6 +507,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     await cdp.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" }).catch(() => {});
     await cdp.send("Emulation.setLocaleOverride", { locale: "en-US" }).catch(() => {});
     await cdp.send("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: 2 }).catch(() => {});
+    await cdp.send("Page.enable").catch(() => {});
     await cdp.send("Animation.enable").catch(() => {});
     await cdp.send("Animation.setPlaybackRate", { playbackRate: 0 }).catch(() => {});
 
@@ -508,10 +560,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const run = this.options.act;
     if (run === undefined) throw new SystemFailure("defect", `browser(): host ${node} has no act`);
     if (!this.started) throw new SystemFailure("defect", `browser(): node ${node}'s page hasn't finished starting`);
+    const called = Date.now();
     return this.request(async () => {
       await this.advance();
       const before = await this.state();
-      const result = await this.finish(node, "act", before, run(this.livePage(), action as Action, this.ctx, this.app as App));
+      const result = await this.finish(node, "act", before, run(this.livePage(), action as Action, this.ctx, this.app as App), called);
       await this.advance();
       await this.frame(`act ${short(action)}`);
       return { kind: "done", result: result === undefined ? null : result };
@@ -524,11 +577,12 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
    * CacheStorage, and navigations resolve cleanly) and BeginFrame (so Playwright actionability
    * checks such as `page.click` succeed).
    */
-  private async finish<T>(node: string, hook: "start" | "act", before: PageState, work: T | Promise<T>): Promise<T> {
+  private async finish<T>(node: string, hook: "start" | "act", before: PageState, work: T | Promise<T>, called?: number): Promise<T> {
     let from = before.nextConn;
     let fromTimer = before.nextTimerSeq ?? 0;
     let fromRaf = before.nextRafSeq ?? 0;
     let baselineDoc = before.doc;
+    this.hookRunning = true;
     await this.setCeilingAll(this.virtualMs, true);
     const box: { done: boolean; value?: T; error?: unknown; failed?: boolean } = { done: false };
     const p = Promise.resolve(work).then(
@@ -543,26 +597,29 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       },
     );
     const started = Date.now();
+    const timedOut = new SystemFailure("defect", `browser(): ${hook} on ${node} didn't finish in ${ACT_TIMEOUT_MS} ms`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Chromium can leave a frame unanswered, so waiting for frames ends with the hook's time.
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(timedOut);
+        this.endFrames(timedOut);
+      }, ACT_TIMEOUT_MS);
+    });
+    timeout.catch(() => {});
     let last: PageState | null = null;
     let stillSince = started;
+    let finished = false;
     try {
       while (!box.done) {
-        await this.pulsePinned(this.now()).catch(() => {});
+        await Promise.race([this.pulsePinned(this.now()).catch(() => {}), timeout]);
         if (box.done) break;
-        if (beginFrameControlEnabled() && this.cdp !== null) {
-          this.frameTickSeq += 1;
-          await this.cdp
-            .send("HeadlessExperimental.beginFrame", {
-              frameTimeTicks: this.baseFrameTicksMs + this.virtualElapsedMs + this.frameTickSeq * 0.01,
-              noDisplayUpdates: true,
-            })
-            .catch(() => {});
-        }
+        if (beginFrameControlEnabled()) await Promise.race([this.plainFrames(), timeout]);
         await Promise.race([p, realDelay(ACT_POLL_MS)]);
         if (box.done) break;
         if (Date.now() - started > ACT_TIMEOUT_MS) {
           p.catch(() => {});
-          throw new SystemFailure("defect", `browser(): ${hook} on ${node} didn't finish in ${ACT_TIMEOUT_MS} ms`);
+          throw timedOut;
         }
         let now: PageState | null;
         try {
@@ -611,11 +668,220 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
           );
         }
       }
+      // Timers stay held for this frame, as they are for the frames of a slower act.
+      if (!box.failed) await this.releaseHeldTasks(timeout, hook, called);
+      finished = !box.failed;
     } finally {
+      clearTimeout(timer);
+      if (!finished) this.endFrames(new Error(`the ${hook} hook failed`), this.frames.last);
+      this.waiting = new Set();
+      this.hookRunning = false;
       await this.setCeilingAll(this.virtualMs, false).catch(() => {});
     }
     if (box.failed) throw box.error;
     return box.value as T;
+  }
+
+  /**
+   * After a click or key press, Chromium holds most of a window's tasks until its next frame, or for 50 ms
+   * (`DeferRendererTasksAfterInput`). The clock is paused, so draw that frame once the hook ends. It syncs no
+   * animations and runs no rAF callbacks: `advance()` does that at the stops where they are due.
+   */
+  private async releaseHeldTasks(timeout: Promise<never>, hook: "start" | "act", called?: number): Promise<void> {
+    this.hookRunning = false;
+    if (beginFrameControlEnabled()) {
+      await Promise.race([this.pulsePinned(this.now()).catch(() => {}), timeout]);
+      await Promise.race([this.plainFrames(), timeout]);
+    } else {
+      await this.popupsReady();
+      const waiting = new Set([this.livePage(), ...this.popupCdps.keys()].filter((w) => !w.isClosed()));
+      const frames = Promise.all(Array.from(waiting, (w) =>
+        w.evaluate(() => (globalThis as unknown as ShimGlobal).__tearWaitFrame?.()).catch(() => {}).finally(() => waiting.delete(w)),
+      ));
+      // tear's own call timeout ends an act without naming a cause, so this ends before it, counted from when tear called.
+      // An act that took nearly that long still gets 200 ms for its frame, or what is left less 100 ms, but at least 50 ms.
+      const now = Date.now();
+      const since = called ?? now;
+      const until = Math.max(since + STUCK_ADVANCE_MS, now + Math.max(50, Math.min(200, since + 2 * CLOCK_TIMEOUT_MS - 100 - now)));
+      while (waiting.size > 0) {
+        if (Date.now() > until) throw new SystemFailure("defect", `browser(): Chromium drew no frame after the ${hook} hook`);
+        await this.pulsePinned(this.now()).catch(() => {});
+        if (waiting.size > 0) await Promise.race([frames, realDelay(8)]);
+        // Chromium draws no frame while a view transition's callback runs. `advance()` waits for the page's, not a popup's.
+        for (const w of waiting) {
+          if (w !== this.pageRef && await this.inFrame(w.mainFrame(), () => ((globalThis as unknown as ShimGlobal).__tear?.pendingViewTransitions?.() ?? 0) > 0, null)) waiting.delete(w);
+        }
+      }
+    }
+    await this.pulsePinned(this.now()).catch(() => {});
+  }
+
+  /**
+   * Draws a plain frame in the page, and stops when its hook times out. Popups get one when the hook ends, and before that
+   * only while something waits for it: a frame changes the order of a popup's tasks, which would depend on how long an act takes.
+   * `firstFrame()` draws a new document's own.
+   */
+  private async plainFrames(): Promise<void> {
+    const frames = this.frames;
+    if (this.cdp !== null) await this.plainFrame(this.livePage(), this.cdp);
+    for (const [popup, pCdp] of this.popupCdps) {
+      if (frames !== this.frames) return;
+      if (!popup.isClosed() && (!this.hookRunning || (this.waitsIn(popup) && !this.documents.get(popup)?.drawing))) await this.plainFrame(popup, pCdp);
+    }
+  }
+
+  private async plainFrame(page: Page, cdp: CDPSession): Promise<void> {
+    this.frameTickSeq += 1;
+    const frameTimeTicks = this.baseFrameTicksMs + this.virtualElapsedMs + this.frameTickSeq * 0.01;
+    await this.beginFrame(cdp, { frameTimeTicks, noDisplayUpdates: !this.waitsIn(page, true) }).catch(() => {});
+  }
+
+  /** Draws one frame at a time: Chromium's GPU process exits when frames of two windows overlap. */
+  private beginFrame(cdp: CDPSession, options: { frameTimeTicks: number; noDisplayUpdates?: boolean; screenshot?: { format: "png" } }): Promise<{ screenshotData?: string }> {
+    const frames = this.frames;
+    const frame = frames.last.then(() => {
+      if (frames !== this.frames) return frames.ended;
+      const page = cdp === this.cdp ? this.pageRef : [...this.popupCdps].find(([, session]) => session === cdp)?.[0];
+      if (!page) throw new Error("the window is closed");
+      const document = this.documents.get(page);
+      return cdp.send("HeadlessExperimental.beginFrame", options).then((drawn) => {
+        if (document !== undefined) document.drawn = true;
+        return drawn;
+      });
+    });
+    frames.last = frame.catch(() => {});
+    return Promise.race([frame, frames.ended]);
+  }
+
+  /** After a hook fails, the next frame still waits for `last`. After a timeout it can't, as Chromium may never answer. */
+  private endFrames(reason: Error, last: Promise<unknown> = Promise.resolve()): void {
+    this.frames.end(reason);
+    this.frames = { ...frameQueue(), last };
+  }
+
+  /** Playwright's "framenavigated" also fires for history.replaceState, which keeps the document. */
+  private watchDocument(page: Page, cdp: CDPSession): void {
+    cdp.on("Page.frameNavigated", (e) => { if (e.frame.parentId === undefined) this.documents.set(page, { drawn: false }); });
+  }
+
+  private async firstFrame(page: Page): Promise<void> {
+    const document = this.documents.get(page);
+    if (document === undefined || (document.drawn && !document.drawing)) return;
+    const first = async () => {
+      const { ended } = this.frames;
+      await Promise.race([this.popupsReady(), ended]);
+      const cdp = page === this.pageRef ? this.cdp : this.popupCdps.get(page);
+      if (!cdp) return;
+      // Right after a reload, Chromium can answer a frame that the new document had no part in. A frame it did take part in is
+      // the last one, as more would change the order of its tasks.
+      const until = Date.now() + 2000;
+      const own = await Promise.race([page.evaluateHandle(() => {
+        const frame = { drawn: false };
+        void (globalThis as unknown as ShimGlobal).__tearWaitFrame!().then(() => { frame.drawn = true; });
+        return frame;
+      }).catch(() => null), ended]);
+      do await Promise.race([this.plainFrame(page, cdp), ended]);
+      while (Date.now() < until && await Promise.race([own?.evaluate((frame) => !frame.drawn).catch(() => false), ended]));
+    };
+    await (document.drawing ??= first().finally(() => { delete document.drawing; }));
+  }
+
+  /**
+   * Chromium passes a wheel or touch event on only after a displayed frame. A displayed frame also runs view transitions
+   * and reports paint timings, which would depend on how long an act takes, so plain frames are displayed only while one waits.
+   */
+  private async whileWaiting<T>(page: Page, displayed: boolean, input: Promise<T>): Promise<T> {
+    const { waiting } = this;
+    const wait = { page, displayed };
+    waiting.add(wait);
+    try {
+      return await input;
+    } finally {
+      waiting.delete(wait);
+    }
+  }
+
+  private waitsIn(page: Page, displayed = false): boolean {
+    return [...this.waiting].some((wait) => wait.page === page && (wait.displayed || !displayed));
+  }
+
+  private watchWindow(page: Page): void {
+    this.documents.set(page, { drawn: false });
+    const wheel = page.mouse.wheel.bind(page.mouse);
+    page.mouse.wheel = (deltaX, deltaY) => {
+      const { waiting } = this;
+      return this.whileWaiting(page, true, this.firstFrame(page).then(() => wheel(deltaX, deltaY)).then(() => this.commitScroll(page, waiting)));
+    };
+  }
+
+  /**
+   * Until a displayed frame commits a scroll, Chromium scrolls by the same distance again at every frame.
+   * `waiting` is replaced when its hook ends, which ends this too.
+   */
+  private async commitScroll(page: Page, waiting: typeof this.waiting): Promise<void> {
+    let committed = false;
+    const commit = page.evaluate(() => (globalThis as unknown as ShimGlobal).__tearWaitCompositorCommit?.()).catch(() => {}).finally(() => { committed = true; });
+    while (!committed && waiting === this.waiting) {
+      await this.plainFrames();
+      if (!committed) await Promise.race([commit, realDelay(8)]);
+    }
+  }
+
+  /** `browser()` has no touch option, so tests send touches over CDP. */
+  private watchTouch(context: PwContext): void {
+    const newSession = context.newCDPSession.bind(context);
+    context.newCDPSession = async (target) => {
+      const session = await newSession(target);
+      const page = "mainFrame" in target ? target : target.page();
+      const proto = Object.getPrototypeOf(session) as { send(...args: [method: string, params?: object, options?: object]): Promise<never> };
+      const send = (method: string, params?: object, options?: object) => {
+        const sent = proto.send.call(session, method, params, options);
+        const type = (params as { type?: string } | undefined)?.type;
+        if (type === "mouseMoved") return this.whileWaiting(page, false, sent);
+        if (method !== "Input.dispatchTouchEvent") return sent;
+        const { waiting } = this;
+        const moved = type === "touchMove";
+        return this.whileWaiting(page, true, moved ? sent.then((r) => this.commitScroll(page, waiting).then(() => r)) : sent);
+      };
+      session.send = (method: string, params?: object, options?: object) => {
+        const lost = page === this.pageRef ? /^Input\.dispatchTouchEvent$/ : /^Input\.dispatch(Key|Mouse|Touch)Event$/;
+        return lost.test(method) ? this.firstFrame(page).then(() => send(method, params, options)) : send(method, params, options);
+      };
+      return session;
+    };
+  }
+
+  /**
+   * Chromium drops a popup's keys and clicks until the first frame of its document, so these wait for one. Calls that
+   * arrive without it don't, as a frame changes the order of the popup's tasks.
+   */
+  private drawBeforeInput(popup: Page): void {
+    const wrap = (target: object, names: string[], around: (send: () => Promise<unknown>, args: unknown[]) => Promise<unknown>) => {
+      const methods = target as Record<string, (...args: unknown[]) => Promise<unknown>>;
+      for (const name of names) {
+        const send = methods[name]?.bind(target);
+        if (send !== undefined) methods[name] = (...args) => around(() => send(...args), args);
+      }
+    };
+    const afterFrame = (send: () => Promise<unknown>) => this.firstFrame(popup).then(send);
+    const watch = (target: object) => {
+      // These wait until the element has stayed in place for two frames.
+      wrap(target, ["click", "dblclick", "hover", "check", "uncheck", "tap", "dragAndDrop", "scrollIntoViewIfNeeded", "waitForElementState"], (send) => this.whileWaiting(popup, false, afterFrame(send)));
+      wrap(target, ["press", "type"], afterFrame);
+      // Playwright empties a field with the Delete key.
+      wrap(target, ["fill"], (send, args) => (args.includes("") ? afterFrame(send) : send()));
+      wrap(target, ["$", "$$", "waitForSelector"], async (send) => {
+        const found = await send();
+        for (const handle of Array.isArray(found) ? found : [found]) if (handle) watch(handle);
+        return found;
+      });
+    };
+    popup.frames().forEach(watch);
+    popup.on("frameattached", watch);
+    wrap(popup.keyboard, ["down", "up", "press", "type"], afterFrame);
+    wrap(popup.mouse, ["down", "up", "click"], afterFrame);
+    // Chromium answers a mouse move at the next frame.
+    wrap(popup.mouse, ["move"], (send) => this.whileWaiting(popup, false, afterFrame(send)));
   }
 
   async deliver(node: string, item: WireMessage | "timers", _schedule: Schedule | undefined): Promise<void> {
@@ -776,6 +1042,9 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.clock = null;
     this.app = undefined;
     this.started = false;
+    this.hookRunning = false;
+    this.endFrames(new Error("the trial is over"));
+    this.waiting = new Set();
     this.nextTimer = null;
     this.topTimer = null;
     this.frameTimers = new Map();
@@ -796,8 +1065,10 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.docSeq = 0;
     this.routeChain = Promise.resolve();
     this.clockUnpinned = null;
+    this.pinnedNs = null;
     this.subframeDocChains = new WeakMap();
     this.heldFrames.clear();
+    this.navigatingSince.clear();
     this.frameNavGen.clear();
     for (const waiters of this.heldWaiters.values()) {
       for (const wake of waiters) wake();
@@ -837,51 +1108,84 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     timeoutMs: number,
     tolerateError: boolean,
   ): Promise<void> {
-    let cleanup = () => {};
-    const done = new Promise<void>((resolve) => {
+    await this.popupsReady();
+    let ended = false;
+    let resumed = false;
+    // A window's new document pauses its clock again. If this step's window shares that clock, resume it.
+    // Playwright's "framenavigated" also fires for history.replaceState, which pauses nothing.
+    const resume = async (e: { frame: { parentId?: string } }) => {
+      if (e.frame.parentId !== undefined) return;
+      await cdp.send("Runtime.evaluate", { expression: "0" }); // An expiry already on its way arrives first.
+      if (ended) return;
+      resumed = true;
+      await cdp.send("Emulation.setVirtualTimePolicy", { policy });
+    };
+    const onNavigated = (e: { frame: { parentId?: string } }) => void resume(e).catch(() => {});
+    const others = [this.cdp, ...this.popupCdps.values()].filter((s): s is CDPSession => s !== null && s !== cdp);
+    const done = new Promise<void>((resolve, reject) => {
       const finish = () => {
         cleanup();
         resolve();
       };
-      const timer = setTimeout(finish, timeoutMs);
-      cleanup = () => {
+      const fail = (err: unknown) => {
+        cleanup();
+        reject(err);
+      };
+      const timer = setTimeout(() => {
+        if (budgetMs < 1) return finish(); // A pulse: the clock doesn't depend on it.
+        const popup = [...this.popupCdps].find(([, s]) => s === cdp)?.[0];
+        const who = cdp === this.cdp ? "the page" : `the popup ${popup?.url() ?? "(closed)"}`;
+        fail(new SystemFailure("defect", `browser(): the clock of ${who} didn't advance by ${budgetMs} ms in ${timeoutMs} ms`));
+      }, timeoutMs);
+      const cleanup = () => {
+        ended = true;
         clearTimeout(timer);
         cdp.off("Emulation.virtualTimeBudgetExpired", finish);
         cdp.off("close", finish);
+        for (const other of others) other.off("Page.frameNavigated", onNavigated);
       };
       cdp.on("Emulation.virtualTimeBudgetExpired", finish);
       cdp.on("close", finish);
+      for (const other of others) other.on("Page.frameNavigated", onNavigated);
+      cdp.send("Emulation.setVirtualTimePolicy", { policy, budget: budgetMs }).catch(tolerateError ? finish : fail);
     });
-    try {
-      await cdp.send("Emulation.setVirtualTimePolicy", {
-        policy,
-        budget: budgetMs,
-      });
-    } catch (err) {
-      cleanup();
-      if (tolerateError) return;
-      throw err;
-    }
+    this.clockStep = done.catch(() => {});
     await done;
+    // The step may have ended just before it was resumed.
+    if (resumed) await cdp.send("Emulation.setVirtualTimePolicy", { policy: "pause" }).catch(() => {});
   }
 
-  private async advanceBudget(budgetMs: number, policy: "advance" | "pauseIfNetworkFetchesPending" = "advance", timeoutMs = 2000): Promise<void> {
-    if (this.popupInits.size > 0) await Promise.all(Array.from(this.popupInits));
+  private async anyPopupLoading(): Promise<boolean> {
+    const settled = await Promise.all(Array.from(this.popupCdps.keys(), (popup) =>
+      this.inFrame(popup.mainFrame(), () => (globalThis as unknown as ShimGlobal).__tear?.documentSettled(), null)));
+    return settled.some((s) => s !== true);
+  }
+
+  private async popupsReady(): Promise<void> {
+    while (this.popupInits.size > 0) await Promise.all(Array.from(this.popupInits));
+  }
+
+  private async advanceBudget(budgetMs: number, policy: "advance" | "pauseIfNetworkFetchesPending" = "advance", timeoutMs = CLOCK_TIMEOUT_MS, pinNs: string | null = null): Promise<void> {
     const cdp = this.cdp;
     if (cdp === null || budgetMs <= 0) return;
     let remaining = budgetMs;
     while (remaining > 0) {
       const chunk = remaining > MAX_VIRTUAL_CHUNK_MS ? MAX_VIRTUAL_CHUNK_MS : remaining;
       remaining -= chunk;
-      const chunkTimeout = chunk > 1_000 ? Math.max(timeoutMs, 10_000) : timeoutMs;
-      const popups = Array.from(this.popupCdps.values());
-      if (popups.length === 0) {
-        await this.advanceOneCdp(cdp, chunk, policy, chunkTimeout, false);
-      } else {
-        await Promise.all([
-          this.advanceOneCdp(cdp, chunk, policy, chunkTimeout, false),
-          ...popups.map((pCdp) => this.advanceOneCdp(pCdp, chunk, policy, chunkTimeout, true)),
-        ]);
+      // A popup that opens during these steps starts with the next ones.
+      await this.popupsReady();
+      const popups = Array.from(this.popupCdps);
+      const isPulse = chunk < 1;
+      if (!isPulse) await Promise.all(popups.map(([popup]) => this.inFrame(popup.mainFrame(), () => (globalThis as unknown as ShimGlobal).__tear?.markClock(), null)));
+      // One at a time: a same-origin popup shares its opener's clock, and the first of two
+      // overlapping steps to finish pauses it, so the other never expires.
+      await this.advanceOneCdp(cdp, chunk, policy, timeoutMs, false);
+      // The popups' steps can also finish the page's async work, so every window must show the new time.
+      if (popups.length > 0 && remaining === 0 && pinNs !== null) await this.pinAllFrames(pinNs);
+      for (const [popup, pCdp] of popups) {
+        // Moving a shared clock again could run the timers of a popup that is still opening.
+        if (!isPulse && (await this.inFrame(popup.mainFrame(), () => (globalThis as unknown as ShimGlobal).__tear?.clockMoved(), null))) continue;
+        await this.advanceOneCdp(pCdp, chunk, policy, timeoutMs, true);
       }
     }
   }
@@ -915,6 +1219,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       return;
     }
     this.clockUnpinned = null;
+    this.pinnedNs = nsStr;
     await this.pageRef.evaluate((v: string) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(v), nsStr).catch(() => {});
     for (const f of await this.otherFrames()) {
       await this.inFrame<void, string>(
@@ -940,12 +1245,32 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     const page = this.pageRef;
     if (page === null) return;
     const flush = (m: number) => (globalThis as unknown as ShimGlobal).__tear?.flushHeld(m);
-    for (const frame of [page.mainFrame(), ...(await this.otherFrames())]) {
-      // Each batch shares a deadline and realm. The shim stops if that document is navigating.
-      let more: boolean | null;
-      do {
-        more = await this.inFrame(frame, flush, targetMs);
-      } while (more);
+    const frames = [page.mainFrame(), ...(await this.otherFrames())];
+    // Chromium commits or cancels a navigation in real time. Later stops must not overtake it.
+    for (let waiting = true; waiting; ) {
+      waiting = false;
+      for (const frame of frames) {
+        // Each batch shares a deadline and realm. The shim stops if that document is navigating.
+        let more: MoreHeld | null;
+        do {
+          more = await this.inFrame(frame, flush, targetMs);
+        } while (more === true);
+        if (!more) continue;
+        const since = this.navigatingSince.get(more.navigation) ?? Date.now();
+        this.navigatingSince.set(more.navigation, since);
+        const waited = Date.now() - since;
+        if (more.holding !== null && waited > HELD_TIMER_WAIT_MS) {
+          throw new SystemFailure("defect", `browser(): a timer in ${more.holding} is due, but a navigation of that page or one around it has neither replaced it nor ended in ${HELD_TIMER_WAIT_MS} ms`);
+        }
+        const left = this.advanceStuck ? this.advanceStart + STUCK_ADVANCE_MS - Date.now() : Infinity;
+        if (more.holding !== null || (waited <= NAVIGATION_WAIT_MS && left > 0)) waiting = true;
+        // One left over from an earlier advance doesn't limit this one's waits.
+        else if (since >= this.advanceStart) this.advanceStuck = true;
+      }
+      if (!waiting) break;
+      // Frames served one after another need Blink to run before the next one can load.
+      if (this.heldFrames.size > 0) await this.pulsePinned(BigInt(Math.round(this.virtualMs)) * NS_PER_MS);
+      await realDelay(2);
     }
   }
 
@@ -953,6 +1278,18 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   private async configurePopupPage(context: PwContext, popup: Page): Promise<void> {
     try {
       const pCdp = await context.newCDPSession(popup);
+      this.watchDocument(popup, pCdp);
+      await pCdp.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" }).catch(() => {});
+      await pCdp.send("Emulation.setLocaleOverride", { locale: "en-US" }).catch(() => {});
+      await pCdp.send("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: 2 }).catch(() => {});
+      await pCdp.send("Page.enable").catch(() => {});
+      await pCdp.send("Animation.enable").catch(() => {});
+      await pCdp.send("Animation.setPlaybackRate", { playbackRate: 0 }).catch(() => {});
+      await this.clockStep; // Pausing a shared clock would cut the step short.
+      await pCdp.send("Emulation.setVirtualTimePolicy", {
+        policy: "pause",
+        initialVirtualTime: this.virtualMs / 1000,
+      }).catch(() => {});
       if (this.context !== context || popup.isClosed()) {
         await pCdp.detach().catch(() => {});
         return;
@@ -965,23 +1302,17 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
           void s.detach().catch(() => {});
         }
       });
-      await pCdp.send("Emulation.setTimezoneOverride", { timezoneId: "UTC" }).catch(() => {});
-      await pCdp.send("Emulation.setLocaleOverride", { locale: "en-US" }).catch(() => {});
-      await pCdp.send("Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: 2 }).catch(() => {});
-      await pCdp.send("Animation.enable").catch(() => {});
-      await pCdp.send("Animation.setPlaybackRate", { playbackRate: 0 }).catch(() => {});
-      await pCdp.send("Emulation.setVirtualTimePolicy", {
-        policy: "pause",
-        initialVirtualTime: this.virtualMs / 1000,
-      }).catch(() => {});
     } catch {}
     if (this.context !== context || popup.isClosed()) return;
     if (this.clockUnpinned !== null) {
       await popup.evaluate((b: number) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(null, b), this.clockUnpinned.virtualMs).catch(() => {});
     } else {
-      const pinStr = (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
+      const pinStr = this.pinnedNs ?? (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
       await popup.evaluate((v: string) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(v), pinStr).catch(() => {});
     }
+    // Playwright can report a popup after the hook that opened it has ended, too late for that hook's frame.
+    const cdp = this.popupCdps.get(popup);
+    if (cdp !== undefined && !this.hookRunning && beginFrameControlEnabled()) await this.plainFrame(popup, cdp);
   }
 
   /** Arms due rAF callbacks (<= upToMs) on the main page, its subframes, and BeginFrame-controlled popups. */
@@ -1000,6 +1331,8 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   /** Advances Blink VirtualTime to `targetNs`, stepping to `min(rafMs, heldMs, animMs, timerMs)` so held timers, animation boundaries, mid-jump timer-born animations, and rAFs fire in exact causal order. */
   private async advanceVirtualTime(targetNs: bigint): Promise<void> {
     const targetMs = Number(targetNs / NS_PER_MS);
+    this.advanceStart = Date.now();
+    this.advanceStuck = false;
     let lastZeroDeltaPulse: { atMs: number; activity: number } | null = null;
     let bumpedNoOpActivity: number | null = null;
     for (let step = 0; step < MAX_RAF_STEPS * 4; step++) {
@@ -1026,11 +1359,14 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const stepDelta = Math.max(0, nextStopMs - this.virtualMs);
       if (stepDelta > 0) {
         lastZeroDeltaPulse = null;
+        // A popup that is still loading starts at this time, not the next stop's.
+        if (await this.anyPopupLoading()) await this.pulsePinned(BigInt(Math.round(this.virtualMs)) * NS_PER_MS);
         await this.pinAllFrames(null);
-        await this.advanceBudget(stepDelta);
+        const pinNs = (BigInt(Math.round(this.virtualMs + stepDelta)) * NS_PER_MS).toString();
+        await this.advanceBudget(stepDelta, "advance", CLOCK_TIMEOUT_MS, pinNs);
         this.virtualMs += stepDelta;
         this.virtualElapsedMs += stepDelta;
-        await this.pinAllFrames((BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString());
+        await this.pinAllFrames(pinNs);
       }
       await this.flushHeldAll(nextStopMs);
       const stopNs = BigInt(Math.round(this.virtualMs)) * NS_PER_MS;
@@ -1081,6 +1417,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       }
     }
     await this.setCeilingAll(targetMs, false);
+    // No stop ends these steps, so windows keep the old time, and a page that loads meanwhile starts at it.
     let remaining = targetMs - this.virtualMs;
     if (remaining > 0) {
       if (remaining <= MAX_VIRTUAL_CHUNK_MS) {
@@ -1185,7 +1522,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     if (beginFrameControlEnabled()) {
       this.frameTickSeq += 1;
       const ticks = this.baseFrameTicksMs + this.virtualElapsedMs + this.frameTickSeq * 0.01;
-      const res = await cdp.send("HeadlessExperimental.beginFrame", {
+      const res = await this.beginFrame(cdp, {
         frameTimeTicks: ticks,
         ...(capturePng ? { screenshot: { format: "png" } } : allowDisplayUpdates ? {} : { noDisplayUpdates: true }),
       });
@@ -1198,8 +1535,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
         const handledPopups = new Set<Page>();
         for (const [p, pCdp] of this.popupCdps) {
           if (p.isClosed()) continue;
-          const ok = await pCdp
-            .send("HeadlessExperimental.beginFrame", popupOpts)
+          const ok = await this.beginFrame(pCdp, popupOpts)
             .then(() => true)
             .catch(() => false);
           if (ok) handledPopups.add(p);
@@ -1290,6 +1626,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
           .evaluate(([v, b]: readonly [string | null, number]) => (globalThis as unknown as ShimGlobal).__tearPinClock?.(v, b) ?? null, [prevTopPin, baseVirtualMs] as const)
           .catch(() => null);
         this.clockUnpinned = prevTopPin === null ? { virtualMs: baseVirtualMs, rawMs: typeof topRaw === "number" ? topRaw : baseVirtualMs } : null;
+        this.pinnedNs = prevTopPin;
         for (const [f, v] of prevOtherPins) {
           await this.inFrame<void, readonly [string | null, number]>(
             f,
@@ -1899,7 +2236,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
             const seq = this.docSeq++;
             docSeq = seq;
             const text = typeof s.body === "string" ? s.body : Buffer.from(s.body).toString("utf8");
-            const pinNs = (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
+            const pinNs = this.pinnedNs ?? (BigInt(Math.round(this.virtualMs)) * NS_PER_MS).toString();
             const pinCall =
               this.clockUnpinned !== null
                 ? `window.__tearPinClock(null,${this.clockUnpinned.virtualMs},${this.clockUnpinned.rawMs})`

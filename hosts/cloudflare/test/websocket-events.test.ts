@@ -5,7 +5,8 @@
  * dispatch that invoked it.
  */
 import { expect, test } from "bun:test";
-import { TearWebSocket } from "../src/websocket.ts";
+import { installHooks, uninstallHooks } from "@tear/host";
+import { TearWebSocket, installPlatformGlobals, uninstallPlatformGlobals } from "../src/websocket.ts";
 
 /** Runs a scenario on the socket and on a native target: both must count the same calls. */
 function bothWays(run: (make: () => EventTarget) => number): { socket: number; native: number } {
@@ -259,3 +260,23 @@ test("a late rejection keeps the reporter of the dispatch that invoked its liste
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(failed).toEqual(["close:Error: close boom", "message:Error: late message boom"]);
 });
+
+for (const first of ["the platform", "the hooks"]) {
+  test(`undoing the WebSocket.prototype patch leaves both prototypes as they were when ${first} came first and went first`, () => {
+    const holder = {};
+    const native = WebSocket.prototype;
+    installHooks(holder);
+    const hooked = WebSocket.prototype;
+    uninstallHooks(holder);
+    const members = () => [native, hooked].map((proto) => Object.getOwnPropertyDescriptors(proto));
+    const before = members();
+    const platform = [installPlatformGlobals, uninstallPlatformGlobals] as const;
+    const hooks = [() => installHooks(holder), () => uninstallHooks(holder)] as const;
+    const [a, b] = first === "the platform" ? [platform, hooks] : [hooks, platform];
+    a[0]();
+    b[0]();
+    a[1]();
+    b[1]();
+    expect(members()).toEqual(before);
+  });
+}

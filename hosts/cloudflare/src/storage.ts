@@ -27,6 +27,8 @@ export const WS_TABLE = "_tear_ws";
 /** workerd retries a throwing `alarm()` with exponential backoff from 2 s, at most 6 times. */
 export const ALARM_MAX_RETRIES = 6;
 export const ALARM_FIRST_BACKOFF_MS = 2000;
+/** How often the backoff doubles at most. Only failures before `alarm()` started, which have no limit, reach it. */
+const ALARM_MAX_DOUBLINGS = 9;
 
 /** The result of one SQL script on a connection: the last statement's rows. */
 export interface SqlRun<Row = Record<string, unknown>> {
@@ -152,7 +154,7 @@ export interface SocketRow {
 }
 
 /** Key-value values are stored with structured-clone fidelity (`codec.ts`). */
-function encode(value: unknown): string {
+export function encodeValue(value: unknown): string {
   if (value === undefined) throw new TypeError("storage can't hold undefined");
   return serializeStructured(value);
 }
@@ -168,6 +170,21 @@ export interface ListOptions {
   readonly endKey?: string;
   readonly reverse?: boolean;
   readonly limit?: number;
+}
+
+/**
+ * Reads each option once, wherever it's defined (a prototype or a getter too), and nothing else:
+ * `startKey` and `endKey` only when `start` and `end` aren't set.
+ */
+export function copyListOptions(o: ListOptions): { [K in Exclude<keyof ListOptions, "startKey" | "endKey">]-?: ListOptions[K] } {
+  return {
+    start: o.start ?? o.startKey,
+    startAfter: o.startAfter,
+    end: o.end ?? o.endKey,
+    prefix: o.prefix,
+    reverse: o.reverse,
+    limit: o.limit,
+  };
 }
 
 /** The platform's synchronous handle on one object's file. */
@@ -192,7 +209,7 @@ export class DoStore {
     this.db.transaction(() => {
       this.db.run(`create table if not exists ${KV_TABLE} (key text primary key, value text not null)`);
       this.db.run(
-        `create table if not exists ${ALARM_TABLE} (id integer primary key check (id = 1), alarm_ns text not null, running integer not null default 0, retries integer not null default 0)`,
+        `create table if not exists ${ALARM_TABLE} (id integer primary key check (id = 1), alarm_ns text not null, running integer not null default 0, retries integer not null default 0, backoff integer not null default 0, counted integer not null default 0)`,
       );
       this.db.run(`create table if not exists ${META_TABLE} (key text primary key, value text not null)`);
       this.db.run(`create table if not exists ${WS_TABLE} (conn text primary key, peer text not null, tags text not null, attachment text, url text, protocol text)`);
@@ -204,6 +221,12 @@ export class DoStore {
     }
     if (!wsCols.some((c) => c.name === "protocol")) {
       this.db.run(`alter table ${WS_TABLE} add column protocol text`);
+    }
+    // Migrate older _tear_alarm tables: every failure they recorded counted as a retry.
+    if (!this.db.query<{ name: string }, []>(`pragma table_info(${ALARM_TABLE})`).all().some((c) => c.name === "backoff")) {
+      this.db.run(`alter table ${ALARM_TABLE} add column backoff integer not null default 0`);
+      this.db.run(`alter table ${ALARM_TABLE} add column counted integer not null default 0`);
+      this.db.run(`update ${ALARM_TABLE} set backoff = retries, counted = retries > 0`);
     }
     // Opening the file again (a restarted host): an alarm that fired but never finished fires again.
     this.retryAlarm();
@@ -269,7 +292,12 @@ export class DoStore {
   }
 
   put(key: string, value: unknown): void {
-    this.db.query(`insert into ${KV_TABLE} (key, value) values (?, ?) on conflict(key) do update set value = excluded.value`).run(key, encode(value));
+    this.putEncoded(key, encodeValue(value));
+  }
+
+  /** Stores a value {@link encodeValue} already encoded. */
+  putEncoded(key: string, encoded: string): void {
+    this.db.query(`insert into ${KV_TABLE} (key, value) values (?, ?) on conflict(key) do update set value = excluded.value`).run(key, encoded);
   }
 
   delete(key: string): boolean {
@@ -301,25 +329,30 @@ export class DoStore {
   setAlarm(alarmNs: bigint): void {
     this.db
       .query(
-        `insert into ${ALARM_TABLE} (id, alarm_ns, running, retries) values (1, ?, 0, 0) on conflict(id) do update set alarm_ns = excluded.alarm_ns, running = 0, retries = 0`,
+        `insert into ${ALARM_TABLE} (id, alarm_ns, running, retries) values (1, ?, 0, 0) on conflict(id) do update set alarm_ns = excluded.alarm_ns, running = 0, retries = 0, backoff = 0, counted = 0`,
       )
       .run(alarmNs.toString());
   }
 
   /**
-   * The handler of a fired alarm threw: unless it set a new alarm, the alarm fires again after
-   * workerd's backoff (2 s, 4 s, … from `nowNs`), at most {@link ALARM_MAX_RETRIES} times, then
-   * it's dropped. Returns the retry's time, or null.
+   * A fired alarm failed: unless its handler set a new alarm, it fires again after workerd's
+   * backoff (2 s, 4 s, … from `nowNs`). `counted` when the handler had started: that's a retry, at
+   * most {@link ALARM_MAX_RETRIES} times, then it's dropped, and the first one after failures that
+   * didn't count starts the backoff over. Returns the retry's time, or null.
    */
-  failAlarm(nowNs: bigint): bigint | null {
+  failAlarm(nowNs: bigint, counted = true): bigint | null {
     const row = this.alarm();
     if (row === null || !row.running) return null;
     if (row.retries >= ALARM_MAX_RETRIES) {
       this.finishAlarm();
       return null;
     }
-    const at = nowNs + BigInt(ALARM_FIRST_BACKOFF_MS * 2 ** row.retries) * 1_000_000n;
-    this.db.query(`update ${ALARM_TABLE} set alarm_ns = ?, running = 0, retries = retries + 1 where running = 1`).run(at.toString());
+    const last = this.db.query<{ backoff: number; counted: number }, []>(`select backoff, counted from ${ALARM_TABLE} where id = 1`).get()!;
+    const backoff = counted && last.counted === 0 ? 0 : Math.min(last.backoff, ALARM_MAX_DOUBLINGS);
+    const at = nowNs + BigInt(ALARM_FIRST_BACKOFF_MS * 2 ** backoff) * 1_000_000n;
+    this.db
+      .query(`update ${ALARM_TABLE} set alarm_ns = ?, running = 0, retries = retries + ?, backoff = ?, counted = ? where running = 1`)
+      .run(at.toString(), Number(counted), backoff + 1, Number(counted));
     return at;
   }
 

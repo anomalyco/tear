@@ -1,9 +1,10 @@
 /** Storage files: alarms re-armed on reopen, WAL for read-only observation. */
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { DoStore, StorageFile, detLibPath, storagePath } from "../src/index.ts";
+import { ALARM_TABLE, DoStore, StorageFile, detLibPath, storagePath } from "../src/index.ts";
 
 describe("storage files", () => {
   test("reopening a file (a restarted host) re-arms an alarm that fired but never finished", () => {
@@ -80,4 +81,22 @@ describe("storage files", () => {
     const store = new DoStore(storagePath(mkdtempSync(join(tmpdir(), "tear-cf-")), long, "x"));
     store.close();
   });
+});
+
+test("an alarm table from before the backoff columns keeps its retry count and backoff", () => {
+  const dir = mkdtempSync(join(tmpdir(), "tear-cf-alarm-"));
+  try {
+    const path = join(dir, "old.sqlite");
+    const old = new Database(path, { create: true });
+    old.run(`create table ${ALARM_TABLE} (id integer primary key check (id = 1), alarm_ns text not null, running integer not null default 0, retries integer not null default 0)`);
+    old.run(`insert into ${ALARM_TABLE} values (1, '5', 0, 2)`);
+    old.close();
+    const store = new DoStore(path);
+    store.markRunning();
+    expect(store.failAlarm(0n)).toBe(8_000_000_000n);
+    expect(store.alarm()).toEqual({ alarmNs: 8_000_000_000n, running: false, retries: 3 });
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -1,14 +1,22 @@
 /** WebSockets in-band (plan §7.4, §14.2): the client `WebSocket`, `Bun.serve`'s handlers, and the `ws` shim. */
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
 import http from "node:http";
+import { type AddressInfo, createServer } from "node:net";
+import { constants } from "node:os";
 import { Readable } from "node:stream";
+import { getSystemErrorMap } from "node:util";
+import { runInNewContext } from "node:vm";
 import { js } from "../../src/js/index.ts";
-import { CLOSED, CLOSING, OPEN, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
+import { CLOSED, CLOSING, CONNECTING, OPEN, SocketArguments, TearBunClientWebSocket, TearClientWebSocket, TearServerWebSocket, Topics, WsServer, WsSocket, wsModule } from "../../src/js/ws.ts";
 import { builtins } from "../../src/builtins/index.ts";
 import type { Message } from "../../src/system/index.ts";
 import type { WireMessage } from "../../src/system/protocol.ts";
-import { wrapWs } from "../../src/system/hooks.ts";
-import { drive, failed, json, msg, ok } from "./helpers.ts";
+import { suspendTimeHandler, wrapWs } from "../../src/system/hooks.ts";
+import { HANDSHAKES, realHandshakes, shake } from "./fixtures/node/ws-protocols.ts";
+import { logSubclass, logWsSubclass, SUBCLASS_LOG, WS_SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
+import { URLS, drive, failed, json, msg, ok } from "./helpers.ts";
 
 let open: ReturnType<typeof drive>[] = [];
 afterEach(async () => {
@@ -38,6 +46,27 @@ const ws = {
     ...(body === undefined ? {} : { body }),
   }),
   reset: (conn: string, from: string, to: string, reason = "cut"): Message => ({ conn, from, to, kind: "reset", reason }),
+};
+
+/** The bytes of "ab" in buffers of another realm, made here because tear refuses `node:vm` inside a trial. */
+const [foreignBuffer, foreignShared] = ["ArrayBuffer", "SharedArrayBuffer"].map((type) =>
+  runInNewContext(`const buffer = new ${type}(2); new Uint8Array(buffer).set([97, 98]); buffer`),
+) as [ArrayBuffer, SharedArrayBuffer];
+
+/** Detached buffers of this realm and another, and views on them. */
+const detached = [new ArrayBuffer(4), runInNewContext("new ArrayBuffer(4)") as ArrayBuffer].flatMap((buffer) => {
+  const all = [buffer, new Uint8Array(buffer, 1, 2), new DataView(buffer, 1, 2)];
+  structuredClone(buffer, { transfer: [buffer] });
+  return all;
+});
+
+/** Text cut halfway through an emoji, whole text, and bytes that aren't UTF-8: half an emoji, encoded. */
+const HALVES = ["hi 👋".slice(0, 4), "👋 hi".slice(1), "👋 é", new Uint8Array([0xed, 0xa0, 0xbd])];
+/** What a message carries: its text, its bytes, or a close's code and reason. */
+const carried = (m: Message): unknown => {
+  if (m.kind === "ws-close") return [m.code, m.reason];
+  const { body } = m as { body: { text: string } | { bytes: string } };
+  return "text" in body ? body.text : [...Buffer.from(body.bytes, "base64")];
 };
 
 describe("the client WebSocket", () => {
@@ -112,13 +141,13 @@ describe("the client WebSocket", () => {
     const h = client();
     ok(await h.open());
     ok(await h.act({ kind: "connect" }));
-    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.accept("client/0", "server", "client", "chat.v1")));
     const closing = ok(await h.act({ kind: "close", code: 4001 }));
     expect(json(closing.out)).toEqual([{ conn: "client/0", from: "client", to: "server", kind: "ws-close", code: 4001, reason: "bye" }]);
     const echoed = ok(await h.deliver(ws.close("client/0", "server", "client", 4001, "bye")));
     expect(echoed.out).toEqual([]);
     expect(ok(await h.act({ kind: "log" })).result).toEqual([
-      ["open", "", 1],
+      ["open", "chat.v1", 1],
       ["close", 4001, "bye", true, 3],
     ]);
   });
@@ -127,21 +156,116 @@ describe("the client WebSocket", () => {
     const h = client();
     ok(await h.open());
     ok(await h.act({ kind: "connect" }));
-    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.accept("client/0", "server", "client", "chat.v1")));
     const r = ok(await h.deliver(ws.close("client/0", "server", "client", 1001, "going away")));
     expect(json(r.out)).toEqual([{ conn: "client/0", from: "client", to: "server", kind: "ws-close", code: 1001, reason: "going away" }]);
     expect((ok(await h.act({ kind: "log" })).result as unknown[]).at(-1)).toEqual(["close", 1001, "going away", true, 3]);
   });
 
-  test("a reset (a cut) closes it abnormally: error, then close with code 1006; later frames are dropped", async () => {
+  test("a reset (a cut) closes it abnormally: close with code 1006, and no error on Bun; later frames are dropped", async () => {
     const h = client();
     ok(await h.open());
     ok(await h.act({ kind: "connect" }));
-    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.accept("client/0", "server", "client", "chat.v1")));
     ok(await h.deliver(ws.reset("client/0", "server", "client", "cut")));
     ok(await h.deliver(ws.text("client/0", "server", "client", "late")));
-    expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "", 1], ["error"], ["close", 1006, "", false, 3]]);
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "chat.v1", 1], ["close", 1006, "", false, 3]]);
   });
+
+  test("Bun's global fires no error for an open connection that's lost, and says why for one the app closes while connecting", async () => {
+    const watch = (what: "lost" | "close" | "terminate", socket: WebSocket, log: unknown[], done = () => {}) => {
+      socket.onopen = () => log.push([what, "open"]);
+      socket.onerror = (e) => {
+        const { message, error } = e as ErrorEvent;
+        log.push([what, String(e), message.replace(socket.url, "URL"), (error as Error).message === message, "code" in (error as Error), socket.readyState]);
+      };
+      socket.onclose = (e) => {
+        log.push([what, e.code, e.reason, e.wasClean, socket.readyState]);
+        done();
+      };
+      if (what !== "lost") (socket as WebSocket & { terminate(): void })[what]();
+      log.push([what, "returned", socket.readyState]);
+    };
+    const real: unknown[] = [];
+    const server = createServer((sock) => {
+      sock.on("error", () => {});
+      sock.once("data", (head) => {
+        const key = /sec-websocket-key: (\S+)/i.exec(head.toString())![1];
+        const accept = createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+        sock.end(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+      });
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+    for (const what of ["lost", "close", "terminate"] as const) await new Promise<void>((done) => watch(what, new WebSocket(url), real, done));
+    server.close();
+
+    const log: unknown[] = [];
+    const act = (_app: null, what: "lost" | "close" | "terminate") => watch(what, new WebSocket("ws://server.tear.test/"), log);
+    const h = track(drive(js<null, "lost" | "close" | "terminate">({ engine: "bun", runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    ok(await h.act("lost"));
+    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    ok(await h.deliver(ws.reset("client/0", "server", "client")));
+    ok(await h.act("close"));
+    ok(await h.act("terminate"));
+    expect(log).toEqual(real);
+    const why = "WebSocket connection to 'URL' failed: WebSocket is closed before the connection is established";
+    expect(log).toEqual([
+      ["lost", "returned", 0],
+      ["lost", "open"],
+      ["lost", 1006, "", false, 3],
+      ...["close", "terminate"].flatMap((what) => [[what, "returned", 2], [what, "[object ErrorEvent]", why, true, false, 3], [what, 1006, "", false, 3]]),
+    ]);
+  });
+
+  // What Node 22, 24 and 26 and Bun 1.4.4 to 1.5.0 give for each.
+  for (const engine of ["bun", "node"] as const) {
+    test(`a message on ${engine}'s global has the server's origin`, async () => {
+      for (const [url, base, origin] of [
+        ["ws://server.tear.test/room?q=1", "http://server.tear.test", "ws://server.tear.test"],
+        ["ws://server.tear.test:80/", "http://server.tear.test", "ws://server.tear.test"],
+        ["ws://SERVER.tear.test:8080/", "http://server.tear.test:8080", "ws://server.tear.test:8080"],
+        ["ws://user:pass@server.tear.test:8080/", "http://server.tear.test:8080", "ws://server.tear.test:8080"],
+        ["ws://[::1]:8080/", "http://[::1]:8080", "ws://[::1]:8080"],
+        ["wss://server.tear.test:443/", "https://server.tear.test", "wss://server.tear.test"],
+        ["wss://server.tear.test:8443/", "https://server.tear.test:8443", "wss://server.tear.test:8443"],
+      ] as const) {
+        const log: unknown[] = [];
+        const act = () => {
+          const socket = new WebSocket(url);
+          for (const type of ["message", ...(engine === "bun" ? ["ping", "pong"] : [])]) {
+            socket.addEventListener(type, (ev) => log.push([type, (ev as MessageEvent).origin]));
+          }
+        };
+        const h = track(drive(js<null, null>({ engine, runtime: builtins(), start: () => null, act }), "client"));
+        ok(await h.open({ urls: { ...URLS, server: base } }));
+        ok(await h.act(null));
+        ok(await h.deliver(ws.accept("client/0", "server", "client")));
+        ok(await h.deliver(ws.text("client/0", "server", "client", "hi")));
+        ok(await h.deliver(ws.ping("client/0", "server", "client")));
+        ok(await h.deliver(ws.pong("client/0", "server", "client")));
+        expect(log).toEqual(["message", ...(engine === "bun" ? ["ping", "pong"] : [])].map((type) => [type, origin]));
+      }
+    });
+
+    test(`returning false from an on... handler cancels a cancelable event on Bun and not on Node (${engine})`, async () => {
+      const probe = (socket: WebSocket) =>
+        (["open", "message", "error", "close"] as const).map((type) => {
+          socket[`on${type}`] = () => false;
+          const ev = new Event(type, { cancelable: true });
+          const kept = socket.dispatchEvent(ev);
+          return [type, kept, ev.defaultPrevented];
+        });
+      const real = engine === "bun" ? probe(new WebSocket("ws://127.0.0.1:1/")) : null;
+      const act = () => probe(new WebSocket("ws://server.tear.test/"));
+      const h = track(drive(js<null, null>({ engine, runtime: builtins(), start: () => null, act }), "client"));
+      ok(await h.open());
+      const got = ok(await h.act(null)).result;
+      if (real !== null) expect(got).toEqual(real);
+      expect(got).toEqual(["open", "message", "error", "close"].map((type) => [type, engine !== "bun", engine === "bun"]));
+    });
+  }
 
   test("a reset before the accept fails the connection with 1006 and frees inFlight", async () => {
     const h = client();
@@ -150,6 +274,102 @@ describe("the client WebSocket", () => {
     ok(await h.deliver(ws.reset("client/0", "server", "client", "server refused the upgrade")));
     expect(ok(await h.settle()).result).toEqual({ inFlight: 0 });
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["error"], ["close", 1006, "", false, 3]]);
+  });
+
+  // What Bun 1.4.4's own WebSocket puts on its error event. Node 26's has an empty message.
+  for (const [what, answer, reason, code] of [
+    ["a response", { kind: "response", status: 401, headers: {}, body: { text: "no" } }, "Expected 101 status code: 401", undefined],
+    ["a reset", { kind: "reset", reason: "cut" }, "Connection ended", "ECONNRESET"],
+    ["nothing serving", { kind: "reset", reason: "server isn't serving", refused: true }, "Failed to connect", "ECONNREFUSED"],
+  ] as const) {
+    test(`Bun's global says why ${what} refused the connection`, async () => {
+      const log: unknown[] = [];
+      const act = () => {
+        const socket = new WebSocket("ws://server.tear.test");
+        socket.onerror = (e) => {
+          const { message, error } = e as ErrorEvent;
+          log.push([message, (error as Error).message, (error as { code?: string }).code, socket.readyState]);
+        };
+        socket.onclose = (e) => log.push([e.code, e.reason, e.wasClean]);
+      };
+      const h = track(drive(js<null, null>({ engine: "bun", runtime: builtins(), start: () => null, act }), "client"));
+      ok(await h.open());
+      ok(await h.act(null));
+      ok(await h.deliver({ conn: "client/0", from: "server", to: "client", ...answer } as Message));
+      const message = `WebSocket connection to 'ws://server.tear.test/' failed: ${reason}`;
+      expect(log).toEqual([[message, message, code, CLOSED], [1006, "", false]]);
+    });
+  }
+
+  // What Node 24 and 26's own WebSocket gives for each: an error that says nothing.
+  for (const [what, messages] of [
+    ["a response", [{ kind: "response", status: 403, headers: {}, body: { text: "no" } }]],
+    ["a streamed response", [{ kind: "response", status: 200, headers: {}, stream: true }]],
+    ["a reset", [{ kind: "reset", reason: "cut" }]],
+    ["nothing serving", [{ kind: "reset", reason: "server isn't serving", refused: true }]],
+    ["a cut once it's open", [{ kind: "ws-accept", protocol: null }, { kind: "reset", reason: "cut" }]],
+    ["its own close() while connecting", []],
+  ] as const) {
+    test(`Node's global gives an ErrorEvent with an empty TypeError for ${what}`, async () => {
+      const log: unknown[] = [];
+      const act = () => {
+        const socket = new WebSocket("ws://server.tear.test");
+        socket.onerror = (e) => {
+          const { message, error } = e as ErrorEvent;
+          log.push([e instanceof ErrorEvent, message, error instanceof TypeError, (error as Error).message, "cause" in (error as Error), socket.readyState]);
+        };
+        socket.onclose = (e) => log.push([e.code, e.reason, e.wasClean]);
+        if (messages.length > 0) return;
+        socket.close();
+        log.push(["closed", socket.readyState]);
+      };
+      const h = track(drive(js<null, null>({ engine: "node", runtime: builtins(), start: () => null, act }), "client"));
+      ok(await h.open());
+      ok(await h.act(null));
+      for (const m of messages) ok(await h.deliver({ conn: "client/0", from: "server", to: "client", ...m } as Message));
+      expect(log).toEqual([[true, "", true, "", false, CLOSED], [1006, "", false], ...(messages.length === 0 ? [["closed", CLOSING]] : [])]);
+    });
+  }
+
+  // As on Bun 1.4.5's own WebSocket. Node's is in node-engine.test.ts.
+  test("an on... handler is a listener in the place it was set, and a throw doesn't stop the ones after it", async () => {
+    const log: unknown[] = [];
+    const types = ["open", "message", "error", "close"] as const;
+    const act = () => {
+      const socket = new WebSocket("ws://server.tear.test");
+      for (const type of types) {
+        socket.addEventListener(type, () => log.push(`${type}: before`));
+        socket[`on${type}`] = function (this: WebSocket, ev: Event) {
+          log.push([type, this === socket, ev.target === socket, ev.currentTarget === socket, ev.eventPhase]);
+          if (type === "message") throw new Error("handler threw");
+        };
+        socket.addEventListener(type, () => log.push(`${type}: after`));
+      }
+    };
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    ok(await h.act(null));
+    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    expect(failed(await h.deliver(ws.text("client/0", "server", "client", "hi"))).error.message).toContain("handler threw");
+    ok(await h.act(null));
+    ok(await h.deliver(ws.reset("client/1", "server", "client")));
+    expect(log).toEqual(types.flatMap((type) => [`${type}: before`, [type, true, true, true, Event.AT_TARGET], `${type}: after`]));
+  });
+
+  test("Bun's reason leaves the URL's login out, but the socket's url keeps it", async () => {
+    const log: unknown[] = [];
+    const act = (_app: null, url: string) => {
+      const socket = new WebSocket(url);
+      socket.onerror = (e) => log.push([(e as ErrorEvent).message, ((e as ErrorEvent).error as Error).message, socket.url]);
+    };
+    const h = track(drive(js<null, string>({ engine: "bun", runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    for (const [i, login] of ["user:pass@", "user@", ":pass@", "bob:s%40c@"].entries()) {
+      ok(await h.act(`ws://${login}server.tear.test/room?u=a:b@c`));
+      ok(await h.deliver({ conn: `client/${i}`, from: "server", to: "client", kind: "response", status: 401, headers: {}, body: { text: "no" } }));
+      const message = "WebSocket connection to 'ws://server.tear.test/room?u=a:b@c' failed: Expected 101 status code: 401";
+      expect(log.pop()).toEqual([message, message, `ws://${login}server.tear.test/room?u=a:b@c`]);
+    }
   });
 
   test("closing while connecting resets the connection", async () => {
@@ -170,7 +390,7 @@ describe("the client WebSocket", () => {
       const attempt = (code?: unknown, reason?: unknown): unknown => {
         const out: Message[] = [];
         const port = { node: () => "client", send: (m: Message) => void out.push(m), fail: () => {} };
-        const socket = new Client(port, "client/0", "server", "ws://server.tear.test/", [], "blob");
+        const socket = new Client(port, "client/0", "server", new SocketArguments("ws://server.tear.test/", new Headers(), []), "blob");
         socket.deliver({ ...ws.accept("client/0", "server", "client"), seq: 0n } as WireMessage);
         try {
           socket.close(code as number, reason as string);
@@ -191,6 +411,31 @@ describe("the client WebSocket", () => {
       expect(attempt(undefined, "why")).toEqual([[1000, "why"]]);
       expect(attempt(1000, "é".repeat(61))).toEqual([[1000, "é".repeat(61)]]);
       expect(attempt(1000, "é".repeat(62))).toEqual([engine === "Node" ? "DOMException" : "SyntaxError", "SyntaxError", OPEN, 1]);
+    });
+  }
+
+  for (const engine of ["node", "bun"] as const) {
+    test(`half a character goes out as U+FFFD in a frame and a close reason, and bytes as they are (${engine})`, async () => {
+      let socket: WebSocket | null = null;
+      const h = track(
+        drive(
+          js<null, null>({
+            engine,
+            runtime: builtins(),
+            start: () => null,
+            act: () => {
+              if (socket === null) return void (socket = new WebSocket("ws://server.tear.test/"));
+              for (const data of [...HALVES, { toString: () => "\ud83d" }]) socket.send(data as string);
+              socket.close(4000, "\ud83d".repeat(41)); // 123 bytes, the most it takes
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      ok(await h.act(null));
+      ok(await h.deliver(ws.accept("client/0", "server", "client")));
+      expect(ok(await h.act(null)).out.map(carried)).toEqual(["hi \ufffd", "\ufffd hi", "👋 é", [0xed, 0xa0, 0xbd], "\ufffd", [4000, "\ufffd".repeat(41)]]);
     });
   }
 
@@ -281,7 +526,7 @@ describe("the client WebSocket", () => {
     });
   });
 
-  test("send supports string, ArrayBuffer, and sliced TypedArray; rejects Blob in-band", async () => {
+  test("send supports string, ArrayBuffer (another realm's too), sliced TypedArray and Blob", async () => {
     let socket: WebSocket | null = null;
     const h = track(
       drive(
@@ -299,11 +544,16 @@ describe("the client WebSocket", () => {
               socket!.send(ab);
               const backing = new Uint8Array([9, 4, 5, 6, 9]);
               socket!.send(backing.subarray(1, 4));
+              socket!.send(new Blob([new Uint8Array([7])]));
+              socket!.send(foreignBuffer);
+            }
+            if (a.kind === "close") socket!.close();
+            // Bun can't read a file at once, and says so whatever the socket's state.
+            if (a.kind === "send-file" || a.kind === "close") {
               try {
-                socket!.send(new Blob([new Uint8Array([7])]));
-                return "no throw";
+                socket!.send(Bun.file(import.meta.path));
               } catch (err) {
-                return `${(err as Error).name}: ${(err as Error).message}`;
+                return String(err);
               }
             }
             return null;
@@ -316,23 +566,30 @@ describe("the client WebSocket", () => {
     ok(await h.act({ kind: "connect" }));
     ok(await h.deliver(ws.accept("client/0", "server", "client")));
     const r = ok(await h.act({ kind: "send-all" }));
-    expect(r.result).toBe("TypeError: tear: Blob frames aren't supported in-band; send a string or bytes");
     expect(json(r.out)).toEqual([
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { text: "text" } },
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([1, 2, 3]).toString("base64") } },
       { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([4, 5, 6]).toString("base64") } },
+      { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from([7]).toString("base64") } },
+      { conn: "client/0", from: "client", to: "server", kind: "ws-message", body: { bytes: Buffer.from("ab").toString("base64") } },
     ]);
+    for (const [kind, sent] of [["send-file", []], ["close", ["ws-close"]]] as const) {
+      const refused = ok(await h.act({ kind }));
+      expect(refused.result).toBe("Error: send cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first");
+      expect(refused.out.map((m) => m.kind)).toEqual([...sent]);
+    }
   });
 
   test("an undeclared URL fails at once as unhooked-traffic", async () => {
     const h = track(
       drive(
-        js<null, unknown>({
+        js<null, string>({
           runtime: builtins(),
           start: () => null,
-          act: () => {
+          act: (_app, url) => {
             try {
-              new WebSocket("wss://push.example.com/socket");
+              if (url.includes("unix")) new WsSocket(url);
+              else new WebSocket(url);
             } catch {
               return "caught";
             }
@@ -342,9 +599,50 @@ describe("the client WebSocket", () => {
       ),
     );
     ok(await h.open());
-    const r = failed(await h.act({}));
-    expect(r.error.kind).toBe("unhooked-traffic");
-    expect(r.error.message).toContain("WebSocket to wss://push.example.com/socket");
+    for (const [url, shown] of [
+      ["wss://push.example.com/socket", "wss://push.example.com/socket"],
+      ["HTTPS://push.example.com/socket", "wss://push.example.com/socket"],
+      ["ws+unix:///run/push.sock:/socket", "ws+unix:///run/push.sock:/socket"],
+    ] as const) {
+      const r = failed(await h.act(url));
+      expect(r.error.kind).toBe("unhooked-traffic");
+      expect(r.error.message).toContain(`WebSocket to ${shown}`);
+    }
+  });
+
+  test("a URL the engine's client or ws refuses throws its own error, before the protocols', and is no escape", async () => {
+    const wsScheme = 'The URL\'s protocol must be one of "ws:", "wss:", "http:", "https:", or "ws+unix:"';
+    const fragment = "The URL contains a fragment identifier";
+    // What Node 24 and 26, Bun 1.4.5 and 1.5.0 and ws 8.23.4 say. Null: that one takes it.
+    const refused: [address: unknown, node: string, bun: string, ws: string | null][] = [
+      ["nope", "TypeError: Invalid URL", "Invalid url for WebSocket nope", "Invalid URL: nope"],
+      ["#hash", "TypeError: Invalid URL", "Invalid url for WebSocket #hash", "Invalid URL: #hash"],
+      ["", "TypeError: Invalid URL", "Invalid url for WebSocket ", "Invalid URL: "],
+      [undefined, "TypeError: Invalid URL", "Invalid url for WebSocket undefined", "Invalid URL: undefined"],
+      ["FTP://bob:pw@server.tear.test/x#h", "expected a ws: or wss: url", "Wrong url scheme for WebSocket ftp://server.tear.test/x#h", wsScheme],
+      ["http://bob:pw@server.tear.test/x#h", "hash", "URL has fragment component ws://server.tear.test/x#h", fragment],
+      [new URL("ws://server.tear.test/x#h"), "hash", "URL has fragment component ws://server.tear.test/x#h", fragment],
+      ["ws://server.tear.test/x#", "hash", "URL has fragment component ws://server.tear.test/x#", null],
+      ["ws+unix:", "expected a ws: or wss: url", "Invalid url for WebSocket ws+unix: (missing unix socket path)", "The URL's pathname is empty"],
+    ];
+    for (const engine of ["node", "bun"] as const) {
+      const act = (_app: null, [i, kind]: [number, string]) => {
+        const address = refused[i]![0] as string;
+        try {
+          return void (kind === "ws" ? new WsSocket(address, "a b", undefined, engine) : new WebSocket(address, "a b"));
+        } catch (err) {
+          return [err instanceof DOMException, String(err)];
+        }
+      };
+      const h = track(drive(js<null, [number, string]>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      for (const [i, [, node, bun, ws]] of refused.entries()) {
+        const { out, result } = ok(await h.act([i, "global"]));
+        expect({ out, result }).toEqual({ out: [], result: engine === "node" ? [true, `SyntaxError: ${node}`] : [false, `SyntaxError: ${bun}`] });
+        expect(ok(await h.act([i, "ws"])).result).toEqual([false, `SyntaxError: ${ws ?? "An invalid or duplicated subprotocol was specified"}`]);
+      }
+      await h.close();
+    }
   });
 
   test("binaryType follows the configured engine, and the runtime when js() gets none", async () => {
@@ -416,6 +714,655 @@ describe("the client WebSocket", () => {
     }
   });
 
+  test("an app's subclass of the global WebSocket is its own class, and a socket, as on real Bun", async () => {
+    const log: unknown[] = [];
+    let socket: WebSocket | null = null;
+    const act = () => void (socket = logSubclass("ws://server.tear.test/", log));
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    ok(await h.act(null));
+    const opened = ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    expect(json(opened.out)).toEqual([ws.text("client/0", "client", "server", "sub hi")]);
+    const closing = ok(await h.deliver(ws.text("client/0", "server", "client", "sub hi")));
+    expect(json(closing.out)).toEqual([ws.close("client/0", "client", "server", 1000, "bye")]);
+    ok(await h.deliver(ws.close("client/0", "server", "client", 1000, "bye")));
+    expect(log).toEqual(SUBCLASS_LOG);
+    await h.close();
+    expect(socket!.readyState).toBe(CLOSED); // it outlives the trial, as a plain socket does
+  });
+
+  test("the handshake carries the client's own headers, from the global and from ws", async () => {
+    const h = track(
+      drive(
+        js<null, { kind: string }>({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => {
+            const headers = { Authorization: "Bearer t" };
+            if (a.kind === "global") new (WebSocket as unknown as new (url: string, init: object) => WebSocket)("ws://server.tear.test/x", { headers, protocols: ["v1"] });
+            else if (a.kind === "ws") new WsSocket("ws://server.tear.test/x", "v1", { headers });
+            else new WebSocket("ws://server.tear.test/x", "v1");
+            return "ok";
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h.open());
+    for (const kind of ["global", "ws"]) {
+      expect(ok(await h.act({ kind })).out).toMatchObject([{ kind: "ws-open", protocols: ["v1"], headers: { authorization: "Bearer t" } }]);
+    }
+    expect(ok(await h.act({ kind: "plain" })).out[0]).not.toHaveProperty("headers");
+  });
+
+  test("a sec-websocket-protocol header asks for subprotocols, as each engine's client and ws send them", async () => {
+    for (const engine of ["node", "bun"] as const) {
+      const h = track(
+        drive(
+          js<null, { ws: boolean; second?: boolean; protocols?: string[]; headers: Record<string, string | number | string[]> }>({
+            runtime: builtins(),
+            engine,
+            start: () => null,
+            act: (_app, a) => {
+              if (a.second) new WsSocket("ws://server.tear.test/x", { headers: a.headers });
+              else if (a.ws) new WsSocket("ws://server.tear.test/x", a.protocols, { headers: a.headers });
+              else new (WebSocket as unknown as new (url: string, init: object) => WebSocket)("ws://server.tear.test/x", { headers: a.headers, protocols: a.protocols });
+              return "ok";
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const opened = async (ws: boolean, headers: Record<string, string | string[]>, protocols?: string[]) => {
+        const { protocols: asked, headers: own } = ok(await h.act({ ws, headers, protocols })).out[0] as Extract<Message, { kind: "ws-open" }>;
+        return { asked, own };
+      };
+      const list = { "Sec-WebSocket-Protocol": "chat, superchat" };
+      for (const ws of [false, true]) expect(await opened(ws, list)).toEqual({ asked: ["chat", "superchat"], own: undefined });
+      // Given both ways: Bun sends the header's, Node the header's and then the argument's, ws the argument's.
+      expect((await opened(false, list, ["v1"])).asked).toEqual(engine === "bun" ? ["chat", "superchat"] : ["chat", "superchat", "v1"]);
+      expect((await opened(true, list, ["v1"])).asked).toEqual(["v1"]);
+      // ws takes several values for one header.
+      expect((await opened(true, { "x-multi": ["a", "b"] })).own).toEqual({ "x-multi": "a, b" });
+      const second = ok(await h.act({ ws: true, second: true, headers: { "x-multi": ["a", "b"], "x-n": 5 } })).out;
+      expect(second).toMatchObject([{ protocols: [], headers: { "x-multi": "a, b", "x-n": "5" } }]);
+      await h.close();
+    }
+  });
+
+  test("the global WebSocket reads its protocols and checks the server's answer as real Bun does", async () => {
+    const real = await realHandshakes();
+    const logs = HANDSHAKES.map((): unknown[] => []);
+    const act = (_app: null, i: number) => void shake("ws://server.tear.test/x", i, logs[i]!);
+    const h = track(drive(js<null, number>({ runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    for (const [i, [protocols, answer]] of HANDSHAKES.entries()) {
+      const [open] = ok(await h.act(i)).out as Extract<Message, { kind: "ws-open" }>[];
+      if (open !== undefined) ok(await h.deliver(ws.accept(open.conn, "server", "client", answer)));
+      const label = `${i} ${protocols}`;
+      expect({ label, asked: open?.protocols.join(", "), log: logs[i] }).toEqual({ label, ...real[i] } as never);
+    }
+  });
+
+  test("the configured engine decides how a global WebSocket reads its arguments, whatever runs the host", async () => {
+    const cases: [arg: () => unknown, node: string[] | string, bun: string[] | string][] = [
+      [() => ({ protocols: null }), ["null"], []],
+      [() => ({ protocols: null, protocol: "p" }), ["null"], ["p"]],
+      [() => ({ protocol: "p" }), [], ["p"]],
+      [() => ({ protocol: "a b" }), [], "SyntaxError"],
+      [() => ({ protocols: ["p"], headers: { "Sec-WebSocket-Protocol": "h" } }), ["h", "p"], ["h"]],
+      [() => ({ protocols: ["p"], headers: { "Sec-WebSocket-Protocol": "" } }), ["p"], []],
+      [() => ({ [Symbol.iterator]: null, protocols: ["p"] }), "TypeError", ["p"]],
+      [() => ({ protocols: new Date(0) }), "SyntaxError", "TypeError"],
+    ];
+    for (const engine of ["node", "bun"] as const) {
+      const act = (_app: null, i: number) => {
+        try {
+          return void new WebSocket("ws://server.tear.test/x", cases[i]![0]() as string[]);
+        } catch (err) {
+          return (err as Error).name;
+        }
+      };
+      const h = track(drive(js<null, number>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      for (const [i, [arg, node, bun]] of cases.entries()) {
+        const { out, result } = ok(await h.act(i));
+        expect([String(arg), result ?? (out[0] as Extract<Message, { kind: "ws-open" }>).protocols]).toEqual([String(arg), engine === "node" ? node : bun]);
+      }
+      await h.close();
+    }
+  });
+
+  test("bad arguments throw before the destination is looked at, so they're no escape, and take no connection", async () => {
+    const bad: [args: unknown[], name: string][] = [
+      [["bad token"], "SyntaxError"],
+      [[["a", "A"]], "SyntaxError"],
+      [[[Symbol("s")]], "TypeError"],
+      [[{ headers: { "a b": "bad name" } }], "TypeError"],
+      [[{ get headers() { throw new RangeError("the app's own"); } }], "RangeError"],
+    ];
+    for (const engine of ["node", "bun"] as const) {
+      const attempt = ([url, i]: [string, number]) => {
+        try {
+          return void new WebSocket(url, ...(bad[i]?.[0] as [string] | undefined ?? []));
+        } catch (err) {
+          return (err as Error).name;
+        }
+      };
+      const act = (_app: null, a: [string, number]) => attempt(a);
+      const h = track(drive(js<null, [string, number]>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      for (const url of ["ws://127.0.0.1:1/", "ws://server.tear.test/x"]) {
+        for (const [i, [, name]] of bad.entries()) {
+          const { out, result } = ok(await h.act([url, i]));
+          expect({ url, i, out, result }).toEqual({ url, i, out: [], result: name });
+          expect(attempt([url, i])).toBe(name); // between turns, too
+        }
+      }
+      expect(ok(await h.act(["ws://server.tear.test/x", -1])).out).toMatchObject([{ kind: "ws-open", conn: "client/0" }]);
+      expect(failed(await h.act(["ws://127.0.0.1:1/", -1])).error.kind).toBe("unhooked-traffic");
+      // Good ones between turns are, with no runtime's clock in charge too.
+      const resume = suspendTimeHandler();
+      expect(attempt(["ws://server.tear.test/x", -1])).toBe("SystemFailure");
+      resume();
+      expect(failed(await h.act(["ws://server.tear.test/x", 0])).error.kind).toBe("unhooked-traffic");
+      await h.close();
+    }
+  });
+
+  for (const engine of ["node", "bun"] as const) {
+    test(`a global WebSocket fails as the configured engine's does for a bad subprotocol, its own or the server's (${engine})`, async () => {
+      const log: unknown[] = [];
+      const act = (_app: null, protocols: string[]) => {
+        try {
+          const socket = new WebSocket("ws://server.tear.test/x", protocols);
+          socket.onopen = () => log.push("open");
+          socket.onerror = (ev) => log.push([(ev as ErrorEvent).message, socket.readyState, socket.protocol]);
+          socket.onclose = (ev) => log.push([ev.code, ev.reason, ev.wasClean, socket.readyState]);
+          return null;
+        } catch (err) {
+          return [err instanceof DOMException, String(err)];
+        }
+      };
+      const h = track(drive(js<null, string[]>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      const bun = engine === "bun";
+      const invalid = [true, "SyntaxError: Invalid Sec-WebSocket-Protocol value"];
+      for (const [protocols, error] of [
+        [["a b"], "SyntaxError: Wrong protocol for WebSocket 'a b'"],
+        [["a", "A"], "SyntaxError: WebSocket protocols contain duplicates: 'A'"],
+      ] as const) {
+        const { out, result } = ok(await h.act(protocols));
+        expect({ out, result }).toEqual({ out: [], result: bun ? [false, error] : invalid });
+      }
+      // Node 24 breaks on an answer to nothing (an uncaught TypeError of undici's); Node 26 fails the handshake.
+      for (const [protocols, answer, why] of [
+        [[], "a", "Mismatch"],
+        [["a"], "b", "Mismatch"],
+        [["a"], null, "Missing"],
+        [["a"], " ", "Mismatch"],
+      ] as const) {
+        const { conn } = ok(await h.act(protocols)).out[0]!;
+        const { out } = ok(await h.deliver(ws.accept(conn, "server", "client", answer)));
+        expect(json(out)).toEqual([ws.reset(conn, "client", "server", "subprotocol")]); // so the server's side closes too
+        const message = bun ? `WebSocket connection to 'ws://server.tear.test/x' failed: ${why} client protocol` : "";
+        expect(log.splice(0)).toEqual([[message, CLOSED, ""], [1006, "", false, CLOSED]]);
+        ok(await h.deliver(ws.text(conn, "server", "client", "late"))); // on its way already: dropped
+      }
+      expect(log).toEqual([]);
+    });
+  }
+
+  test("the handshake's headers are the ones each engine's client and ws write", async () => {
+    type Init = { headers?: Record<string, unknown>; origin?: string; auth?: string; protocol?: string };
+    const url = "ws://server.tear.test/x";
+    const login = "ws://bob:s%40c@server.tear.test/x";
+    const basic = { authorization: `Basic ${Buffer.from("bob:s@c").toString("base64")}` };
+    for (const engine of ["node", "bun"] as const) {
+      const h = track(
+        drive(
+          js<null, { ws: boolean; url: string; init?: Init | null; undefinedHeader?: boolean }>({
+            runtime: builtins(),
+            engine,
+            start: () => null,
+            act: (_app, a) => {
+              const init = a.undefinedHeader ? { headers: { "x-a": undefined, "x-b": "1" } } : a.init;
+              try {
+                if (a.ws) new WsSocket(a.url, init as object, undefined, engine);
+                else new (WebSocket as unknown as new (url: string, init?: object | null) => object)(a.url, init);
+              } catch (err) {
+                return String(err);
+              }
+              return "ok";
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const sent = async (ws: boolean, url: string, init?: Init | null) => {
+        const { url: to, protocols, headers = {} } = ok(await h.act({ ws, url, ...(init === undefined ? {} : { init }) })).out[0] as Extract<Message, { kind: "ws-open" }>;
+        expect(to).toBe("ws://server.tear.test/x"); // a login is never in the URL a server sees
+        return { protocols, headers };
+      };
+      // ws writes headers from its options too; the global WebSocket has no such options.
+      expect((await sent(true, url, { origin: "https://app.test", auth: "bob:s@c" })).headers).toEqual({ origin: "https://app.test", ...basic });
+      expect((await sent(false, url, { origin: "https://app.test", auth: "bob:s@c" })).headers).toEqual({});
+      // A login in the URL: Node's global leaves it out, and Bun's ws leaves it percent-encoded. The app's own header wins.
+      expect((await sent(true, login)).headers).toEqual(engine === "bun" ? { authorization: `Basic ${Buffer.from("bob:s%40c").toString("base64")}` } : basic);
+      expect((await sent(false, login)).headers).toEqual(engine === "bun" ? basic : {});
+      for (const ws of [false, true]) expect((await sent(ws, login, { headers: { Authorization: "Bearer t" } })).headers).toEqual({ authorization: "Bearer t" });
+      // Node's global writes its own Host.
+      expect((await sent(true, url, { headers: { Host: "custom.host" } })).headers).toEqual({ host: "custom.host" });
+      expect((await sent(false, url, { headers: { Host: "custom.host" } })).headers).toEqual(engine === "bun" ? { host: "custom.host" } : {});
+      // One name in two cases: ws sends the last, a Headers both.
+      expect((await sent(true, url, { headers: { "X-A": "1", "x-a": "2" } })).headers).toEqual({ "x-a": "2" });
+      expect((await sent(false, url, { headers: { "X-A": "1", "x-a": "2" } })).headers).toEqual({ "x-a": "1, 2" });
+      // Only Bun reads a single `protocol`.
+      expect((await sent(false, url, { protocol: "v1" })).protocols).toEqual(engine === "bun" ? ["v1"] : []);
+      // An undefined value: ws leaves it out on Bun, and throws on Node.
+      const missing = ok(await h.act({ ws: true, url, undefinedHeader: true }));
+      if (engine === "bun") expect(missing.out).toMatchObject([{ headers: { "x-b": "1" } }]);
+      else expect(missing).toMatchObject({ out: [], result: 'TypeError: Invalid value "undefined" for header "x-a"' });
+      await h.close();
+    }
+  });
+
+  describe("ws's handshake", () => {
+    // As an app imports it, so the host's engine decides.
+    const mod = { WebSocket: class extends WsSocket {} };
+    wrapWs(mod);
+    type Args = [protocols?: unknown, options?: unknown];
+    const connect = (url: string, args: Args) => new mod.WebSocket(url, ...(args as []));
+
+    /** What each of `cases` sends: its `ws-open`, or the error it throws instead. */
+    async function opened(engine: "node" | "bun", cases: (() => unknown)[]) {
+      const act = (_app: null, i: number) => {
+        try {
+          return void cases[i]!();
+        } catch (err) {
+          return String(err);
+        }
+      };
+      const h = track(drive(js<null, number>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+      ok(await h.open());
+      const all: (Extract<Message, { kind: "ws-open" }> | string)[] = [];
+      for (const i of cases.keys()) {
+        const { out, result } = ok(await h.act(i));
+        expect(out).toHaveLength(typeof result === "string" ? 0 : 1);
+        all.push(typeof result === "string" ? result : (out[0] as Extract<Message, { kind: "ws-open" }>));
+      }
+      await h.close();
+      return all;
+    }
+
+    const header = { headers: { "Sec-WebSocket-Protocol": "h" } };
+    const asked: [Args, string[]][] = [
+      [[{ protocols: "chat" }], ["chat"]],
+      [[{ protocols: ["a", "b"] }], ["a", "b"]],
+      [[undefined, { protocols: ["a", "b"] }], ["a", "b"]],
+      [[{ protocols: ["a", "A", "!#$%&'*+-.^_`|~09"] }], ["a", "A", "!#$%&'*+-.^_`|~09"]],
+      [[{ protocols: [] }], []],
+      [[{ protocols: undefined }], []],
+      [[{ protocol: "p" }], []],
+      // The argument wins, an empty one too, and options that come second are the only ones.
+      [["x", { protocols: "a" }], ["x"]],
+      [[["x", "y"], { protocols: "a" }], ["x", "y"]],
+      [[[], { protocols: "a" }], []],
+      [[{}, { protocols: "a" }], []],
+      // Both win over the header, unless they ask for none.
+      [[{ protocols: "a", ...header }], ["a"]],
+      [[undefined, { protocols: ["a", "b"], ...header }], ["a", "b"]],
+      [[{ protocols: [], ...header }], ["h"]],
+    ];
+    const refused = ["", null, 5, "a,b", "a b", " a", "a/b", "caf\u00e9", "a\r\nx: 1", ["a", "a"], ["a", ""], ["a,b"], [5], [["a"]]];
+
+    for (const engine of ["node", "bun"] as const) {
+      test(`asks for the subprotocols in its argument, or else in its options (${engine})`, async () => {
+        const all = await opened(engine, asked.map(([args]) => () => connect("ws://server.tear.test/x", args)));
+        expect(all.map((m) => (typeof m === "string" ? m : m.protocols))).toEqual(asked.map(([, want]) => want));
+      });
+
+      test(`throws for a subprotocol that isn't a token or is there twice, and connects nothing (${engine})`, async () => {
+        // A Set is taken for options as the argument, and for one subprotocol in the options.
+        const forms = [...refused.flatMap((p): Args[] => [[p], [{ protocols: p }], [undefined, { protocols: p }], [p, { protocols: "a" }]]), [{ protocols: new Set(["a"]) }] as Args];
+        const all = await opened(engine, forms.map((args) => () => connect("ws://server.tear.test/x", args)));
+        expect(all).toEqual(forms.map(() => "SyntaxError: An invalid or duplicated subprotocol was specified"));
+      });
+    }
+
+    // What ws 8.23.4 does on Node 24 and 26, and Bun's own ws on 1.4.4, 1.4.5 and 1.5.0.
+    for (const engine of ["node", "bun"] as const) {
+      test(`fails unless the server answers with a subprotocol it asked for (${engine})`, async () => {
+        const [none, wrong, unasked] = ["Server sent no subprotocol", "Server sent an invalid subprotocol", "Server sent a subprotocol but none was requested"];
+        const cases: [args: Args, answer: string | null, error?: string][] = [
+          [[], null],
+          [[], "a", unasked],
+          [[], "", unasked],
+          [["a"], "a"],
+          [[["a", "b"]], "b"],
+          [[["a", "b"]], null, none],
+          [[["a", "b"]], "c", wrong],
+          [[["a", "b"]], "A", wrong],
+          [[["a", "b"]], "a, b", wrong],
+          [[["a", "b"]], "", wrong],
+          [[["a", "b"]], " \ta\t "],
+          [[["a", "b"]], " ", wrong],
+          [[["a", "b"]], "a\u00a0", wrong],
+          [[{ protocols: "a", ...header }], "a"],
+          [[{ protocols: "a", ...header }], "h", wrong],
+          // What only a header asks for doesn't count.
+          [[header], null],
+          [[header], "h", unasked],
+        ];
+        const log: unknown[] = [];
+        const act = (_app: null, i: number) => {
+          const socket = connect("ws://server.tear.test/x", cases[i]![0]);
+          const state = () => [socket.readyState, socket.protocol];
+          socket.on("open", () => log.push(["open", ...state()]));
+          socket.on("error", (err: Error) => log.push([String(err), Object.keys(err), ...state()]));
+          socket.on("close", (code: number, reason: Buffer) => log.push(["close", code, reason.toString(), ...state()]));
+        };
+        const h = track(drive(js<null, number>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+        ok(await h.open());
+        for (const [i, [args, answer, error]] of cases.entries()) {
+          const { conn } = ok(await h.act(i)).out[0]!;
+          const { out } = ok(await h.deliver(ws.accept(conn, "server", "client", answer)));
+          const failure = [[`Error: ${error}`, [], CLOSING, ""], ["close", 1006, "", CLOSED, ""]];
+          expect({ args, answer, log: log.splice(0), out: json(out) }).toEqual({
+            args,
+            answer,
+            log: error === undefined ? [["open", OPEN, answer?.trim() ?? ""]] : failure,
+            out: error === undefined ? [] : [ws.reset(conn, "client", "server", "subprotocol")],
+          });
+        }
+      });
+    }
+
+    test("keeps the subprotocols it was given, whatever the app does to the array next", async () => {
+      const forms: ((list: string[]) => Args)[] = [
+        (list) => [list],
+        (list) => [{ protocols: list }],
+        (list) => [undefined, { protocols: list }],
+        // It reads the array only once the headers' getters have run.
+        (list) => ((list[0] = "z"), [list, { headers: { get x() { return (list[0] = "a"), "1"; } } }]),
+      ];
+      for (const engine of ["node", "bun"] as const) {
+        const log: string[] = [];
+        const act = (_app: null, i: number) => {
+          const list = ["a"];
+          const socket = connect("ws://server.tear.test/x", forms[i]!(list));
+          list[0] = "b";
+          list.push("c");
+          socket.on("open", () => log.push(`open ${socket.protocol}`));
+          socket.on("error", (err: Error) => log.push(err.message));
+        };
+        const h = track(drive(js<null, number>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+        ok(await h.open());
+        for (const i of forms.keys()) {
+          for (const [answer, end] of [["a", "open a"], ["b", "Server sent an invalid subprotocol"]] as const) {
+            const { conn, protocols } = ok(await h.act(i)).out[0] as Extract<Message, { kind: "ws-open" }>;
+            ok(await h.deliver(ws.accept(conn, "server", "client", answer)));
+            expect({ engine, i, protocols, log: log.splice(0) }).toEqual({ engine, i, protocols: ["a"], log: [end] });
+          }
+        }
+        await h.close();
+      }
+    });
+
+    test("reads its address once, snapshots options before stringifying it, and skips overridden headers", async () => {
+      const log: string[] = [];
+      const read = <T>(name: string, value: T): T => (log.push(name), value);
+      let currentAuth = "u:1";
+      const address = {
+        toString: () => {
+          currentAuth = "u:2";
+          return log.includes("address") ? read("address again", "nope") : read("address", "ws://server.tear.test/x");
+        },
+      };
+      const options = (protocols: string) => ({
+        get protocols() { return read("protocols", protocols); },
+        get headers() { return read("headers", { get x() { return read("x", "1"); } }); },
+        get auth() { return read("auth", currentAuth); },
+        get origin() { return read("origin", "https://o"); },
+      });
+      for (const engine of ["node", "bun"] as const) {
+        currentAuth = "u:1";
+        const [sent, refused, overridden, lowerProto, lowerOrigin] = await opened(engine, [
+          () => connect(address as unknown as string, [options("a")]),
+          () => connect("ws://server.tear.test/x", [options("a b")]),
+          () => connect("ws://server.tear.test/x", [
+            "a",
+            {
+              origin: "https://o",
+              headers: {
+                "Sec-WebSocket-Protocol": Symbol() as unknown as string,
+                Origin: Symbol() as unknown as string,
+              },
+            },
+          ]),
+          () => connect("ws://server.tear.test/x", [
+            "a",
+            { headers: { "sec-websocket-protocol": undefined as unknown as string } },
+          ]),
+          () => connect("ws://server.tear.test/x", [
+            { origin: "https://o", headers: { origin: Symbol() as unknown as string } },
+          ]),
+        ]);
+        expect(sent).toMatchObject({
+          url: "ws://server.tear.test/x",
+          protocols: ["a"],
+          headers: { x: "1", origin: "https://o", authorization: `Basic ${Buffer.from("u:1").toString("base64")}` },
+        });
+        expect(refused).toBe("SyntaxError: An invalid or duplicated subprotocol was specified"); // once it has read them all
+        expect(overridden).toMatchObject({
+          url: "ws://server.tear.test/x",
+          protocols: ["a"],
+          headers: { origin: "https://o" },
+        });
+        if (engine === "node") {
+          expect(lowerProto).toBe('TypeError: Invalid value "undefined" for header "sec-websocket-protocol"');
+          expect(String(lowerOrigin)).toStartWith("TypeError:");
+        } else {
+          expect(lowerProto).toMatchObject({ url: "ws://server.tear.test/x", protocols: ["a"] });
+          expect(lowerOrigin).toMatchObject({ url: "ws://server.tear.test/x", headers: { origin: "https://o" } });
+        }
+        expect(log.splice(0)).toEqual(["protocols", "headers", "auth", "origin", "address", "x", "protocols", "headers", "auth", "origin", "x"]);
+      }
+    });
+
+    // Over a subprotocol, ws on Node waits for the TCP socket to close. For the rest it doesn't, nor does Bun's ws.
+    test("closes after what an error listener starts on Node if the subprotocol is why, and before it otherwise", async () => {
+      const failures: [answer: (conn: string) => Message, late: boolean][] = [
+        [(conn) => ws.accept(conn, "server", "client", "b"), true],
+        [(conn) => ws.accept(conn, "server", "client"), true],
+        [(conn) => ({ conn, from: "server", to: "client", kind: "response", status: 403, headers: {}, body: { text: "" } }), false],
+        [(conn) => ws.reset(conn, "server", "client"), false],
+      ];
+      for (const engine of ["node", "bun"] as const) {
+        const log: string[] = [];
+        const act = () => {
+          const socket = connect("ws://server.tear.test/x", ["a"]);
+          const note = (what: string) => log.push(`${what} ${socket.readyState}`);
+          socket.on("close", () => note("close"));
+          socket.on("error", () => {
+            note("error");
+            socket.send("xyz", (err?: Error) => {
+              note(`sent: ${err?.message}`);
+              socket.ping("p", undefined, () => note("pinged"));
+            });
+            setImmediate(() => note("immediate"));
+          });
+        };
+        const h = track(drive(js<null, null>({ runtime: builtins(), engine, start: () => null, act }), "client"));
+        ok(await h.open());
+        for (const [answer, late] of failures) {
+          const { conn } = ok(await h.act(null)).out[0]!;
+          ok(await h.deliver(answer(conn)));
+          const own = (state: number) => [`sent: WebSocket is not open: readyState 2 (CLOSING) ${state}`, `pinged ${state}`, `immediate ${state}`];
+          const [error, close] = [`error ${CLOSING}`, `close ${CLOSED}`];
+          expect({ engine, late, log: log.splice(0) }).toEqual({ engine, late, log: engine === "node" && late ? [error, ...own(CLOSING), close] : [error, close, ...own(CLOSED)] });
+        }
+        await h.close();
+      }
+    });
+
+    test("sends the login in place of an empty Authorization header on Node, and the empty header on Bun", async () => {
+      const login = "ws://bob:s%40c@server.tear.test/x";
+      const plain = "ws://server.tear.test/x";
+      const basic = (s: string) => `Basic ${Buffer.from(s).toString("base64")}`;
+      const cases: [url: string, options: object, node: string | undefined, bun: string | undefined][] = [
+        [login, { headers: { Authorization: "" } }, basic("bob:s@c"), ""],
+        // An array is a header, an empty one too. Bun joins it.
+        [login, { headers: { Authorization: [] } }, undefined, undefined],
+        [login, { headers: { Authorization: [""] } }, "", ""],
+        [login, { headers: { Authorization: [null] } }, "null", ""],
+        [login, { headers: { Authorization: [undefined] } }, "undefined", ""],
+        [login, { headers: { Authorization: ["a", null, "b"] } }, "a, null, b", "a, , b"],
+        [plain, { headers: { Authorization: [] }, auth: "al:p" }, undefined, undefined],
+        [login, { headers: { authorization: "" } }, basic("bob:s@c"), ""],
+        [login, { headers: { Authorization: null } }, basic("bob:s@c"), "null"],
+        [login, { headers: { Authorization: "Bearer t", authorization: "" } }, basic("bob:s@c"), ""],
+        [login, { headers: { Authorization: "", authorization: "Bearer t" } }, "Bearer t", "Bearer t"],
+        [login, { headers: { Authorization: "Bearer t" } }, "Bearer t", "Bearer t"],
+        [plain, { headers: { Authorization: "" }, auth: "al:p" }, basic("al:p"), ""],
+        [plain, { headers: { Authorization: "" } }, "", ""],
+      ];
+      for (const engine of ["node", "bun"] as const) {
+        const all = await opened(engine, cases.map(([url, options]) => () => connect(url, [options])));
+        expect(all.map((m) => (typeof m === "string" ? m : m.headers?.["authorization"]))).toEqual(cases.map(([, , node, bun]) => (engine === "bun" ? bun : node)));
+      }
+    });
+
+    test("a login that isn't UTF-8 goes out as its bytes from Bun's global, and as U+FFFD from Node's ws", async () => {
+      const cases = [
+        // in the URL, from Bun's global, from Node's ws
+        ["u:%ff", "u:\xff", "u:\ufffd"],
+        ["%ff:p", "\xff:p", "\ufffd:p"],
+        ["u:%c3%a9%80", "u:\xc3\xa9\x80", "u:\u00e9\ufffd"],
+        ["u:%ed%a0%80", "u:\xed\xa0\x80", "u:\ufffd\ufffd\ufffd"],
+        ["u:%25%zz%4", "u:%%zz%4", "u:%%zz%4"],
+      ] as const;
+      const at = (login: string) => `ws://${login}@server.tear.test/x`;
+      const hex = (all: Awaited<ReturnType<typeof opened>>) =>
+        all.map((m) => Buffer.from(String((m as Extract<Message, { kind: "ws-open" }>).headers?.["authorization"]).replace("Basic ", ""), "base64").toString("hex"));
+      expect(hex(await opened("bun", cases.map(([login]) => () => void new WebSocket(at(login)))))).toEqual(cases.map(([, bytes]) => Buffer.from(bytes, "latin1").toString("hex")));
+      expect(hex(await opened("bun", cases.map(([login]) => () => connect(at(login), []))))).toEqual(cases.map(([login]) => Buffer.from(login).toString("hex")));
+      expect(hex(await opened("node", cases.map(([login]) => () => connect(at(login), []))))).toEqual(cases.map(([, , text]) => Buffer.from(text).toString("hex")));
+    });
+
+    test("sends the URL's login percent-decoded on Node, and as the URL has it on Bun", async () => {
+      const logins = [
+        // in the URL, decoded, as the URL has it
+        ["bob:secret", "bob:secret", "bob:secret"],
+        ["bob:s%40c", "bob:s@c", "bob:s%40c"],
+        ["b%3Aob:s%25c%20d", "b:ob:s%c d", "b%3Aob:s%25c%20d"],
+        ["bob:caf\u00e9", "bob:caf\u00e9", "bob:caf%C3%A9"],
+        ["bob%20x", "bob x:", "bob%20x:"],
+        [":s%40c", ":s@c", ":s%40c"],
+      ] as const;
+      const at = (login: string) => `ws://${login}@server.tear.test/x`;
+      const authorization = (all: Awaited<ReturnType<typeof opened>>) =>
+        all.map((m) => {
+          const value = typeof m === "string" ? m : m.headers?.["authorization"];
+          return typeof value === "string" && value.startsWith("Basic ") ? Buffer.from(value.slice(6), "base64").toString() : value;
+        });
+      for (const engine of ["node", "bun"] as const) {
+        const want = logins.map(([, decoded, raw]) => (engine === "bun" ? raw : decoded));
+        expect(authorization(await opened(engine, logins.map(([login]) => () => connect(at(login), []))))).toEqual(want);
+        // It wins over `auth`, which goes out as it is, and loses to the app's header.
+        expect(authorization(await opened(engine, logins.map(([login]) => () => connect(at(login), [{ auth: "al:p%40" }]))))).toEqual(want);
+        expect(
+          authorization(
+            await opened(engine, [
+              () => connect("ws://server.tear.test/x", [{ auth: "al:p%40" }]),
+              () => connect(at("bob:s%40c"), [{ headers: { Authorization: "Bearer t" } }]),
+            ]),
+          ),
+        ).toEqual(["al:p%40", "Bearer t"]);
+        // Bun's global decodes it, unlike Bun's ws. Node's leaves it out.
+        expect(authorization(await opened(engine, logins.map(([login]) => () => void new WebSocket(at(login)))))).toEqual(
+          logins.map(([, decoded]) => (engine === "bun" ? decoded : undefined)),
+        );
+      }
+    });
+  });
+
+  test("ws's protocol is the one the server chose, on both sides, and empty until then", async () => {
+    let socket: WsSocket | null = null;
+    const c = track(
+      drive(
+        js<null, { protocols: string[] }>({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => (socket = new WsSocket("ws://server.tear.test/x", a)).protocol,
+          observe: () => socket?.protocol,
+        }),
+        "client",
+      ),
+    );
+    ok(await c.open());
+    const seen: string[] = [];
+    const s = track(
+      drive(
+        js<null, null>({
+          runtime: builtins(),
+          start: () => {
+            new WsServer({ port: 80, handleProtocols: (offered) => [...offered].at(-1)! }).on("connection", (peer: WsSocket) => seen.push(peer.protocol));
+            return null;
+          },
+          act: () => null,
+        }),
+        "server",
+      ),
+    );
+    ok(await s.open());
+    for (const [protocols, chosen] of [[["a", "b"], "b"], [[], ""]] as const) {
+      const { out, result } = ok(await c.act({ protocols }));
+      expect(result).toBe("");
+      const accept = ok(await s.deliver(out[0] as Message)).out[0] as Message;
+      expect(accept).toMatchObject({ kind: "ws-accept", protocol: chosen || null });
+      ok(await c.deliver(accept));
+      expect(ok(await c.settle()).result).toBe(chosen);
+      expect(seen.pop()).toBe(chosen);
+    }
+  });
+
+  // As ws 8.23.4 and Bun's own ws do.
+  test("a WebSocketServer answers with what handleProtocols returns, and with the first subprotocol only without one", async () => {
+    let calls = 0;
+    const returns = (value: unknown) => () => (calls++, value as string);
+    const cases: [handler: (() => string) | undefined, answer: string | null][] = [
+      [undefined, "a"],
+      [returns("b"), "b"],
+      [returns("c"), "c"], // not offered: the client refuses it
+      [returns(" a\t"), " a\t"], // as it is: the client's parser drops the spaces
+      [returns(undefined), null],
+      [returns(null), null],
+      [returns(false), null],
+      [returns(""), null],
+    ];
+    const chosen: string[] = [];
+    const start = () => {
+      for (const [i, [handleProtocols]] of cases.entries()) {
+        new WsServer({ path: `/${i}`, ...(handleProtocols && { handleProtocols }) }).on("connection", (peer: WsSocket) => chosen.push(peer.protocol));
+      }
+      return null;
+    };
+    const h = track(drive(js<null, null>({ runtime: builtins(), start, act: () => null }), "server"));
+    ok(await h.open());
+    for (const [i, [handler, answer]] of cases.entries()) {
+      for (const [offered, want] of [[["a", "b"], answer], [[], null]] as const) {
+        const before = calls;
+        const { out } = ok(await h.deliver(ws.open(`c/${i}-${offered.length}`, "c", "server", `ws://server.tear.test/${i}`, [...offered])));
+        expect(out).toMatchObject([{ kind: "ws-accept", protocol: want }]);
+        expect(chosen.splice(0)).toEqual([want ?? ""]);
+        expect(calls - before).toBe(handler !== undefined && offered.length > 0 ? 1 : 0);
+      }
+    }
+  });
+
   test("terminate() is on Bun's global WebSocket only, and closes it with 1006 after the call returns", async () => {
     for (const engine of ["node", "bun"] as const) {
       for (const state of ["connecting", "open"] as const) {
@@ -457,6 +1404,264 @@ describe("the client WebSocket", () => {
   });
 });
 
+/** Bun's global `WebSocket`, whose `ping()` and `pong()` take any value. */
+type BunSocket = WebSocket & Record<"ping" | "pong", (...data: unknown[]) => unknown>;
+
+describe("ping() and pong() on Bun's global WebSocket", () => {
+  /** A real Bun server that logs the binary and control frames it gets, and pings the client with each text. */
+  function realServer(frames: string[][]) {
+    const log = (kind: string) => (_ws: unknown, data: Buffer) => void frames.push([kind, data.toString("base64")]);
+    return Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+      websocket: { message: (ws, data) => void (typeof data === "string" ? ws.ping(data) : log("ws-message")(ws, data)), ping: log("ws-ping"), pong: log("ws-pong") },
+    });
+  }
+
+  /** Waits for `socket`'s next event of this type. */
+  const next = (socket: WebSocket, type: string) => new Promise((done) => socket.addEventListener(type, done, { once: true }));
+
+  /** A `js()` node on Bun whose acts run what they're given. */
+  function runner() {
+    let run: () => unknown = () => null;
+    const h = track(drive(js<null, null>({ engine: "bun", runtime: builtins(), start: () => null, act: () => run() }), "client"));
+    return { h, act: async (call: () => unknown) => ((run = call), ok(await h.act(null))) };
+  }
+
+  for (const kind of ["a plain socket", "a subclass's"] as const) {
+    test(`send what they do on real Bun, in every state (${kind})`, async () => {
+      const make = (url: string) => new (kind === "a plain socket" ? WebSocket : class Sub extends WebSocket {})(url) as BunSocket;
+      /** What send() refuses too. */
+      const refused = (): unknown[][] => {
+        const rab = new ArrayBuffer(2, { maxByteLength: 4 });
+        new Uint8Array(rab).set([0x61, 0x62]);
+        const shrunkRab = new ArrayBuffer(4, { maxByteLength: 4 });
+        const shrunkDv = new DataView(shrunkRab, 2, 2);
+        shrunkRab.resize(1);
+        return [
+          [new SharedArrayBuffer(2)], [new Uint8Array(new SharedArrayBuffer(2))],
+          [rab], [new Uint8Array(rab)], [new Uint8Array(rab, 0, 1)], [new DataView(rab)], [shrunkDv], [Bun.file(import.meta.path)],
+        ];
+      };
+      const payloads = (): unknown[][] => {
+        const overridden = Uint8Array.of(0x61, 0x62);
+        Object.defineProperty(overridden, "byteLength", { value: 1 });
+        Object.defineProperty(overridden, "buffer", {
+          get() {
+            throw new Error("overridden buffer");
+          },
+        });
+        return [
+          [], [undefined], [null], [""], ["h\u00e9"], ["\ud800"], [0], [false], [5n], [{}], [[1, 2]], [new String("s")], [Symbol("s")], ["data", "more"],
+          [{ toString: () => "own" }],
+          [{ toString: () => { throw new RangeError("the app's own"); } }],
+          [new Uint8Array([9, 1, 255, 9]).subarray(1, 3)], [new DataView(new ArrayBuffer(2))], [new Uint8Array([1, 2]).buffer], [foreignBuffer], [new Uint8Array(0)], [overridden],
+          ...refused(), ...detached.map((data) => [data]),
+          [new Blob(["a", new Uint8Array([0, 255])])], [new Blob([])], [new File(["f"], "f")],
+          ["x".repeat(125)], ["x".repeat(126)], ["\u00e9".repeat(63)], [new Uint8Array(126)], [new Blob(["x".repeat(126)])],
+        ];
+      };
+      /** What each call returns or throws. */
+      const calls = (socket: BunSocket) =>
+        (["ping", "pong", "send"] as const).flatMap((name) =>
+          (name === "send" ? [...refused(), ...detached.map((data) => [data])] : payloads()).map((data) => {
+            try {
+              return String((socket[name] as BunSocket["ping"])(...data));
+            } catch (err) {
+              const { name: type, code, message } = err as Error & { code?: unknown };
+              // tear words these two its own way.
+              return [type, code, ...(type === "InvalidStateError" || message.startsWith("Cannot convert") ? [] : [message])].join(" ");
+            }
+          }),
+        );
+
+      const realFrames: string[][] = [];
+      const server = realServer(realFrames);
+      const real: string[][] = [];
+      try {
+        const socket = make(`ws://127.0.0.1:${server.port}/`);
+        real.push(calls(socket));
+        await next(socket, "open");
+        real.push(calls(socket));
+        const answered = next(socket, "ping");
+        socket.send("done");
+        await answered;
+        socket.close();
+        real.push(calls(socket));
+        await next(socket, "close");
+        real.push(calls(socket));
+      } finally {
+        server.stop(true);
+      }
+
+      const { h, act } = runner();
+      ok(await h.open());
+      let socket: BunSocket;
+      const results: unknown[] = [(await act(() => calls((socket = make("ws://server.tear.test/"))))).result];
+      ok(await h.deliver(ws.accept("client/0", "server", "client")));
+      const { result, out } = await act(() => calls(socket));
+      const closing = await act(() => (socket.close(), calls(socket)));
+      results.push(result, closing.result);
+      ok(await h.deliver(ws.close("client/0", "server", "client", 1005)));
+      const closed = await act(() => calls(socket));
+      results.push(closed.result);
+
+      expect(results).toEqual(real);
+      expect(closing.out.map((m) => m.kind)).toEqual(["ws-close"]);
+      expect(closed.out).toEqual([]);
+      const frames = out.map((m) => [m.kind, ((m as { body?: { bytes: string } }).body ?? { bytes: "" }).bytes]);
+      expect(frames).toEqual(realFrames.filter(([, data]) => data !== Buffer.from("done").toString("base64")));
+      expect(frames).toHaveLength(2 * 30 + 6); // the other 14 of the 44 pings and pongs throw, and 8 of the 14 sends
+      expect(new Set(real[1])).toEqual(
+        new Set([
+          "undefined",
+          "TypeError ",
+          "RangeError  the app's own",
+          "RangeError  The data size must not be greater than 125 bytes. Received 126 bytes.",
+          ...["ping", "pong", "send"].flatMap((name) => [
+            `TypeError ERR_INVALID_ARG_TYPE Argument 1 ('data') to WebSocket.${name} must be an instance of ArrayBuffer`,
+            `TypeError ERR_INVALID_ARG_TYPE Argument 1 ('data') to WebSocket.${name} must be an instance of ArrayBufferView`,
+            `Error  ${name} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`,
+          ]),
+        ]),
+      );
+    });
+  }
+
+  test("go out in the order of the calls, and a ping's or pong's data is of the socket's binaryType", async () => {
+    const types = ["nodebuffer", "arraybuffer", "blob"] as const;
+    const log: unknown[] = [];
+    const watch = (socket: BunSocket) => {
+      for (const type of ["ping", "pong"] as const) {
+        socket.addEventListener(type, async (ev) => {
+          const { data } = ev as unknown as MessageEvent;
+          log.push([type, socket.binaryType, (data as object).constructor.name, await new Response(data).text()]);
+        });
+      }
+      return socket;
+    };
+    const server = realServer([]);
+    try {
+      const socket = watch(new WebSocket(`ws://127.0.0.1:${server.port}/`) as BunSocket);
+      await next(socket, "open");
+      for (const type of types) {
+        socket.binaryType = type as WebSocket["binaryType"];
+        const answers = [next(socket, "pong"), next(socket, "ping")];
+        socket.ping("mine");
+        await answers[0];
+        socket.send("theirs");
+        await answers[1];
+      }
+      // A Blob is read on its own time.
+      while (log.length < 6) await new Promise((done) => setTimeout(done, 1));
+      socket.close();
+    } finally {
+      server.stop(true);
+    }
+    const real = log.splice(0);
+
+    const { h, act } = runner();
+    ok(await h.open());
+    let socket: BunSocket;
+    await act(() => void (socket = watch(new WebSocket("ws://server.tear.test/") as BunSocket)));
+    ok(await h.deliver(ws.accept("client/0", "server", "client")));
+    for (const type of types) {
+      const { out } = await act(() => {
+        socket.binaryType = type as WebSocket["binaryType"];
+        socket.send("before");
+        socket.ping("mine");
+        socket.pong(new Uint8Array([1]));
+        socket.send("after");
+      });
+      const mine = { bytes: Buffer.from("mine").toString("base64") };
+      expect(json(out)).toEqual([
+        ws.text("client/0", "client", "server", "before"),
+        ws.ping("client/0", "client", "server", mine),
+        ws.pong("client/0", "client", "server", { bytes: "AQ==" }),
+        ws.text("client/0", "client", "server", "after"),
+      ]);
+      ok(await h.deliver(ws.pong("client/0", "server", "client", mine)));
+      ok(await h.deliver(ws.ping("client/0", "server", "client", { bytes: Buffer.from("theirs").toString("base64") })));
+    }
+    expect(log).toEqual(real);
+    expect(log).toEqual(
+      types.flatMap((type) => {
+        const name = { nodebuffer: "Buffer", arraybuffer: "ArrayBuffer", blob: "Blob" }[type];
+        return [["pong", type, name, "mine"], ["ping", type, name, "theirs"]];
+      }),
+    );
+  });
+
+  test("Node's global keeps Buffer on control events and ServerWebSocket still accepts resizable buffers", async () => {
+    const nodeLog: string[] = [];
+    const nodeClient = track(
+      drive(
+        js<null, null>({
+          engine: "node",
+          runtime: builtins(),
+          start: () => null,
+          act: () => {
+            const socket = new WebSocket("ws://server.tear.test/");
+            for (const type of ["ping", "pong"] as const) {
+              socket.addEventListener(type, (ev) => {
+                const { data } = ev as unknown as MessageEvent;
+                nodeLog.push(`${type}:${Buffer.isBuffer(data)}:${Buffer.isBuffer(data) ? data.toString("utf8") : String(data)}`);
+              });
+            }
+            return socket.binaryType;
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await nodeClient.open());
+    const opened = ok(await nodeClient.act(null));
+    expect(opened.result).toBe("blob");
+    ok(await nodeClient.deliver(ws.accept("client/0", "server", "client")));
+    ok(await nodeClient.deliver(ws.ping("client/0", "server", "client", { bytes: Buffer.from("hi").toString("base64") })));
+    ok(await nodeClient.deliver(ws.pong("client/0", "server", "client", { bytes: Buffer.from("ok").toString("base64") })));
+    expect(nodeLog).toEqual(["ping:true:hi", "pong:true:ok"]);
+
+    let serverWs: { ping(data?: unknown): number } | undefined;
+    const srv = track(
+      drive(
+        js<null, null>({
+          engine: "bun",
+          runtime: builtins(),
+          start: () => {
+            Bun.serve({
+              port: 3000,
+              fetch: (req, s) => (s.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+              websocket: {
+                open(s) {
+                  serverWs = s as unknown as { ping(data?: unknown): number };
+                },
+                message() {},
+              },
+            });
+            return null;
+          },
+          act: () => {
+            const rab = new ArrayBuffer(2, { maxByteLength: 4 });
+            new Uint8Array(rab).set([0x61, 0x62]);
+            return [serverWs!.ping(rab), serverWs!.ping(new Uint8Array(rab))];
+          },
+        }),
+        "server",
+      ),
+    );
+    ok(await srv.open());
+    ok(await srv.deliver(ws.open("c/0", "client", "server", "http://server.tear.test:3000/")));
+    const res = ok(await srv.act(null));
+    expect(res.result).toEqual([2, 2]);
+    expect(res.out.map((m) => [m.kind, (m as { body?: { bytes: string } }).body?.bytes])).toEqual([
+      ["ws-ping", "YWI="],
+      ["ws-ping", "YWI="],
+    ]);
+  });
+});
+
 describe("Bun.serve's websocket handlers", () => {
   function server(opts: { refuse?: boolean } = {}) {
     const log: unknown[] = [];
@@ -470,6 +1675,8 @@ describe("Bun.serve's websocket handlers", () => {
               fetch(req, server) {
                 const url = new URL(req.url);
                 if (opts.refuse) return new Response("no", { status: 403 });
+                const token = req.headers.get("authorization");
+                if (token !== null) log.push(["token", token, req.headers.get("upgrade"), req.headers.get("host")]);
                 if (url.pathname === "/room" && server.upgrade(req, { data: { user: url.searchParams.get("user") ?? "anon" } })) return undefined;
                 return new Response("not a socket", { status: 400 });
               },
@@ -513,6 +1720,20 @@ describe("Bun.serve's websocket handlers", () => {
     expect(ok(await h.act({ kind: "log" })).result).toEqual([["open", "ann", 1]]);
   });
 
+  test("the upgrade request has the handshake's own headers", async () => {
+    const h = server();
+    ok(await h.open());
+    const open = ws.open("client/0", "client", "server", "ws://server.tear.test/room?user=ann");
+    ok(await h.deliver({ ...open, headers: { authorization: "Bearer t" } } as Message));
+    ok(await h.deliver({ ...open, conn: "client/1", headers: { authorization: "Bearer u", Host: "custom.host", Upgrade: "other" } } as Message));
+    expect(ok(await h.act({ kind: "log" })).result).toEqual([
+      ["token", "Bearer t", "websocket", "server.tear.test"],
+      ["open", "ann", 1],
+      ["token", "Bearer u", "websocket", "custom.host"],
+      ["open", "ann", 1],
+    ]);
+  });
+
   test("frames reach the message handler; publish skips the sender; server.publish reaches everyone", async () => {
     const h = server();
     ok(await h.open());
@@ -552,6 +1773,54 @@ describe("Bun.serve's websocket handlers", () => {
     ]);
   });
 
+  test("half a character goes out as U+FFFD in a frame, a publish and a close reason, and bytes as they are, as on real Bun", async () => {
+    const serve = (port: number) => {
+      const all: { close(code: number, reason: string): void }[] = [];
+      const srv = Bun.serve({
+        port,
+        fetch: (req, s) => (s.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+        websocket: {
+          open(s) {
+            s.subscribe("room");
+            all.push(s);
+          },
+          message(s) {
+            const sizes = HALVES.flatMap((data) => (srv.publish("room", data), [s.send(data), s.publish("room", data)]));
+            s.send(sizes.join());
+            for (const one of all) one.close(4000, "bye 👋".slice(0, 5));
+          },
+        },
+      });
+      return srv;
+    };
+    const real: Record<string, unknown[]> = { a: [], b: [] };
+    const srv = serve(0);
+    try {
+      const sockets = Object.values(real).map((log) => {
+        const socket = new WebSocket(`ws://127.0.0.1:${srv.port}/`);
+        socket.onmessage = ({ data }) => log.push(typeof data === "string" ? data : [...(data as Buffer)]);
+        const closed = new Promise<void>((done) => (socket.onclose = (e) => done(void log.push([e.code, e.reason]))));
+        return { socket, closed, opened: once(socket, "open") };
+      });
+      await Promise.all(sockets.map((s) => s.opened));
+      sockets[0]!.socket.send("go");
+      await Promise.all(sockets.map((s) => s.closed));
+    } finally {
+      srv.stop(true);
+    }
+
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => (serve(3000), null), act: () => null }), "server"));
+    ok(await h.open());
+    for (const peer of ["a", "b"]) ok(await h.deliver(ws.open(`${peer}/0`, peer, "server", "ws://server.tear.test/")));
+    const { out } = ok(await h.deliver(ws.text("a/0", "a", "server", "go")));
+    for (const peer of ["a", "b"]) expect(out.filter((m) => m.to === peer).map(carried)).toEqual(real[peer]!);
+    for (const log of Object.values(real)) {
+      expect(log).toContain("hi \ufffd");
+      expect(log).toContainEqual([0xed, 0xa0, 0xbd]);
+      expect(log.at(-1)).toEqual([4000, "bye \ufffd"]);
+    }
+  });
+
   test("a reset (a cut) closes the socket with 1006", async () => {
     const h = server();
     ok(await h.open());
@@ -560,11 +1829,60 @@ describe("Bun.serve's websocket handlers", () => {
     expect((ok(await h.act({ kind: "log" })).result as unknown[]).at(-1)).toEqual(["close", "ann", 1006, ""]);
   });
 
-  test("a fetch handler that answers instead of upgrading refuses the connection with a reset", async () => {
+  test("a fetch handler that answers instead of upgrading refuses the connection with its response", async () => {
     const h = server({ refuse: true });
     ok(await h.open());
     const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
-    expect(json(r.out)).toEqual([{ conn: "a/0", from: "server", to: "a", kind: "reset", reason: "server refused the upgrade (403)" }]);
+    expect(json(r.out)).toEqual([{ conn: "a/0", from: "server", to: "a", kind: "response", status: 403, headers: {}, body: { text: "no" } }]);
+  });
+
+  // Each status is what the real server answers.
+  for (const [what, serve, status] of [
+    ["a handler that throws", () => Bun.serve({ websocket: { message() {} }, fetch: () => { throw new Error("boom"); } }), 500],
+    ["an error handler", () => Bun.serve({ websocket: { message() {} }, fetch: () => { throw new Error("boom"); }, error: () => new Response("x", { status: 418 }) }), 418],
+    ["Bun.serve without websocket handlers", () => Bun.serve({ fetch: () => new Response("no", { status: 404 }) }), 404],
+    ["upgrade() without websocket handlers", () => Bun.serve({ fetch: (req, s) => (s.upgrade(req, {} as never), new Response("x")) }), 500],
+    ["a node:http server with no upgrade listener", () => http.createServer((_q, res) => void res.writeHead(401).end()).listen(8080), 401],
+    ["a WebSocketServer on another path", () => new WsServer({ port: 8080, path: "/other" }), 400],
+  ] as const) {
+    test(`${what} refuses the connection with a ${status}`, async () => {
+      const h = track(drive(js<null, null>({ runtime: builtins(), start: () => (serve(), null) }), "server"));
+      ok(await h.open());
+      const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
+      expect(r.out).toMatchObject([{ conn: "a/0", to: "a", kind: "response", status }]);
+    });
+  }
+
+  // What Bun 1.4.4 sends: the route's cookies once, and none on the 500 it answers by itself.
+  const set = "a=1; Path=/; SameSite=Lax";
+  const throws = () => { throw new Error("boom"); };
+  for (const [what, answer, error, status, cookies] of [
+    ["answers", () => new Response("no", { status: 401 }), undefined, 401, [set]],
+    ["answers with a cookie of its own", () => new Response("no", { status: 401, headers: { "set-cookie": "own=1" } }), undefined, 401, ["own=1", set]],
+    ["throws, with an error handler", throws, () => new Response("x", { status: 418 }), 418, [set]],
+    ["throws, with an error handler that sets one", throws, () => new Response("x", { status: 418, headers: { "set-cookie": "own=1" } }), 418, ["own=1", set]],
+    ["throws, with no error handler", throws, undefined, 500, []],
+    ["throws, with an error handler that throws", throws, throws, 500, []],
+  ] as const) {
+    test(`a route that sets a cookie and ${what} refuses the connection with ${cookies.length} set-cookie`, async () => {
+      const serve = () => {
+        const route = (req: Bun.BunRequest) => (req.cookies.set("a", "1"), answer());
+        Bun.serve({ websocket: { message() {} }, routes: { "/room": route }, error });
+        return null;
+      };
+      const h = track(drive(js<null, null>({ runtime: builtins(), start: serve }), "server"));
+      ok(await h.open());
+      const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
+      expect(r.out).toMatchObject([{ kind: "response", status }]);
+      expect([(r.out[0] as { headers: Record<string, unknown> }).headers["set-cookie"] ?? []].flat()).toEqual([...cookies]);
+    });
+  }
+
+  test("a node with nothing serving refuses the connection as a closed port does", async () => {
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null }), "server"));
+    ok(await h.open());
+    const r = ok(await h.deliver(ws.open("a/0", "a", "server", "ws://server.tear.test/room")));
+    expect(r.out).toMatchObject([{ conn: "a/0", to: "a", kind: "reset", refused: true }]);
   });
 
   test("Bun.serve ping/pong handlers get data, and ping()/pong() send frames", async () => {
@@ -656,6 +1974,124 @@ describe("Bun.serve's websocket handlers", () => {
       ...Array(4).fill("Error: ping expects a string, Blob, or BufferSource"),
       ...Array(4).fill("Error: pong expects a string, Blob, or BufferSource"),
     ]);
+  });
+
+  // What Bun 1.4.4, 1.4.5 and 1.5.0 do over a real connection.
+  test("Bun.serve's sockets send the bytes of a Blob, or another realm's or a detached buffer, in the order of the calls, or throw for what a call doesn't take, as Bun does", async () => {
+    type Send = "ping" | "pong" | "send" | "sendText" | "sendBinary";
+    type Socket = Record<Send, (data: unknown) => number> & Record<"publish" | "publishText" | "publishBinary", (topic: string, data: unknown) => number> & { close(): void };
+    let sock: Socket | null = null;
+    let server: { publish(topic: string, data: unknown): number } | null = null;
+    let next: () => unknown = () => null;
+    const h = track(
+      drive(
+        js<null, unknown>({
+          runtime: builtins(),
+          start: () => {
+            server = Bun.serve({
+              port: 3003,
+              fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+              websocket: {
+                open(ws) {
+                  ws.subscribe("room");
+                  sock ??= ws as unknown as Socket;
+                },
+                message() {},
+              },
+            }) as unknown as typeof server;
+            return null;
+          },
+          act: () => next(),
+        }),
+        "server",
+      ),
+    );
+    ok(await h.open());
+    for (const conn of ["a/0", "b/0"]) ok(await h.deliver(ws.open(conn, conn[0]!, "server", "ws://server.tear.test/ws")));
+    /** What a call returns or throws, and the frames it sends. */
+    const attempt = async (call: () => unknown): Promise<unknown[]> => {
+      next = () => {
+        try {
+          return call();
+        } catch (err) {
+          return String(err);
+        }
+      };
+      const r = ok(await h.act({}));
+      const frames = json(r.out) as { conn: string; kind: string; body: { text: string } | { bytes: string } }[];
+      return [r.result, ...frames.map((m) => [m.conn, m.kind, "text" in m.body ? m.body.text : Buffer.from(m.body.bytes, "base64").toString("latin1")])];
+    };
+
+    const parts = () => new Blob(["a", new Uint8Array([0, 255]), new Blob(["b"])]);
+    const file = Bun.file(import.meta.path);
+    for (const name of ["ping", "pong"] as const) {
+      const kind = `ws-${name}`;
+      expect(await attempt(() => sock![name](parts()))).toEqual([4, ["a/0", kind, "a\0\xffb"]]);
+      expect(await attempt(() => sock![name](new File(["hello"], "f").slice(1, 3)))).toEqual([2, ["a/0", kind, "el"]]);
+      expect(await attempt(() => sock![name](new Blob([])))).toEqual([0, ["a/0", kind, ""]]);
+      expect(await attempt(() => sock![name](new Blob(["x".repeat(125)])))).toEqual([125, ["a/0", kind, "x".repeat(125)]]);
+      for (const data of ["é".repeat(63), new Uint8Array(126), new ArrayBuffer(126), new Blob(["x".repeat(126)])]) {
+        expect(await attempt(() => sock![name](data))).toEqual(["RangeError: The data size must not be greater than 125 bytes. Received 126 bytes."]);
+      }
+    }
+    for (const name of ["send", "sendBinary"] as const) expect(await attempt(() => sock![name](parts()))).toEqual([4, ["a/0", "ws-message", "a\0\xffb"]]);
+    for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("room", parts()))).toEqual([4, ["b/0", "ws-message", "a\0\xffb"]]);
+    expect((await attempt(() => server!.publish("room", parts()))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", "a\0\xffb"]));
+    for (const data of [foreignBuffer, foreignShared]) {
+      expect(await attempt(() => sock!.ping(data))).toEqual([2, ["a/0", "ws-ping", "ab"]]);
+      expect(await attempt(() => sock!.send(data))).toEqual([2, ["a/0", "ws-message", "ab"]]);
+    }
+    for (const data of detached) {
+      for (const name of ["ping", "pong"] as const) expect(await attempt(() => sock![name](data))).toEqual([0, ["a/0", `ws-${name}`, ""]]);
+      for (const name of ["send", "sendBinary"] as const) expect((await attempt(() => sock![name](data))).slice(1)).toEqual([["a/0", "ws-message", ""]]);
+      for (const name of ["publish", "publishBinary"] as const) expect((await attempt(() => sock![name]("room", data))).slice(1)).toEqual([["b/0", "ws-message", ""]]);
+      expect((await attempt(() => server!.publish("room", data))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", ""]));
+    }
+    expect(await attempt(() => [sock!.ping(new Blob(["1"])), sock!.sendBinary(Buffer.from("2")), sock!.pong(new Blob(["3"]))])).toEqual([
+      [1, 1, 1],
+      ["a/0", "ws-ping", "1"],
+      ["a/0", "ws-message", "2"],
+      ["a/0", "ws-pong", "3"],
+    ]);
+
+    // Bun can't read a file at once, whatever its size, or whether it exists.
+    const refused = (name: string) => [`Error: ${name} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`];
+    for (const blob of [file, file.slice(0, 1), new Blob([file]), Bun.file("/no/such/file")]) expect(await attempt(() => sock!.ping(blob))).toEqual(refused("ping"));
+    for (const name of ["pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](file))).toEqual(refused(name));
+    for (const name of ["publish", "publishBinary"] as const) expect(await attempt(() => sock![name]("nobody", file))).toEqual(refused(name));
+
+    // The type of the data is checked even if nobody hears it.
+    const symbol = "TypeError: Cannot convert a symbol to a string";
+    const mistyped = [
+      ["send", null, "Error: send requires a non-empty message"],
+      ["send", Symbol("s"), symbol],
+      ["sendText", 5, "Error: sendText expects a string"],
+      ["sendText", new Uint8Array(1), "Error: sendText expects a string"],
+      ["sendBinary", "hi", "Error: sendBinary expects a Blob or BufferSource"],
+      ["sendBinary", null, "Error: sendBinary expects a Blob or BufferSource"],
+    ] as const;
+    for (const [name, data, error] of mistyped) expect(await attempt(() => sock![name](data))).toEqual([error]);
+    const mispublished = [
+      ["publish", undefined, "Error: publish requires a non-empty message"],
+      ["publish", Symbol("s"), symbol],
+      ["publishText", 5, "Error: publishText expects a string"],
+      ["publishText", file, "Error: publishText expects a string"],
+      ["publishBinary", "hi", "Error: publishBinary expects a Blob or BufferSource"],
+    ] as const;
+    const publishes = async () => {
+      for (const topic of ["room", "nobody"]) for (const [name, data, error] of mispublished) expect(await attempt(() => sock![name](topic, data))).toEqual([error]);
+    };
+    await publishes();
+    expect((await attempt(() => server!.publish("room", null))).slice(1)).toEqual(["a/0", "b/0"].map((conn) => [conn, "ws-message", "null"]));
+
+    next = () => sock!.close();
+    ok(await h.act({}));
+    // A closed socket's sends don't look at the data, and its publishes do.
+    for (const [name, data] of [...mistyped, ["sendBinary", Symbol("s")] as const]) expect(await attempt(() => sock![name](data))).toEqual([0]);
+    await publishes();
+    for (const data of [parts(), file, new Blob(["x".repeat(126)]), ...detached]) {
+      for (const name of ["ping", "pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](data))).toEqual([0]);
+    }
   });
 });
 
@@ -759,6 +2195,48 @@ describe("the ws package, shimmed", () => {
     await h.close();
     open = [];
     expect(mod.WebSocketServer.name).not.toBe("WsServer");
+  });
+
+  test("an app's subclass of Bun's own ws WebSocket is its own class, and a proxied class or socket still works, in a node and out", async () => {
+    const mod = await import("ws");
+    const { get, set } = Object.getOwnPropertyDescriptor(mod.WebSocket.prototype, "binaryType")!;
+    expect([get!.name, set!.name]).toEqual(["get binaryType", "set binaryType"]);
+    const inBand: unknown[] = [];
+    const act = () => void logWsSubclass(mod.WebSocket, "ws://server.tear.test/", inBand);
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => null, act }), "client"));
+    ok(await h.open());
+    for (const { conn } of ok(await h.act(null)).out) {
+      const [sent] = ok(await h.deliver(ws.accept(conn, "server", "client"))).out as [Extract<Message, { kind: "ws-message" }>];
+      const [closing] = ok(await h.deliver({ ...sent, from: "server", to: "client" })).out as [Extract<Message, { kind: "ws-close" }>];
+      ok(await h.deliver({ ...closing, from: "server", to: "client" }));
+    }
+    expect(inBand).toEqual(WS_SUBCLASS_LOG);
+    await h.close();
+
+    // Real sockets, an accepted one and those of the default import too, have the prototype an app spies on.
+    const server: any = new mod.WebSocketServer({ port: 0, host: "127.0.0.1" });
+    server.on("connection", (s: WsSocket) => s.on("message", (data: Buffer) => s.send(String(data))));
+    await once(server, "listening");
+    const send = spyOn(mod.WebSocket.prototype, "send");
+    const real: unknown[] = [];
+    const url = `ws://127.0.0.1:${server.address().port}/`;
+    await Promise.all(logWsSubclass(mod.WebSocket, url, real).map((s) => once(s, "close")));
+    expect(real).toEqual(WS_SUBCLASS_LOG);
+    expect(send).toHaveBeenCalledTimes(6);
+    const Default = mod.default as any;
+    for (const Class of [Default, class extends Default {}] as any[]) {
+      const s = new Class(url);
+      await once(s, "open");
+      s.send("x");
+      expect(send.mock.contexts.includes(s)).toBe(true);
+      const proxied: any = new Proxy(s, { get: (t, key, self) => (key in t ? Reflect.get(t, key, self) : () => "unknown") });
+      proxied.binaryType = "arraybuffer";
+      expect([proxied.readyState, proxied.binaryType, proxied.protocol]).toEqual([OPEN, "arraybuffer", ""]);
+      s.terminate();
+    }
+    expect(Default.prototype === mod.WebSocket.prototype).toBe(true);
+    send.mockRestore();
+    server.close();
   });
 
   describe("the app's own connection checks don't run here, so they're refused, not skipped", () => {
@@ -924,25 +2402,28 @@ describe("the ws package, shimmed", () => {
     ]);
   });
 
-  test("the WebSocket global has no public ping or pong methods", async () => {
-    const h = track(
-      drive(
-        js<null, unknown>({
-          runtime: builtins(),
-          start: () => null,
-          act: () => {
-            const ws = new WebSocket("ws://server.tear.test/live") as unknown as Record<string, unknown>;
-            return [typeof ws["ping"], typeof ws["pong"]];
-          },
-        }),
-        "client",
-      ),
-    );
-    ok(await h.open());
-    const act = ok(await h.act({}));
-    expect(json(act.out)).toMatchObject([{ kind: "ws-open", url: "ws://server.tear.test/live" }]);
-    expect(act.result).toEqual(["undefined", "undefined"]);
-  });
+  for (const [engine, type] of [["bun", "function"], ["node", "undefined"]] as const) {
+    test(`the WebSocket global has ${engine === "bun" ? "" : "no "}public ping and pong methods on ${engine}`, async () => {
+      const h = track(
+        drive(
+          js<null, unknown>({
+            engine,
+            runtime: builtins(),
+            start: () => null,
+            act: () => {
+              const ws = new WebSocket("ws://server.tear.test/live") as unknown as Record<string, unknown>;
+              return [typeof ws["ping"], typeof ws["pong"]];
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      const act = ok(await h.act({}));
+      expect(json(act.out)).toMatchObject([{ kind: "ws-open", url: "ws://server.tear.test/live" }]);
+      expect(act.result).toEqual([type, type]);
+    });
+  }
 
   test("the ws client sends control frames and emits ping/pong events", async () => {
     const log: unknown[] = [];
@@ -1211,14 +2692,21 @@ describe("the ws package, shimmed", () => {
       for (const data of [{ a: 1 }, true, new Map(), () => 1]) {
         for (const opts of [undefined, { binary: false }]) expect(await send(data, opts)).toEqual(["TypeError", "ERR_INVALID_ARG_TYPE"]);
       }
-      // ws can send a Blob. The shim can't, and says so.
-      expect(await send(new Blob(["x"]))).toEqual(["TypeError", null]);
+      expect(await send(new Blob(["x"]))).toEqual(bytes("x"));
+      expect(await send(new File([], "f"))).toEqual(bytes(""));
+      for (const binary of [false, undefined]) expect(await send(new Blob(["é"]), { binary })).toEqual([{ text: "é" }]);
+      expect(await ping(new Blob(["x".repeat(125)]))).toEqual(bytes("x".repeat(125)));
+      // On Bun, a file's Blob is refused, unless it's too long anyway.
+      expect(await send(Bun.file(import.meta.path))).toEqual(["Error", null]);
+      expect(await ping(Bun.file(import.meta.path).slice(0, 1))).toEqual(["Error", null]);
+      for (const data of ["x".repeat(126), new Blob(["x".repeat(126)]), Bun.file(import.meta.path)]) expect(await ping(data)).toEqual(["RangeError", null]);
       for (const data of [undefined, null, false]) {
         expect(await send(data)).toEqual(bytes(""));
         expect(await send(data, { binary: false })).toEqual([{ text: "" }]);
       }
       expect(await send("")).toEqual([{ text: "" }]);
       expect(await send(42)).toEqual([{ text: "42" }]);
+      expect(await send("hi \ud83d")).toEqual([{ text: "hi \ufffd" }]); // half a character
       expect(await send(0)).toEqual([{ text: "0" }]);
       expect(await send(42, { binary: true })).toEqual(bytes("42"));
       expect(await send([65, 66])).toEqual(bytes("AB"));
@@ -1471,6 +2959,49 @@ describe("the ws package, shimmed", () => {
     ]);
   });
 
+  // What a real ws gives, on Node and on Bun.
+  for (const [what, answer, message, fields] of [
+    ["a response", { kind: "response", status: 403, headers: {}, body: { text: "no" } }, "Unexpected server response: 403", {}],
+    ["a streamed response", { kind: "response", status: 401, headers: {}, stream: true }, "Unexpected server response: 401", {}],
+    ["a reset", { kind: "reset", reason: "cut" }, "socket hang up", { code: "ECONNRESET" }],
+    [
+      "nothing serving",
+      { kind: "reset", reason: "server isn't serving", refused: true },
+      "connect ECONNREFUSED 127.0.0.1:80",
+      {
+        code: "ECONNREFUSED",
+        errno: [...getSystemErrorMap()].find(([, [name]]) => name === "ECONNREFUSED")?.[0] ?? -constants.errno.ECONNREFUSED,
+        syscall: "connect",
+        address: "127.0.0.1",
+        port: 80,
+      },
+    ],
+  ] as const) {
+    test(`a connection refused with ${what} fails with ws's error`, async () => {
+      const log: unknown[] = [];
+      const h = track(
+        drive(
+          js<null, null>({
+            runtime: builtins(),
+            start: () => null,
+            act: () => {
+              const sock = new WsSocket("ws://server.tear.test/nope");
+              sock.on("error", (e: Error) => log.push([e.message, { ...e }]));
+              sock.on("close", (c: number) => log.push(c));
+            },
+          }),
+          "client",
+        ),
+      );
+      ok(await h.open());
+      ok(await h.act(null));
+      const r = ok(await h.deliver({ conn: "client/0", from: "server", to: "client", ...answer } as Message));
+      expect(log).toEqual([[message, fields], 1006]);
+      // Nothing reads a streamed body, so it's cut.
+      expect(r.out).toMatchObject("stream" in answer ? [{ conn: "client/0", to: "server", kind: "reset" }] : []);
+    });
+  }
+
   test("WsSocket error and abnormal close deliver ErrorEvent and CloseEvent (wasClean: false)", async () => {
     const log: unknown[] = [];
     const h = track(
@@ -1504,8 +3035,8 @@ describe("the ws package, shimmed", () => {
     ok(await h.act({ kind: "connect" }));
     ok(await h.deliver(ws.reset("client/0", "server", "client", "refused")));
     expect(ok(await h.act({ kind: "log" })).result).toEqual([
-      ["ael:error", "error", true, true, "WebSocket connection failed"],
-      ["onerror", "error", true, true, "WebSocket connection failed"],
+      ["ael:error", "error", true, true, "socket hang up"],
+      ["onerror", "error", true, true, "socket hang up"],
       ["ael:close", 1006, "", false],
     ]);
   });
@@ -1655,9 +3186,149 @@ describe("the ws package, shimmed", () => {
     expect(ok(await hBun.act({})).result).toBe(true);
   });
 
-  test("the on… attributes are enumerable, as ws 8 defines them", () => {
-    for (const name of ["onopen", "onmessage", "onerror", "onclose"]) {
+  // What ws 8.23.4 and Node's global give on Node 24 and 26, and Bun's own ws and global on 1.4.4, 1.4.5 and 1.5.0.
+  test("a client's url is its address in full, login included, whatever its state, and a ws server's socket has none", async () => {
+    const changed = new URL("ws://server.tear.test/page");
+    const addresses: [address: string | URL, url: string][] = [
+      ["ws://server.tear.test/page", "ws://server.tear.test/page"],
+      ["ws://server.tear.test", "ws://server.tear.test/"],
+      ["ws://server.tear.test?a=b", "ws://server.tear.test/?a=b"],
+      ["ws://SERVER.tear.test/a/../b c", "ws://server.tear.test/b%20c"],
+      ["ws://us%40er:p%20s@server.tear.test", "ws://us%40er:p%20s@server.tear.test/"],
+      [new URL("ws://server.tear.test/page"), "ws://server.tear.test/page"],
+      [changed, "ws://server.tear.test/page"],
+      ["http://server.tear.test/page", "ws://server.tear.test/page"],
+      [" WS://server.tear.test/page", "ws://server.tear.test/page"],
+      [new URL("HTTP://us:p@server.tear.test"), "ws://us:p@server.tear.test/"],
+      ["ws://server.tear.test/page#", "ws://server.tear.test/page#"], // only ws takes it
+    ];
+    for (const engine of ["node", "bun"] as const) {
+      for (const kind of ["ws", "global"] as const) {
+        let socket!: WsSocket | WebSocket;
+        const seen: unknown[] = [];
+        const see = () => seen.push([socket.readyState, socket.url]);
+        const act = (_app: null, i: number) => {
+          const [address] = addresses[i]!;
+          changed.pathname = "/page";
+          socket = kind === "ws" ? new WsSocket(address, undefined, undefined, engine) : new WebSocket(address);
+          changed.pathname = "/since";
+          see();
+          socket.onopen = () => {
+            see();
+            socket.close();
+            see();
+          };
+          if (socket instanceof WsSocket) socket.on("error", () => {});
+          socket.onclose = see;
+        };
+        const h = track(drive(js<null, number>({ engine, runtime: builtins(), start: () => null, act }), "client"));
+        ok(await h.open());
+        for (const [i, [, url]] of addresses.entries()) {
+          if (kind === "global" && url.endsWith("#")) continue;
+          for (const refused of [false, true]) {
+            seen.length = 0;
+            const { conn, url: asked } = ok(await h.act(i)).out[0] as Extract<Message, { kind: "ws-open" }>;
+            expect(asked).toBe(url.replace(/us.*@|#$/g, "")); // neither a login nor a fragment goes out
+            if (refused) ok(await h.deliver({ conn, from: "server", to: "client", kind: "response", status: 401, headers: {}, body: { text: "no" } }));
+            else {
+              ok(await h.deliver(ws.accept(conn, "server", "client")));
+              ok(await h.deliver(ws.close(conn, "server", "client")));
+            }
+            const states = refused ? [CONNECTING, CLOSED] : [CONNECTING, OPEN, CLOSING, CLOSED];
+            expect({ engine, kind, i, seen }).toEqual({ engine, kind, i, seen: states.map((state) => [state, url]) });
+          }
+        }
+      }
+    }
+
+    let served: WsSocket | null = null;
+    const start = () => void new WsServer({ port: 8080 }).on("connection", (s: WsSocket) => (served = s));
+    const h = track(drive(js<void, null>({ runtime: builtins(), start, act: () => null }), "server"));
+    ok(await h.open());
+    ok(await h.deliver(ws.open("c/0", "c", "server", "ws://server.tear.test/page")));
+    expect(["url" in served!, served!.url, WsSocket.prototype.url]).toEqual([true, undefined, undefined]);
+  });
+
+  test("protocol, readyState, url and the on… attributes are enumerable, as ws 8 defines them", () => {
+    for (const name of ["protocol", "readyState", "url", "onopen", "onmessage", "onerror", "onclose"]) {
       expect(Object.getOwnPropertyDescriptor(WsSocket.prototype, name)?.enumerable).toBe(true);
+    }
+  });
+
+  // What ws 8.23.4 gives on Node 22, 24 and 26, and Bun's own ws on 1.4.4, 1.4.5 and 1.5.0.
+  test("a socket's events are instances of ws's own classes, not the runtime's, and have only its fields", async () => {
+    let cleanSock: WsSocket | null = null;
+    let errSock: WsSocket | null = null;
+    const events: Event[] = [];
+    const wire = (s: WsSocket) => {
+      for (const type of ["open", "message", "error", "close"] as const) {
+        s[`on${type}`] = (ev: Event) => events.push(ev);
+        s.addEventListener(type, (ev) => events.push(ev));
+      }
+    };
+    const h = track(
+      drive(
+        js<null, "clean" | "fail">({
+          runtime: builtins(),
+          start: () => null,
+          act: (_app, a) => {
+            if (a === "clean") {
+              cleanSock = new WsSocket("ws://server.tear.test/clean");
+              wire(cleanSock);
+            } else {
+              errSock = new WsSocket("ws://server.tear.test/fail");
+              wire(errSock);
+            }
+            return null;
+          },
+        }),
+        "client",
+      ),
+    );
+    ok(await h.open());
+    const c1 = ok(await h.act("clean")).out[0]!.conn;
+    ok(await h.deliver(ws.accept(c1, "server", "client")));
+    ok(await h.deliver(ws.text(c1, "server", "client", "hi")));
+    ok(await h.deliver(ws.close(c1, "server", "client", 1000, "bye")));
+    const c2 = ok(await h.act("fail")).out[0]!.conn;
+    ok(await h.deliver({ conn: c2, from: "server", to: "client", kind: "response", status: 403, headers: {}, body: { text: "" } }));
+
+    const seen = events.map((ev) => {
+      const classes: string[] = [];
+      for (let p = Object.getPrototypeOf(ev) as object; p !== Object.prototype; p = Object.getPrototypeOf(p) as object) classes.push(p.constructor.name);
+      const fields: Record<string, unknown> = {};
+      for (const name in ev) fields[name] = ev[name as keyof Event];
+      return [classes, fields];
+    });
+    // Each listener gets an event of its own: open, message, clean close on c1; error, 1006 close on c2.
+    expect(new Set(events).size).toBe(10);
+    const errObj = (events[6] as unknown as { error: Error }).error;
+    expect(seen).toEqual(
+      [
+        [["Event"], { target: cleanSock, type: "open" }],
+        [["MessageEvent", "Event"], { target: cleanSock, type: "message", data: "hi" }],
+        [["CloseEvent", "Event"], { target: cleanSock, type: "close", code: 1000, reason: "bye", wasClean: true }],
+        [["ErrorEvent", "Event"], { target: errSock, type: "error", error: errObj, message: "Unexpected server response: 403" }],
+        [["CloseEvent", "Event"], { target: errSock, type: "close", code: 1006, reason: "", wasClean: false }],
+      ].flatMap((one) => [one, one]),
+    );
+    const [openEv, , msgEv, , closeEv, , errEv] = events;
+    // Reflective shape matches ws/lib/event-target.js: base inherits Function.prototype, per-field symbols, named getters, constructor defaults.
+    expect(Object.getPrototypeOf(openEv!.constructor)).toBe(Function.prototype);
+    expect([openEv, msgEv, errEv, closeEv].map((ev) => Object.getOwnPropertySymbols(ev!).length)).toEqual([2, 3, 4, 5]);
+    expect(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(msgEv!), "data")?.get?.name).toBe("get data");
+    const msgCopy = new (msgEv!.constructor as new (t: string) => { type: string; target: unknown; data: unknown })("message");
+    expect([msgCopy.type, msgCopy.target, msgCopy.data]).toEqual(["message", null, null]);
+    const closeCopy = new (closeEv!.constructor as new (t: string) => { code: number; reason: string; wasClean: boolean })("close");
+    expect([closeCopy.code, closeCopy.reason, closeCopy.wasClean]).toEqual([0, "", false]);
+    const errCopy = new (errEv!.constructor as new (t: string) => { error: unknown; message: string })("error");
+    expect([errCopy.error, errCopy.message]).toEqual([null, ""]);
+
+    for (const ev of events) {
+      expect([Event, MessageEvent, ErrorEvent, CloseEvent].filter((Class) => ev instanceof Class)).toEqual([]);
+      // The fields are getters on the classes.
+      expect([String(ev), JSON.stringify(ev), Object.getOwnPropertyNames(ev)]).toEqual(["[object Object]", "{}", []]);
+      expect(() => Object.assign(ev, { type: "other" })).toThrow(TypeError);
     }
   });
 
@@ -1799,7 +3470,7 @@ describe("the ws package, shimmed", () => {
         const peer = side === "client" ? "server" : "client";
         let inner: TearBunClientWebSocket | TearServerWebSocket;
         if (side === "client") {
-          inner = new TearBunClientWebSocket(port, "c/0", "server", "ws://server.tear.test/", [], "blob");
+          inner = new TearBunClientWebSocket(port, "c/0", "server", new SocketArguments("ws://server.tear.test/", new Headers(), []), "blob");
           inner.deliver({ ...ws.accept("c/0", "server", "client"), seq: 0n } as WireMessage);
           inner.onclose = (ev) => log.push([(ev as CloseEvent).code, (ev as CloseEvent).reason]);
           inner.terminate();

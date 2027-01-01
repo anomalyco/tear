@@ -23,6 +23,33 @@ describe("dial target", () => {
     }
   });
 
+  // Windows paths (backslash separators or drive-letter prefixes like `D:`) must be dialed as
+  // socket paths on every platform and never reach the `HOST:PORT` parser.
+  test("Windows-style socket paths with backslashes or drive prefixes are dialed as paths everywhere", async () => {
+    for (const target of [
+      "D:\\tmp\\tear:1",
+      "C:\\Users\\me\\a:1234",
+      "dir\\tear:1",
+      "D:tear:1",
+      "D:1234",
+      "D:99999",
+    ]) {
+      const err = await dial(target, "main").then(
+        () => undefined,
+        (e: Error) => e,
+      );
+      expect(err).toBeDefined();
+      expect(err?.message).toMatch(/ENOENT|EACCES|EINVAL|ENOTDIR|ECONNREFUSED|no such file/i);
+      expect(err?.message).not.toMatch(/TEAR_SOCKET|loopback|TCP port/i);
+    }
+
+    const prefixed = await dial("tcp://D:1234", "main").then(
+      () => undefined,
+      (e: Error) => e,
+    );
+    expect(prefixed?.message).toMatch(/loopback/);
+  });
+
   // The listener takes only the hello carrying the run's token, printed with the address.
   test("a dial sends the run token in the hello", async () => {
     const server = createServer();
