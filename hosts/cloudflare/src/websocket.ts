@@ -326,6 +326,7 @@ export class TearWebSocket extends EventTarget {
   bind(conn: string, sink: SocketSink): void {
     this.conn = conn;
     this.sink = sink;
+    if (this.localAttachment !== null) sink.attachment?.set(this.localAttachment);
     this.readyState = READY_OPEN;
     this.flush();
   }
@@ -397,6 +398,18 @@ export class TearWebSocket extends EventTarget {
 
   deserializeAttachment(): unknown {
     return this.sink?.attachment !== undefined ? this.sink.attachment.get() : this.localAttachment;
+  }
+
+  /**
+   * The peer closed `ws`, a hibernatable one. It can't survive an eviction now, so the platform
+   * forgets it and it keeps its attachment itself. `unanswered`: the app can still send, and close it.
+   * Static, and it reads the attachment itself: PartyServer puts its own attachment methods on the socket.
+   */
+  static closedByPeer(ws: TearWebSocket, unanswered: boolean): void {
+    ws.localAttachment = ws.sink?.attachment?.get() ?? null;
+    if (ws.sink !== null) ws.sink = { send: ws.sink.send, close: ws.sink.close };
+    ws.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
+    ws.unanswered = unanswered;
   }
 
   /** An incoming frame: its `message` listeners run, each behind a wrapper that can keep a throw. */

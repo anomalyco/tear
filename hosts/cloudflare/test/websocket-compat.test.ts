@@ -72,7 +72,14 @@ writeFileSync(
       if (path === "/object/log") return Response.json(log);
       if (path === "/object" || path === "/relay") return serve(half(request), this.ctx);
       const [client, server] = Object.values(new WebSocketPair());
-      if (path === "/hibernatable") this.ctx.acceptWebSocket(server);
+      if (path === "/hibernatable") (this.ctx.acceptWebSocket(server), server.serializeAttachment("kept"));
+      else if (path === "/overridden") {
+        // PartyServer puts its own attachment methods on the socket; \`closedByPeer\` is the platform's name.
+        this.ctx.acceptWebSocket(server);
+        server.serializeAttachment("kept");
+        for (const name of ["serializeAttachment", "deserializeAttachment", "closedByPeer"])
+          Object.defineProperty(server, name, { value: () => log.push("called " + name) });
+      }
       else {
         server.accept();
         server.addEventListener("close", (e) => log.push("close:" + e.code + ":" + e.reason + ":" + server.readyState));
@@ -81,7 +88,23 @@ writeFileSync(
       }
       return new Response(null, { status: 101, webSocket: client });
     }
-    webSocketMessage(ws, data) { ws.send(data.constructor.name); }
+    async webSocketMessage(ws, data) {
+      if (data === "fail later") throw await new Promise((done) => setTimeout(done, 500, new Error("planned")));
+      ws.send(data.constructor.name);
+    }
+    async webSocketClose(ws, code, reason) {
+      if (reason === "overridden") log.push(WebSocket.prototype.deserializeAttachment.call(ws));
+      const listed = () => this.ctx.getWebSockets().includes(ws);
+      log.push(reason + ":" + code + ":" + ws.readyState + ":" + listed());
+      if (code === 1006) log.push(ws.deserializeAttachment());
+      if (reason === "throw") throw new Error("planned");
+      if (reason === "answer") (ws.send("late"), ws.close(4100, "mine"), log.push("answered:" + ws.readyState));
+      if (!reason.startsWith("later")) return;
+      ws.serializeAttachment(reason);
+      if (reason === "later, in it") await new Promise((done) => setTimeout(done, 1000));
+      else await void setTimeout(() => (ws.close(4100, "later"), log.push(ws.deserializeAttachment())), 1000);
+      if (reason === "later, in it") (log.push("still listed:" + listed()), ws.close(4100, "later"), log.push(ws.deserializeAttachment()));
+    }
   }
   export default {
     async fetch(request, env) {
@@ -206,6 +229,78 @@ test.each(owners)("with a manual reply, a client waits for the app's own close, 
   await settled();
   expect([never, later, lost].map((ws) => rig.frames(ws).slice(1))).toEqual([[], ["close:4100:later"], []]);
   expect(await log(owner)).toEqual(["close:4002:never:2", "close:4002:answer:2", "answered:3", "close:4002:answer later:2", "close:4002:lost:2", "lost:3"]);
+});
+
+test.each(REPLY)("only the app answers a hibernatable socket's close, in webSocketClose or later (%s)", async (flag) => {
+  await boot(flag);
+  const reasons = ["never", "throw", "answer", "later, in it", "later, after it", "later, but lost", "later, but 1006"];
+  const conns: string[] = [];
+  for (const _ of reasons) conns.push(await open("/hibernatable"));
+  const open1 = await open("/hibernatable");
+  rig.wsSend(conns[0]!, "fail later");
+  reasons.forEach((reason, i) => rig.wsClose(conns[i]!, 4002, reason));
+  await settled();
+  // A connection lost while its client waits runs no handler, and a later close on it goes nowhere.
+  rig.wsReset(conns[5]!);
+  rig.wsClose(conns[6]!, 1006);
+  rig.sendFrom({ conn: conns[0]!, from: "client", to: "worker", kind: "ws-ping" });
+  await settled();
+  const got = () => conns.map((ws) => rig.frames(ws).slice(1));
+  expect(got()).toEqual([[], [], ["late", "close:4100:mine"], [], [], [], []]);
+  await rig.timers("do:Room/a", T0 + 1000n * MS);
+  await settled();
+  expect(got()).toEqual([[], [], ["late", "close:4100:mine"], ["close:4100:later"], ["close:4100:later"], [], []]);
+  expect(rig.platform.inspect("do:Room/a")!.sockets).toHaveLength(3);
+  // Of those, only the open one is still stored.
+  expect(rig.platform.storageFile("do:Room/a").sql`select conn from _tear_ws`).toHaveLength(1);
+  const entries = await log("object");
+  expect(entries.slice(0, 8)).toEqual(["never:4002:2:true", "throw:4002:2:true", "answer:4002:2:true", "answered:3", "later, in it:4002:2:true", "later, after it:4002:2:true", "later, but lost:4002:2:true", "later, but 1006:4002:2:true"]);
+  expect(entries.slice(8).sort()).toEqual(["later, after it", "later, but 1006", "later, but lost", "later, in it", "still listed:false"]);
+  // An eviction ends the connections still waiting, and keeps the open socket.
+  await rig.evict("do:Room/a");
+  await settled();
+  expect(got().slice(0, 2)).toEqual([["close:1006:Connection ended"], ["close:1006:Connection ended"]]);
+  sendBinary(open1, "AQI=");
+  await settled();
+  expect(received(open1)).toEqual(["ArrayBuffer"]);
+  expect(await log("object")).toHaveLength(entries.length);
+});
+
+test("the platform calls no method the app put on the socket itself", async () => {
+  await boot();
+  const ws = await open("/overridden");
+  rig.wsClose(ws, 4002, "overridden");
+  await settled();
+  expect(await log("object")).toEqual(["kept", "overridden:4002:2:true"]);
+});
+
+test("a hibernatable socket's 1006 is a lost connection, not a close to answer", async () => {
+  await boot();
+  const ws = await open("/hibernatable");
+  rig.wsClose(ws, 1006, "gone");
+  await settled();
+  expect(await log("object")).toEqual([expect.stringMatching(/^gone:1006:/), "kept"]);
+  expect(rig.replies.flatMap((r) => r.events).filter((e) => e.name.startsWith("webSocketClose"))).toEqual([]);
+  expect(rig.platform.inspect("do:Room/a")!.sockets).toEqual([]);
+  await rig.evict("do:Room/a");
+  await settled();
+  expect(rig.frames(ws)).toEqual(["ws-accept"]);
+});
+
+test.each(["answers late", "is evicted"])("an object that %s leaves alone the connection a restarted client opens by its old socket's name", async (how) => {
+  await boot();
+  const ws = await open("/hibernatable");
+  rig.wsClose(ws, 4002, "later, after it");
+  await settled();
+  const reopen = () => rig.sendFrom({ conn: ws, from: "client", to: "worker", kind: "ws-open", url: "http://worker.tear.test/hibernatable", protocols: [] });
+  reopen();
+  if (how === "is evicted") await rig.evict("do:Room/a");
+  await settled();
+  await rig.timers("do:Room/a", T0 + 1000n * MS);
+  sendBinary(ws, "AQI=");
+  await settled();
+  expect(rig.frames(ws)).toEqual(["ws-accept", "ws-accept", "ArrayBuffer"]);
+  expect(rig.platform.inspect("do:Room/a")!.sockets).toHaveLength(1);
 });
 
 test("with a manual reply, what a Worker's socket left runs until the app answers, or the connection is lost", async () => {
