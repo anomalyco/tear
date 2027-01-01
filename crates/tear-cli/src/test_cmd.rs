@@ -457,6 +457,11 @@ impl Opts {
                 "choose either --seed N or --seeds A..B for 'tear test', not both",
             ));
         }
+        if seen_no_shrink && matches!(o.mode, Mode::Shrink(_)) {
+            return Err(CliError::new(
+                "--shrink cannot be combined with --no-shrink in 'tear test'",
+            ));
+        }
         if seen_no_shrink && seen_shrink_budget {
             return Err(CliError::new(
                 "--max-trials and --max-stalls cannot be combined with --no-shrink in 'tear test'",
@@ -1498,6 +1503,14 @@ mod tests {
             ),
             (&["--bug-name=late", "--fixed"], "choose either --plant-bug"),
             (&["--fixed", "--bug-name=late"], "choose either --plant-bug"),
+            (
+                &["--shrink", "token", "--no-shrink"],
+                "--shrink cannot be combined with --no-shrink",
+            ),
+            (
+                &["--no-shrink", "--shrink=token"],
+                "--shrink cannot be combined with --no-shrink",
+            ),
             (
                 &["--no-shrink", "--max-trials", "5"],
                 "--max-trials and --max-stalls cannot be combined with --no-shrink",

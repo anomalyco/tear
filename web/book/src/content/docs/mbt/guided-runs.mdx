@@ -247,7 +247,7 @@ Rust and Swift hosts serve the same protocol. In Rust, a `Host` implementation o
 | `--masks skip\|stop\|run` | What to do with `knownBug` steps (default `skip`). |
 | `--keep-going` | Keep running after a failure, collecting distinct identities. |
 | `--quiet-runs N` | With `--keep-going`, stop after N trials with no new identity (single-host tests; a system doesn't take it). |
-| `--no-shrink` | Report the raw failing trial. |
+| `--no-shrink` | Report the raw failing trial. To shrink it later, run `--shrink <TOKEN>` without `--no-shrink`. |
 | `--max-trials N`, `--max-stalls N` | Shrinking budget. |
 | `--plant-bug`, `--bug-name NAME`, `--fixed` | Select the test's planted-bug or fixed variant. |
 | `--replay TOKEN`, `--shrink TOKEN` | Replay or shrink a `tpbt1_` token. |
