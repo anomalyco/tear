@@ -712,13 +712,14 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   /**
    * Draws a plain frame in the page, and stops when its hook times out. Popups get one when the hook ends, and before that
    * only while something waits for it: a frame changes the order of a popup's tasks, which would depend on how long an act takes.
+   * `firstFrame()` draws a new document's own.
    */
   private async plainFrames(): Promise<void> {
     const frames = this.frames;
     if (this.cdp !== null) await this.plainFrame(this.livePage(), this.cdp);
     for (const [popup, pCdp] of this.popupCdps) {
       if (frames !== this.frames) return;
-      if (!popup.isClosed() && (!this.hookRunning || this.waitsIn(popup))) await this.plainFrame(popup, pCdp);
+      if (!popup.isClosed() && (!this.hookRunning || (this.waitsIn(popup) && !this.documents.get(popup)?.drawing))) await this.plainFrame(popup, pCdp);
     }
   }
 

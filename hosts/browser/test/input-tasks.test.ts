@@ -577,6 +577,40 @@ test.skipIf(process.platform === "darwin")("a popup's key press waits for a fram
   }
 }, 60_000);
 
+test.skipIf(process.platform === "darwin")("a mouse move in a new popup comes before its animationstart when it waits for a slow frame of the page", async () => {
+  const h = harness(host);
+  await h.open();
+  let restore = () => {};
+  try {
+    ok(await h.act(async (page: Page) => {
+      await openPopup(page);
+      const popup = popupOf(page);
+      await popup.evaluate(`
+        document.head.insertAdjacentHTML("beforeend", "<style>@keyframes fade { to { opacity: .5 } }</style>");
+        document.body.onanimationstart = () => log.push("animationstart");
+        addEventListener("mousemove", () => log.push("mousemove"));
+        document.body.style.animation = "fade 1s"`);
+      await new Promise<void>((moved, failed) => {
+        let moving = false;
+        void intercept(page, async (method, send) => {
+          if (method !== "HeadlessExperimental.beginFrame") return send();
+          if (!moving) {
+            moving = true;
+            popup.mouse.move(5, 5).then(moved, failed);
+          }
+          const answer = await send();
+          await Bun.sleep(150);
+          return answer;
+        }).then((undo) => { restore = undo; });
+      });
+    }));
+    expect(await h.observe<string[]>()).toEqual(["mousemove", "animationstart"]);
+  } finally {
+    restore();
+    await h.close();
+  }
+}, 60_000);
+
 describe.skipIf(process.platform === "darwin")("an act that times out while it waits for a frame leaves nothing running", () => {
   for (const [name, run] of [
     ["during the act", async (_page, hold) => { hold(); await Bun.sleep(300); }],
