@@ -1033,8 +1033,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         pending.upgraded = { data: opts.data, protocol: chosen ?? (pending.protocols.length > 0 ? pending.protocols[0]! : null) };
         return true;
       },
-      publish: (topic: string, data: string | ArrayBufferView | ArrayBuffer) => self.topics.publish(topic, data, null),
-      subscriberCount: (topic: string) => self.topics.count(topic),
+      publish: (...args: unknown[]) => self.topics.publishAll(...args),
+      subscriberCount: (topic: unknown) => self.topics.count(topic),
       ref() {},
       unref() {},
       fetch(req: Request) {

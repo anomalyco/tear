@@ -2093,6 +2093,91 @@ describe("Bun.serve's websocket handlers", () => {
       for (const name of ["ping", "pong", "send", "sendBinary"] as const) expect(await attempt(() => sock![name](data))).toEqual([0]);
     }
   });
+
+  // Each call runs against this Bun over real connections too. Only the wording of some errors differs before Bun 1.5.0.
+  test("Bun.serve's topics take what Bun's do, and return what they return, while a socket is open, closing and closed", async () => {
+    type Call = (...args: unknown[]) => unknown;
+    type Sock = Record<"publish" | "publishText" | "publishBinary" | "send" | "subscribe" | "unsubscribe" | "isSubscribed", Call> & { close(): void; readonly subscriptions: string[] };
+    type Srv = { publish: Call; subscriberCount: Call; port: number; stop(force: boolean): void };
+    const serve = (port: number): { srv: Srv; socks: Sock[] } => {
+      const socks: Sock[] = [];
+      const srv = Bun.serve({
+        port,
+        fetch: (req, s) => (s.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+        websocket: {
+          open(s) {
+            s.subscribe("room");
+            socks.push(s as unknown as Sock);
+          },
+          message() {},
+        },
+      });
+      return { srv: srv as unknown as Srv, socks };
+    };
+    const topics = ["room", "nobody", "", new String("room"), new String(""), undefined, null, 5, true, {}, () => {}, Symbol("t")];
+    const messages = ["hi", "", "é", new String("so"), new Uint8Array(3), new Uint8Array(0), new Blob(["x"]), undefined, null, 5, {}, Object.create(null), Symbol("s")];
+    const calls = ({ srv, socks }: ReturnType<typeof serve>): unknown[] => {
+      const [a, b] = socks as [Sock, Sock];
+      const log: unknown[] = [];
+      const call = (on: object, name: string, ...args: unknown[]) => {
+        try {
+          log.push([name, (on as Record<string, Call>)[name]!(...args)]);
+        } catch (err) {
+          log.push([name, (err as Error).name, (err as { code?: string }).code ?? null, (err as Error).message]);
+        }
+      };
+      const each = () => {
+        for (const topic of topics) {
+          for (const [on, name] of [[srv, "publish"], [a, "publish"], [a, "publishText"], [a, "publishBinary"]] as const) {
+            call(on, name, topic);
+            for (const message of messages) call(on, name, topic, message);
+          }
+          for (const name of ["isSubscribed", "unsubscribe", "unsubscribe", "isSubscribed", "subscribe", "subscribe", "isSubscribed"]) call(a, name, topic);
+          call(srv, "subscriberCount", topic);
+        }
+        for (const name of ["publish", "subscriberCount"]) call(srv, name);
+        for (const name of ["publish", "publishText", "publishBinary", "subscribe", "unsubscribe", "isSubscribed"]) call(a, name);
+        for (const message of ["", new Uint8Array(0), "é"]) call(a, "send", message);
+        log.push(a.subscriptions.toSorted()); // Bun gives them in no fixed order
+      };
+      each();
+      a.close();
+      each();
+      b.close(); // the last one: only the sockets' own calls are left
+      call(srv, "publish", "room", "hi");
+      call(a, "publish", "room", "hi");
+      call(srv, "subscriberCount", "room");
+      return log;
+    };
+
+    const live = serve(0);
+    let real: unknown[];
+    try {
+      const sockets = [0, 1].map(() => new WebSocket(`ws://127.0.0.1:${live.srv.port}/`));
+      await Promise.all(sockets.map((s) => once(s, "open")));
+      while (live.socks.length < 2) await Bun.sleep(1);
+      real = calls(live);
+    } finally {
+      live.srv.stop(true);
+    }
+
+    let app: ReturnType<typeof serve> | null = null;
+    let log: unknown[] = [];
+    const h = track(drive(js<null, null>({ runtime: builtins(), start: () => ((app = serve(3000)), null), act: () => ((log = calls(app!)), null) }), "server"));
+    ok(await h.open());
+    for (const peer of ["a", "b"]) ok(await h.deliver(ws.open(`${peer}/0`, peer, "server", "ws://server.tear.test/")));
+    ok(await h.act(null));
+    const reworded = new Set(
+      ["publish requires", "publishText requires", "publishBinary requires", "subscribe requires", "unsubscribe requires", "isSubscribed requires"].map((s) => `${s} at least 1 argument`).concat(["Missing argument", "Expected string", "Not enough arguments to 'subscriberCount'. Expected 1, got 0."]),
+    );
+    const old = Bun.semver.satisfies(Bun.version, "<1.5.0");
+    expect(log.length).toBe(real.length);
+    for (const [i, entry] of real.entries()) {
+      const message = (entry as unknown[])[3];
+      if (old && reworded.has(message as string)) expect((log[i] as unknown[]).length).toBe(4);
+      else expect(log[i]).toEqual(entry);
+    }
+  });
 });
 
 describe("the ws package, shimmed", () => {

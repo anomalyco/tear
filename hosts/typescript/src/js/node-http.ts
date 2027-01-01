@@ -8,11 +8,11 @@
  */
 import { EventEmitter } from "node:events";
 import { Readable } from "node:stream";
-import { inspect, types } from "node:util";
+import { types } from "node:util";
 import { type HttpOptions, httpAddress, httpOptions } from "../system/hooks.ts";
 import { NULL_BODY } from "./body.ts";
 import { isFetchReset, refusalOf } from "./http-reset.ts";
-import { basic, viewParts } from "./ws.ts";
+import { basic, received, viewParts } from "./ws.ts";
 
 type Module = "node:http" | "node:https";
 
@@ -87,15 +87,6 @@ function appendLine(h: HeaderLines, name: string, value: string | readonly strin
   const add = typeof value === "string" ? [value] : value.map(String);
   if (prev === undefined) h[k] = add.length === 1 ? add[0]! : add;
   else h[k] = [...(typeof prev === "string" ? [prev] : prev), ...add];
-}
-
-/** A refused argument, as the runtime's own errors describe it. */
-function received(value: unknown): string {
-  if (value === null || value === undefined) return String(value);
-  if (typeof value === "function") return `function ${value.name}`;
-  if (typeof value !== "object") return `type ${typeof value} (${inspect(value)})`;
-  const name = value.constructor?.name;
-  return name ? `an instance of ${name}` : onBun ? Bun.inspect(value, { compact: true }) : inspect(value, { depth: -1 });
 }
 
 /**

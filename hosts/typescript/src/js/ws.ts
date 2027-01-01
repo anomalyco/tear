@@ -10,7 +10,7 @@
  */
 import { EventEmitter } from "node:events";
 import { unescape } from "node:querystring";
-import { types } from "node:util";
+import { inspect, types } from "node:util";
 import { SystemFailure } from "../system/contract.ts";
 import { handshakeHeaders, protocolsOf } from "../system/headers.ts";
 import type { Body, Message, WireMessage } from "../system/protocol.ts";
@@ -280,6 +280,17 @@ export function viewParts(view: ArrayBufferView): [ArrayBufferLike, number, numb
   return [typedArrayBuffer.call(view) as ArrayBufferLike, typedArrayByteOffset.call(view) as number, typedArrayByteLength.call(view) as number];
 }
 
+/** A refused argument, as the runtime's own errors describe it. */
+export function received(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === "function") return `function ${value.name}`;
+  if (typeof value !== "object") return `type ${typeof value} (${inspect(value)})`;
+  const name = value.constructor?.name;
+  if (name) return `an instance of ${name}`;
+  const { Bun } = globalThis as unknown as { Bun?: { inspect(value: unknown, options: { compact: boolean }): string } };
+  return Bun ? Bun.inspect(value, { compact: true }) : inspect(value, { depth: -1 });
+}
+
 /** The bytes `ws` sends for `data`: `Buffer.from` throws a TypeError for an object, where the WebSocket API stringifies it. */
 function wsBytes(data: unknown): Buffer {
   if (typeof data === "number") data = String(data);
@@ -354,12 +365,29 @@ function bunData(data: unknown, call: string): unknown {
   throw new Error(`${call} cannot send a file- or S3-backed Blob synchronously; await blob.bytes() first`);
 }
 
+/** What publishing `data` sends, read once for all subscribers, and even if there's none. */
+function publishData(data: unknown, call: string): Frame {
+  const sent = bunData(data, call);
+  return (isBufferSource(sent) ? sent : `${sent as string}`) as Frame; // throws for a symbol
+}
+
+const invalidArg = (message: string) => Object.assign(new TypeError(message), { code: "ERR_INVALID_ARG_TYPE" });
+
 /** Throws for `data` that `call` on one of `Bun.serve`'s sockets doesn't take. */
 function checkData(data: unknown, call: string): void {
   if (call.endsWith("Text") && typeof data !== "string" && !types.isStringObject(data)) throw new Error(`${call} expects a string`);
   if (call.endsWith("Binary") && !(data instanceof Blob) && !isBufferSource(data)) throw new Error(`${call} expects a Blob or BufferSource`);
   if (data === undefined || data === null) throw new Error(`${call} requires a non-empty message`);
   if (typeof data === "symbol") throw new TypeError("Cannot convert a symbol to a string");
+}
+
+/** Throws for a `topic` that `call` on one of `Bun.serve`'s sockets doesn't take. */
+function checkTopic(topic: unknown, call: string): void {
+  if (typeof topic !== "string" && !types.isStringObject(topic)) {
+    throw Object.assign(new TypeError(`The "topic" argument must be of type string. Received ${received(topic)}`), { code: "ERR_INVALID_ARG_TYPE" });
+  }
+  // `publishText` alone sends to nobody instead.
+  if (String(topic) === "" && call !== "publishText") throw new Error(`${call} requires a non-empty topic name`);
 }
 
 /** `make` of `data`, or of a Blob's bytes: at once on Bun, and once they're read on Node. */
@@ -1049,8 +1077,8 @@ export class Topics {
     s.add(ws);
   }
 
-  unsubscribe(topic: string, ws: TearServerWebSocket): void {
-    this.subs.get(topic)?.delete(ws);
+  unsubscribe(topic: string, ws: TearServerWebSocket): boolean {
+    return this.subs.get(topic)?.delete(ws) ?? false;
   }
 
   isSubscribed(topic: string, ws: TearServerWebSocket): boolean {
@@ -1065,17 +1093,33 @@ export class Topics {
     for (const s of this.subs.values()) s.delete(ws);
   }
 
-  count(topic: string): number {
-    return this.subs.get(topic)?.size ?? 0;
+  count(topic: unknown): number {
+    if (topic === undefined || topic === null) throw invalidArg("subscriberCount requires a topic name as a string");
+    return this.subs.get(`${topic as string}`)?.size ?? 0; // throws for a symbol
   }
 
-  /** Sends `data` to every subscriber of `topic` except `except`, in subscription order. */
-  publish(topic: string, data: Frame, except: TearServerWebSocket | null, call = "publish"): number {
-    if (except !== null) checkData(data, call);
-    const frame = (bunData(data, call) ?? String(data)) as Frame; // only the server publishes null and undefined
-    let sent = 0;
-    for (const ws of this.subs.get(topic) ?? []) if (ws !== except) sent += ws.send(frame);
-    return sent;
+  /** Sends `data` to every subscriber of `topic` except `from`, in subscription order: the bytes each gets, or 0 if there's none. */
+  publish(topic: string, data: unknown, from: TearServerWebSocket, call: string): number {
+    checkTopic(topic, call);
+    checkData(data, call);
+    return this.send(String(topic), publishData(data, call), from);
+  }
+
+  /** `server.publish(...args)`, which goes to every subscriber, and sends `null` and `undefined` as text. */
+  publishAll(...args: unknown[]): number {
+    const [topic, data] = args;
+    if (topic === undefined || topic === null) throw invalidArg("server.publish() expects a topic string as its first argument");
+    const name = `${topic as string}`; // throws for a symbol
+    if (args.length < 2) throw invalidArg("server.publish() expects a message as its second argument");
+    const frame = publishData(data, "publish");
+    if (name === "") throw new Error("publish requires a topic string");
+    return this.send(name, frame, null);
+  }
+
+  private send(topic: string, frame: Frame, except: TearServerWebSocket | null): number {
+    let size = 0;
+    for (const ws of this.subs.get(topic) ?? []) if (ws !== except) size = ws.send(frame);
+    return size;
   }
 }
 
@@ -1138,7 +1182,7 @@ export class TearServerWebSocket<Data = unknown> {
     checkData(data, call);
     const body = frameBody(bunData(emptyIfDetached(data), call));
     this[OUTGOING].frame("ws-message", () => body);
-    return Math.max(1, frameSize(body));
+    return frameSize(body);
   }
 
   sendText(data: string, _compress?: boolean): number {
@@ -1152,6 +1196,7 @@ export class TearServerWebSocket<Data = unknown> {
   close(code?: number, reason?: string): void {
     if (this.readyState !== OPEN) return;
     this.readyState = CLOSING;
+    this.topics.drop(this); // as in Bun, a closing socket hears no more and counts no more
     this[OUTGOING].close(code ?? 1000, reason ?? "");
   }
 
@@ -1187,16 +1232,25 @@ export class TearServerWebSocket<Data = unknown> {
     });
   }
 
-  subscribe(topic: string): void {
-    this.topics.subscribe(topic, this);
+  /** Whether the socket is open, and so subscribed now. */
+  subscribe(topic: string): boolean {
+    if (this.readyState !== OPEN) return false;
+    checkTopic(topic, "subscribe");
+    this.topics.subscribe(String(topic), this);
+    return true;
   }
 
-  unsubscribe(topic: string): void {
-    this.topics.unsubscribe(topic, this);
+  /** Whether it was subscribed. */
+  unsubscribe(topic: string): boolean {
+    if (this.readyState !== OPEN) return false;
+    checkTopic(topic, "unsubscribe");
+    return this.topics.unsubscribe(String(topic), this);
   }
 
   isSubscribed(topic: string): boolean {
-    return this.topics.isSubscribed(topic, this);
+    if (this.readyState !== OPEN) return false;
+    checkTopic(topic, "isSubscribed");
+    return this.topics.isSubscribed(String(topic), this);
   }
 
   get subscriptions(): string[] {
@@ -1205,7 +1259,7 @@ export class TearServerWebSocket<Data = unknown> {
 
   /** Sends to every other subscriber of `topic` (Bun's `ws.publish` skips the sender). */
   publish(topic: string, data: Frame, _compress?: boolean): number {
-    return this.topics.publish(topic, data, this);
+    return this.topics.publish(topic, data, this, "publish");
   }
 
   publishText(topic: string, data: string): number {
