@@ -178,12 +178,9 @@ impl RunEnv for StdEnv {
 
     fn identity(&mut self, caller: &Location<'static>) -> Option<(String, String)> {
         let tid = format!("{}:{}", caller.file(), caller.line());
-        let args: Vec<String> = std::env::args().map(|a| shell_quote_arg(&a)).collect();
-        let cmd = if args.is_empty() {
-            format!("cargo test {tid}")
-        } else {
-            args.join(" ")
-        };
+        let args: Vec<String> = std::env::args().collect();
+        let cmd = format_command_args(&args, ShellStyle::host())
+            .unwrap_or_else(|| format!("cargo test {tid}"));
         Some((tid, cmd))
     }
 }
@@ -291,16 +288,101 @@ fn toml_string(value: &str) -> Option<String> {
     None
 }
 
-fn shell_quote_arg(arg: &str) -> String {
-    let safe = !arg.is_empty()
-        && arg.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'=')
-        });
-    if safe {
-        arg.to_owned()
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellStyle {
+    Posix,
+    PowerShell,
+}
+
+impl ShellStyle {
+    const fn host() -> Self {
+        if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::Posix
+        }
     }
+}
+
+/// Wraps `value` in a PowerShell single-quoted string literal, doubling every character
+/// PowerShell treats as a single-quote delimiter: ASCII `'` and Unicode `U+2018`–`U+201B`.
+fn quote_powershell_single(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(ch);
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
+}
+
+fn is_powershell_bare_arg(arg: &str) -> bool {
+    if arg.is_empty() {
+        return false;
+    }
+    if arg.starts_with('-') {
+        // PowerShell splits bare `-`-prefixed tokens at `.`, `\`, `:`, `=`, etc.
+        // (e.g. `-Dfoo.bar=1` -> `-Dfoo` + `.bar=1`, `-L.\target` -> `-L` + `.\target`).
+        arg.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    } else {
+        arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.' | b'/' | b'\\' | b':' | b'=')
+        })
+    }
+}
+
+fn shell_quote_arg(arg: &str, shell: ShellStyle) -> String {
+    match shell {
+        ShellStyle::Posix => {
+            let safe = !arg.is_empty()
+                && arg.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'=')
+                });
+            if safe {
+                arg.to_owned()
+            } else {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            }
+        }
+        ShellStyle::PowerShell => {
+            if arg == "--%" {
+                // PowerShell's native argument binder still treats standalone `'--%'` as the
+                // stop-parsing token; an array subexpression delivers `--%` literally without
+                // mangling following arguments.
+                "@('--%')".to_owned()
+            } else if is_powershell_bare_arg(arg) {
+                arg.to_owned()
+            } else {
+                quote_powershell_single(arg)
+            }
+        }
+    }
+}
+
+fn format_command_args(args: &[String], shell: ShellStyle) -> Option<String> {
+    let (exe, rest) = args.split_first()?;
+    let mut parts = Vec::with_capacity(args.len());
+    match shell {
+        ShellStyle::Posix => {
+            parts.push(shell_quote_arg(exe, shell));
+        }
+        ShellStyle::PowerShell => {
+            // In PowerShell, a quoted executable path is a string literal unless preceded by `&`.
+            if is_powershell_bare_arg(exe) && !exe.starts_with(['-', '=', ':']) {
+                parts.push(exe.to_owned());
+            } else {
+                parts.push(format!("& {}", quote_powershell_single(exe)));
+            }
+        }
+    }
+    parts.extend(rest.iter().map(|a| shell_quote_arg(a, shell)));
+    Some(parts.join(" "))
 }
 
 /// Draws 64 bits of cryptographic OS entropy for unseeded Phase 3 runs (§5.1).
@@ -819,5 +901,225 @@ name = "esc\"aped"
         perms.set_mode(0o755);
         fs::set_permissions(&dir, perms).unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_quote_arg_matches_posix_and_powershell_rules() {
+        // POSIX keeps safe words bare and escapes single quotes as `'\''`.
+        assert_eq!(shell_quote_arg("--exact", ShellStyle::Posix), "--exact");
+        assert_eq!(
+            shell_quote_arg("a/b:1@host=ok", ShellStyle::Posix),
+            "a/b:1@host=ok"
+        );
+        assert_eq!(
+            shell_quote_arg("hello world", ShellStyle::Posix),
+            "'hello world'"
+        );
+        assert_eq!(shell_quote_arg("it's", ShellStyle::Posix), "'it'\\''s'");
+        assert_eq!(shell_quote_arg(r"C:\a\b", ShellStyle::Posix), r"'C:\a\b'");
+        assert_eq!(shell_quote_arg("", ShellStyle::Posix), "''");
+
+        // PowerShell keeps backslashes bare, quotes spaces/`@`/metachars, and doubles ASCII `'`
+        // plus Unicode smart single quotes U+2018..=U+201B.
+        assert_eq!(
+            shell_quote_arg(
+                r"D:\Proj\target\debug\deps\app-1234.exe",
+                ShellStyle::PowerShell
+            ),
+            r"D:\Proj\target\debug\deps\app-1234.exe"
+        );
+        assert_eq!(
+            shell_quote_arg("--exact", ShellStyle::PowerShell),
+            "--exact"
+        );
+        assert_eq!(shell_quote_arg("--", ShellStyle::PowerShell), "--");
+        assert_eq!(
+            shell_quote_arg("--nocapture", ShellStyle::PowerShell),
+            "--nocapture"
+        );
+        assert_eq!(shell_quote_arg("-p", ShellStyle::PowerShell), "-p");
+        // `-`-prefixed arguments with `.`, `\`, `:`, `=` would be split by PowerShell if left bare.
+        assert_eq!(
+            shell_quote_arg("-Dfoo.bar=1", ShellStyle::PowerShell),
+            "'-Dfoo.bar=1'"
+        );
+        assert_eq!(
+            shell_quote_arg(r"-L.\target", ShellStyle::PowerShell),
+            r"'-L.\target'"
+        );
+        assert_eq!(
+            shell_quote_arg("--flag=val", ShellStyle::PowerShell),
+            "'--flag=val'"
+        );
+        assert_eq!(
+            shell_quote_arg("-foo:bar", ShellStyle::PowerShell),
+            "'-foo:bar'"
+        );
+        assert_eq!(shell_quote_arg("--%", ShellStyle::PowerShell), "@('--%')");
+        assert_eq!(
+            shell_quote_arg("tests::round_trip", ShellStyle::PowerShell),
+            "tests::round_trip"
+        );
+        assert_eq!(
+            shell_quote_arg(r"C:\Program Files\app.exe", ShellStyle::PowerShell),
+            r"'C:\Program Files\app.exe'"
+        );
+        assert_eq!(
+            shell_quote_arg(r"C:\O'Brien\it's.exe", ShellStyle::PowerShell),
+            r"'C:\O''Brien\it''s.exe'"
+        );
+        assert_eq!(
+            shell_quote_arg("it\u{2019}s fine", ShellStyle::PowerShell),
+            "'it\u{2019}\u{2019}s fine'"
+        );
+        assert_eq!(
+            shell_quote_arg("\u{2018}a\u{2019}\u{201A}b\u{201B}", ShellStyle::PowerShell),
+            "'\u{2018}\u{2018}a\u{2019}\u{2019}\u{201A}\u{201A}b\u{201B}\u{201B}'"
+        );
+        assert_eq!(
+            shell_quote_arg("@splat", ShellStyle::PowerShell),
+            "'@splat'"
+        );
+        assert_eq!(
+            shell_quote_arg("a`b$c;d", ShellStyle::PowerShell),
+            "'a`b$c;d'"
+        );
+        assert_eq!(shell_quote_arg("", ShellStyle::PowerShell), "''");
+    }
+
+    #[test]
+    fn format_command_args_prefixes_quoted_powershell_executables_with_call_operator() {
+        let owned = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+        assert_eq!(format_command_args(&[], ShellStyle::Posix), None);
+        assert_eq!(format_command_args(&[], ShellStyle::PowerShell), None);
+
+        // Bare Windows path needs no `&`.
+        assert_eq!(
+            format_command_args(
+                &owned(&[r"D:\Proj\target\debug\app.exe", "--exact", "tests::foo"]),
+                ShellStyle::PowerShell,
+            )
+            .as_deref(),
+            Some(r"D:\Proj\target\debug\app.exe --exact tests::foo")
+        );
+
+        // Quoted Windows path (spaces / ASCII or smart single quotes) must use `& '...'`.
+        assert_eq!(
+            format_command_args(
+                &owned(&[
+                    r"C:\Program Files\O'Brien\app.exe",
+                    "--exact",
+                    "it's a test",
+                    "it\u{2019}s fine",
+                ]),
+                ShellStyle::PowerShell,
+            )
+            .as_deref(),
+            Some(
+                "& 'C:\\Program Files\\O''Brien\\app.exe' --exact 'it''s a test' 'it\u{2019}\u{2019}s fine'"
+            )
+        );
+
+        // Leading `-` on an executable would parse as an operator without `& '...'`.
+        assert_eq!(
+            format_command_args(&owned(&["-weird.exe", "arg"]), ShellStyle::PowerShell).as_deref(),
+            Some("& '-weird.exe' arg")
+        );
+
+        // Non-first `--%` uses `@('--%')` so PowerShell does not eat it as stop-parsing.
+        assert_eq!(
+            format_command_args(&owned(&["app.exe", "--%", "a b"]), ShellStyle::PowerShell)
+                .as_deref(),
+            Some("app.exe @('--%') 'a b'")
+        );
+
+        // POSIX formatting stays unchanged.
+        assert_eq!(
+            format_command_args(
+                &owned(&["/tmp/O'Brien/app", "--exact", "it's a test"]),
+                ShellStyle::Posix,
+            )
+            .as_deref(),
+            Some("'/tmp/O'\\''Brien/app' --exact 'it'\\''s a test'")
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn powershell_quoting_round_trips_curly_and_ascii_single_quotes_in_pwsh() {
+        let sample = "it's \u{2018}left\u{2019} \u{201A}low\u{201B} C:\\My Dir\\a`b$c";
+        let quoted = shell_quote_arg(sample, ShellStyle::PowerShell);
+        let script = format!(
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+             $env:TEAR_PS_ROUNDTRIP={quoted}; \
+             [Console]::Out.Write($env:TEAR_PS_ROUNDTRIP)"
+        );
+        let out = match std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => panic!("spawn pwsh: {e}"),
+        };
+        assert!(
+            out.status.success(),
+            "pwsh must parse quoted single/curly quotes without syntax error:\n{}\n{}",
+            script,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).expect("valid UTF-8 from pwsh"),
+            sample
+        );
+
+        // Native-command argv round-trip via `format_command_args` -> `pwsh -NoProfile -Command`:
+        // uses an in-memory `-Command` probe ending in `#` (zero temp files, immune to execution
+        // policy) to verify PowerShell does not split `-Dfoo.bar=1` / `-L.\target`, eat `--%`,
+        // or mangle ASCII/smart single quotes.
+        let expected_args = vec![
+            "-Dfoo.bar=1".to_owned(),
+            r"-L.\target".to_owned(),
+            "--exact".to_owned(),
+            "--".to_owned(),
+            "--%".to_owned(),
+            "a b".to_owned(),
+            "tests::round_trip".to_owned(),
+            sample.to_owned(),
+        ];
+        let probe_script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+            $a = [Environment]::GetCommandLineArgs(); \
+            $i = [Array]::IndexOf($a, '-Command'); \
+            [Console]::Out.Write(($a[($i+2)..($a.Length-1)] -join [char]0)) #";
+        let mut full_argv = vec![
+            "pwsh".to_owned(),
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            probe_script.to_owned(),
+        ];
+        full_argv.extend(expected_args.iter().cloned());
+        let formatted = format_command_args(&full_argv, ShellStyle::PowerShell)
+            .expect("non-empty argv formats a command");
+
+        let argv_out = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-Command", &formatted])
+            .output()
+            .expect("run formatted command in pwsh");
+
+        assert!(
+            argv_out.status.success(),
+            "formatted command must succeed in pwsh:\n{formatted}\n{}",
+            String::from_utf8_lossy(&argv_out.stderr)
+        );
+        let received: Vec<String> = String::from_utf8(argv_out.stdout)
+            .expect("valid UTF-8 argv output")
+            .split('\0')
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            received, expected_args,
+            "pwsh must deliver every formatted argument intact:\n{formatted}"
+        );
     }
 }

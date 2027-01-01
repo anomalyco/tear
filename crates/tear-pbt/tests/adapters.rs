@@ -432,12 +432,32 @@ fn extract_native_replay_tok_and_cmd(report_text: &str) -> (String, String) {
         .lines()
         .find(|l| l.trim_start().starts_with("Replay natively:"))
         .unwrap_or_else(|| panic!("missing Replay natively line in:\n{report_text}"));
-    let rhs = line
-        .split("PBT_REPLAY=")
-        .nth(1)
-        .expect("PBT_REPLAY= assignment");
-    let (tok, cmd) = rhs.split_once(' ').expect("space after token");
-    (tok.to_owned(), cmd.trim().to_owned())
+    if cfg!(windows) {
+        let rhs = line
+            .split("$env:PBT_REPLAY='")
+            .nth(1)
+            .unwrap_or_else(|| panic!("expected $env:PBT_REPLAY='<token>'; <cmd>, got: {line}"));
+        let (tok, cmd) = rhs
+            .split_once("'; ")
+            .unwrap_or_else(|| panic!("expected closing quote and '; ' after token: {line}"));
+        (tok.replace("''", "'"), cmd.trim().to_owned())
+    } else {
+        let rhs = line
+            .split("PBT_REPLAY=")
+            .nth(1)
+            .expect("PBT_REPLAY= assignment");
+        let (tok, cmd) = rhs.split_once(' ').expect("space after token");
+        (tok.to_owned(), cmd.trim().to_owned())
+    }
+}
+
+fn isolate_pbt_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    cmd.env("PBT_FAILURE_DIR", "none")
+        .env_remove("PBT_REPLAY")
+        .env_remove("PBT_SEED")
+        .env_remove("PBT_PROFILE")
+        .env_remove("PBT_MAX_RUNS")
+        .env_remove("PBT_MAX_VALUE_CHARS")
 }
 
 #[test]
@@ -462,15 +482,13 @@ fn properties_without_id_emit_runnable_replay_commands_and_keep_seed_on_replay()
         ),
     ] {
         // 1. Trigger initial failure in child test process
-        let init_out = std::process::Command::new(&exe)
+        let mut init_cmd = std::process::Command::new(&exe);
+        isolate_pbt_env(&mut init_cmd)
             .arg("--exact")
             .arg(expected_filter)
             .arg("--nocapture")
-            .env("TEAR_TEST_PLANT_NO_ID_BUG", "1")
-            .env_remove("PBT_REPLAY")
-            .env_remove("PBT_SEED")
-            .output()
-            .expect("spawn initial failing test");
+            .env("TEAR_TEST_PLANT_NO_ID_BUG", "1");
+        let init_out = init_cmd.output().expect("spawn initial failing test");
         assert!(!init_out.status.success(), "planted bug must fail");
         let init_combined = format!(
             "{}{}",
@@ -496,14 +514,14 @@ fn properties_without_id_emit_runnable_replay_commands_and_keep_seed_on_replay()
         );
 
         // 2. Run the printed filter via libtest with PBT_REPLAY=<tok> and verify it runs 1 test and keeps seed
-        let replay_out = std::process::Command::new(&exe)
+        let mut replay_cmd = std::process::Command::new(&exe);
+        isolate_pbt_env(&mut replay_cmd)
             .arg(expected_filter)
             .arg("--exact")
             .arg("--nocapture")
             .env("TEAR_TEST_PLANT_NO_ID_BUG", "1")
-            .env("PBT_REPLAY", &tok)
-            .output()
-            .expect("spawn replay test");
+            .env("PBT_REPLAY", &tok);
+        let replay_out = replay_cmd.output().expect("spawn replay test");
         assert!(!replay_out.status.success(), "replayed failure must fail");
         let replay_combined = format!(
             "{}{}",
@@ -559,8 +577,187 @@ fn properties_without_id_emit_runnable_replay_commands_and_keep_seed_on_replay()
         "distinct property() call sites on main thread must get unique default ids"
     );
     let main_fmt = main_rep.0.format_canonical();
+    let (_, main_cmd) = extract_native_replay_tok_and_cmd(&main_fmt);
+    let argv0 = std::env::args().next().expect("current argv[0]");
+    let quoted_argv0 = if cfg!(windows) {
+        let escaped: String = argv0
+            .chars()
+            .flat_map(|ch| {
+                matches!(ch, '\'' | '\u{2018}'..='\u{201B}')
+                    .then_some(ch)
+                    .into_iter()
+                    .chain(std::iter::once(ch))
+            })
+            .collect();
+        format!("& '{escaped}'")
+    } else {
+        format!("'{}'", argv0.replace('\'', "'\\''"))
+    };
     assert!(
-        main_fmt.contains(&exe.to_string_lossy().into_owned()),
+        main_cmd.contains(&argv0)
+            || main_cmd.contains(&quoted_argv0)
+            || main_cmd.contains(&exe.to_string_lossy().into_owned()),
         "outside cargo test, replay command should invoke the current binary:\n{main_fmt}"
+    );
+    assert!(
+        matches!(
+            (std::fs::canonicalize(&argv0), std::fs::canonicalize(&exe)),
+            (Ok(a), Ok(b)) if a == b
+        ),
+        "argv[0] ({argv0:?}) should canonicalize to the current binary ({exe:?})"
+    );
+}
+
+/// Child test run on a `"main"` thread so `StdEnv::identity` builds a real fallback replay
+/// command from `std::env::args()`, exercised verbatim in `pwsh` below.
+#[test]
+#[cfg(windows)]
+fn main_thread_fallback_replay_child() {
+    let Ok(mode) = std::env::var("TEAR_TEST_PWSH_MAIN_REPLAY") else {
+        return;
+    };
+    let handle = std::thread::Builder::new()
+        .name("main".to_owned())
+        .spawn(move || {
+            let err = match mode.as_str() {
+                "token" => property(gen::i32_range(0..=50), |_cx, x| {
+                    prop_assert!(x < 10, "planted pwsh fallback bug");
+                })
+                .failure_dir("none")
+                .run()
+                .expect_err("must fail with planted bug"),
+                "seed_init" => property(gen::i32_range(0..=50), |_cx, _| {
+                    tear_pbt::assume!(false);
+                })
+                .seed(12_345)
+                .failure_dir("none")
+                .run()
+                .expect_err("must fail with FilterTooMuch"),
+                "seed_verify" => property(gen::i32_range(0..=50), |_cx, _| {
+                    tear_pbt::assume!(false);
+                })
+                // Distinct default seed: only `$env:PBT_SEED='12345'` from pwsh can override it.
+                .seed(999)
+                .failure_dir("none")
+                .run()
+                .expect_err("must fail with FilterTooMuch"),
+                other => panic!("unexpected TEAR_TEST_PWSH_MAIN_REPLAY={other}"),
+            };
+            println!("{}", err.format_canonical());
+            panic!("reproduced");
+        })
+        .expect("spawn main-named thread");
+    if handle.join().is_err() {
+        panic!("child main-thread property failed");
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_powershell_replay_command_executes_in_pwsh() {
+    let exe = std::env::current_exe().expect("current test binary");
+
+    // 1. Trigger a real failure via `StdEnv::identity` + `FailureReport::format_canonical()`,
+    //    then pass the printed `Replay natively:` line verbatim to `pwsh -NoProfile -Command`.
+    let mut token_init = std::process::Command::new(&exe);
+    isolate_pbt_env(&mut token_init)
+        .args([
+            "--exact",
+            "main_thread_fallback_replay_child",
+            "--nocapture",
+        ])
+        .env("TEAR_TEST_PWSH_MAIN_REPLAY", "token");
+    let init_out = token_init.output().expect("spawn initial token child");
+    assert!(!init_out.status.success(), "planted bug must fail");
+    let init_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let (tok, _) = extract_native_replay_tok_and_cmd(&init_combined);
+    let dec = tear_pbt::decode_token(&tok).expect("decode emitted token");
+    let ps_cmd = init_combined
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("Replay natively:"))
+        .expect("Replay natively line")
+        .trim();
+
+    let mut pwsh_token = std::process::Command::new("pwsh");
+    isolate_pbt_env(&mut pwsh_token)
+        .args(["-NoProfile", "-Command", ps_cmd])
+        .env("TEAR_TEST_PWSH_MAIN_REPLAY", "token");
+    let pwsh_out = match pwsh_token.output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("spawn pwsh: {e}"),
+    };
+    assert!(
+        !pwsh_out.status.success(),
+        "PowerShell replay command must reproduce the failure:\n{ps_cmd}"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pwsh_out.stdout),
+        String::from_utf8_lossy(&pwsh_out.stderr)
+    );
+    assert!(
+        combined.contains("running 1 test"),
+        "pwsh replay must run 1 test:\n{combined}"
+    );
+    assert!(
+        combined.contains("Minimal counterexample:\n    10"),
+        "pwsh replay must reproduce counterexample 10:\n{combined}"
+    );
+    assert_eq!(
+        extract_verdict_seed(&combined),
+        dec.seed,
+        "pwsh replay must keep the token's trial seed:\n{combined}"
+    );
+
+    // 2. Trigger a tokenless `FilterTooMuch` failure so `format_canonical()` prints a real
+    //    `Replay seed:` line, then execute it verbatim in `pwsh` against a different default seed.
+    let mut seed_init = std::process::Command::new(&exe);
+    isolate_pbt_env(&mut seed_init)
+        .args([
+            "--exact",
+            "main_thread_fallback_replay_child",
+            "--nocapture",
+        ])
+        .env("TEAR_TEST_PWSH_MAIN_REPLAY", "seed_init");
+    let seed_init_out = seed_init.output().expect("spawn initial seed child");
+    assert!(!seed_init_out.status.success(), "FilterTooMuch must fail");
+    let seed_init_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&seed_init_out.stdout),
+        String::from_utf8_lossy(&seed_init_out.stderr)
+    );
+    let ps_seed_cmd = seed_init_combined
+        .lines()
+        .find_map(|l| l.trim_start().strip_prefix("Replay seed:"))
+        .expect("Replay seed line")
+        .trim();
+    assert!(
+        ps_seed_cmd.starts_with("$env:PBT_SEED='12345'; "),
+        "expected PowerShell Replay seed line, got: {ps_seed_cmd}"
+    );
+
+    let mut pwsh_seed = std::process::Command::new("pwsh");
+    isolate_pbt_env(&mut pwsh_seed)
+        .args(["-NoProfile", "-Command", ps_seed_cmd])
+        .env("TEAR_TEST_PWSH_MAIN_REPLAY", "seed_verify");
+    let seed_out = pwsh_seed.output().expect("spawn pwsh for seed replay");
+    assert!(
+        !seed_out.status.success(),
+        "PowerShell seed replay command must reproduce the failure:\n{ps_seed_cmd}"
+    );
+    let seed_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&seed_out.stdout),
+        String::from_utf8_lossy(&seed_out.stderr)
+    );
+    assert_eq!(
+        extract_verdict_seed(&seed_combined),
+        12_345,
+        "pwsh seed replay must override default seed 999 with PBT_SEED=12345:\n{seed_combined}"
     );
 }
