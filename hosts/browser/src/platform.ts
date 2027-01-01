@@ -758,12 +758,22 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
 
   private async firstFrame(page: Page): Promise<void> {
     const document = this.documents.get(page);
-    if (document === undefined || document.drawn) return;
+    if (document === undefined || (document.drawn && !document.drawing)) return;
     const first = async () => {
       const { ended } = this.frames;
       await Promise.race([this.popupsReady(), ended]);
       const cdp = page === this.pageRef ? this.cdp : this.popupCdps.get(page);
-      if (cdp) await Promise.race([this.plainFrame(page, cdp), ended]);
+      if (!cdp) return;
+      // Right after a reload, Chromium can answer a frame that the new document had no part in. A frame it did take part in is
+      // the last one, as more would change the order of its tasks.
+      const until = Date.now() + 2000;
+      const own = await Promise.race([page.evaluateHandle(() => {
+        const frame = { drawn: false };
+        void (globalThis as unknown as ShimGlobal).__tearWaitFrame!().then(() => { frame.drawn = true; });
+        return frame;
+      }).catch(() => null), ended]);
+      do await Promise.race([this.plainFrame(page, cdp), ended]);
+      while (Date.now() < until && await Promise.race([own?.evaluate((frame) => !frame.drawn).catch(() => false), ended]));
     };
     await (document.drawing ??= first().finally(() => { delete document.drawing; }));
   }

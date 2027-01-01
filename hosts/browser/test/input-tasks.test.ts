@@ -558,6 +558,25 @@ test.skipIf(process.platform === "darwin")("a popup's first frame waits for the 
   }
 }, 60_000);
 
+// Under load, Chromium answers a frame right after a reload without the new document.
+test.skipIf(process.platform === "darwin")("a popup's key press waits for a frame that its document draws", async () => {
+  const h = harness(host);
+  await h.open();
+  let restore = () => {};
+  try {
+    ok(await h.act(async (page: Page) => {
+      await openPopup(page);
+      const until = Date.now() + 200;
+      restore = await intercept(page, async (method, send) => method === "HeadlessExperimental.beginFrame" && Date.now() < until ? {} : send());
+      await popupOf(page).press("#post", "Enter");
+    }));
+    expect(await h.observe<string[]>()).toEqual(["message"]);
+  } finally {
+    restore();
+    await h.close();
+  }
+}, 60_000);
+
 describe.skipIf(process.platform === "darwin")("an act that times out while it waits for a frame leaves nothing running", () => {
   for (const [name, run] of [
     ["during the act", async (_page, hold) => { hold(); await Bun.sleep(300); }],
