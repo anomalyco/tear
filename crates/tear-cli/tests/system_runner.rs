@@ -467,6 +467,7 @@ fn bun_hosts_reading_process_pid_run_twice_the_same() {
     let p = project();
     // Each host process is fresh in both runs, so a real PID in a request header or a response
     // body would differ; under js() every node reads a PID derived from its host's name.
+    // The server also answers with the client's `server.requestIP()`, whose port is the same too.
     let (code, r) = tear(
         p.path(),
         &[

@@ -281,6 +281,8 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
   private readonly wsClients = new Map<string, TearClientWebSocket>();
   private readonly wsServers = new Map<string, TearServerWebSocket>();
   private readonly upgrades = new WeakMap<Request, PendingUpgrade>();
+  /** The connection of each inbound request; a WebSocket upgrade has one once refused. */
+  private readonly requestConns = new WeakMap<Request, ServerConn>();
   /** Upgrades the fetch handler hasn't answered yet, by connection. */
   private readonly pendingUpgrades = new Map<string, PendingUpgrade>();
   private topics = new Topics();
@@ -1011,7 +1013,14 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
         if (self.handler?.server === server) self.handler = current = self.bunHandler(next, server, current);
         return server;
       },
-      requestIP: () => null,
+      requestIP(req: Request) {
+        if (!(req instanceof Request)) throw new TypeError("server.requestIP() expects a Request object");
+        const s = self.requestConns.get(req);
+        const up = self.upgrades.get(req);
+        const open = s !== undefined ? s.state !== "closed" && !s.ended && !s.failed : up !== undefined && !up.cancelled && up.upgraded === null;
+        // The address and port `node:http`'s stand-in gives for a client.
+        return open ? { address: "127.0.0.1", family: "IPv4", port: 0 } : null;
+      },
       timeout: () => {},
       /** The stand-in `server.upgrade()`: accepts the `ws-open` this request carries. */
       upgrade(req: Request, opts: { data?: unknown; headers?: ConstructorParameters<typeof Headers>[0] } = {}) {
@@ -1357,6 +1366,7 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
     const init: RequestInit = { method: m.method, headers: webHeaders(m.headers), signal: s.abort.signal };
     if (m.body !== null && m.method !== "GET" && m.method !== "HEAD") init.body = bytesOf(m.body);
     const req = new Request(m.url, init);
+    this.requestConns.set(req, s);
     const ran = await this.run(async () => {
       let res: unknown;
       if (handler.kind === "node") {
@@ -1453,7 +1463,9 @@ export class JsPlatform<App = unknown, Action = unknown, Snap = unknown> impleme
       if (pending.cancelled) return;
       const up = pending.upgraded;
       if (up === null) {
-        this.respond(this.serverConn(m, abort), res);
+        const s = this.serverConn(m, abort);
+        this.requestConns.set(req, s);
+        this.respond(s, res);
         return;
       }
       if (res instanceof Response) this.checkFailed("response-twice", `${m.conn}: the fetch handler upgraded the request and also returned a Response`);

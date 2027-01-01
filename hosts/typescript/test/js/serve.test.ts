@@ -452,6 +452,69 @@ describe("js(): Bun.serve routes", () => {
     await host.close();
   });
 
+  const ip = { address: "127.0.0.1", family: "IPv4", port: 0 };
+
+  test("server.requestIP() gives the address of a request until it's answered", async () => {
+    let seen: unknown[] = [];
+    let last!: Request;
+    const answer = async (req: Request, server: Bun.Server<unknown>) => {
+      last = req;
+      seen = [server.requestIP(req)];
+      await null;
+      seen.push(server.requestIP(req), server.requestIP(req.clone()), server.requestIP(new Request(req.url)));
+      setImmediate(() => seen.push(server.requestIP(req)));
+      return new Response(new URL(req.url).pathname === "/whole" ? "whole" : new ReadableStream({ start: (c) => c.enqueue("part") }));
+    };
+    h = drive(
+      js<Bun.Server<unknown>, null>({
+        runtime: builtins(),
+        start: () => Bun.serve({ routes: { "/whole": answer }, fetch: answer }),
+        act: (server) => {
+          expect(() => server.requestIP({} as Request)).toThrow(TypeError);
+          return server.requestIP(last);
+        },
+      }),
+      "server",
+    );
+    ok(await h.open());
+    ok(await h.deliver(msg.request("client/0", "client", "server", "GET", "http://server.tear.test/whole")));
+    expect([...seen, ok(await h.act(null)).result]).toEqual([ip, ip, null, null, null, null]);
+    ok(await h.deliver(msg.request("client/1", "client", "server", "GET", "http://server.tear.test/stream")));
+    expect([...seen, ok(await h.act(null)).result]).toEqual([ip, ip, null, null, ip, ip]);
+    ok(await h.deliver(msg.reset("client/1", "client", "server")));
+    expect(ok(await h.act(null)).result).toBeNull();
+  });
+
+  test("server.requestIP() gives the address of a WebSocket upgrade until it's accepted or refused", async () => {
+    const seen: unknown[] = [];
+    let last!: Request;
+    h = drive(
+      js<Bun.Server<unknown>, null>({
+        runtime: builtins(),
+        start: () =>
+          Bun.serve({
+            async fetch(req, server) {
+              last = req;
+              await null;
+              seen.push(server.requestIP(req));
+              const upgraded = new URL(req.url).pathname === "/ws" && server.upgrade(req, { data: undefined });
+              seen.push(server.requestIP(req));
+              return upgraded ? undefined : new Response("no", { status: 400 });
+            },
+            websocket: { message() {} },
+          }),
+        act: (server) => server.requestIP(last),
+      }),
+      "server",
+    );
+    ok(await h.open());
+    for (const [i, path] of ["/ws", "/no"].entries()) {
+      ok(await h.deliver({ conn: `client/${i}`, from: "client", to: "server", kind: "ws-open", url: `ws://server.tear.test${path}`, protocols: [] }));
+      seen.push(ok(await h.act(null)).result);
+    }
+    expect(seen).toEqual([ip, null, null, ip, ip, null]);
+  });
+
   test("a route's handler can upgrade a WebSocket", async () => {
     h = serving({ routes: { "/ws/:room": (req: Bun.BunRequest, server: Bun.Server<unknown>) => void server.upgrade(req, { data: req.params }) }, websocket: { open: (ws: { data: unknown; send(s: string): void }) => ws.send(JSON.stringify(ws.data)), message() {} } });
     ok(await h.open());
