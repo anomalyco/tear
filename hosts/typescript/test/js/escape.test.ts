@@ -102,8 +102,8 @@ describe("js(): everything that escapes fails as unhooked-traffic", () => {
 
   test("outside a trial the built-ins are themselves again", async () => {
     const { spawnSync } = await import("node:child_process");
-    expect(spawnSync("true").status).toBe(0);
-    expect(Bun.spawnSync(["true"]).exitCode).toBe(0);
+    expect(spawnSync(process.execPath, ["-e", ""]).status).toBe(0);
+    expect(Bun.spawnSync([process.execPath, "-e", ""]).exitCode).toBe(0);
   });
 });
 

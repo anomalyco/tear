@@ -349,7 +349,7 @@ describe("appJson gives the naive bigint-refusing stringify's exact text or erro
     // appJson is exactly the old JSON.stringify(value, rejectBigint).
     const script = `
       delete Error.isError;
-      const { appJson } = await import(${JSON.stringify(new URL("../../src/system/protocol.ts", import.meta.url).pathname)});
+      const { appJson } = await import(${JSON.stringify(new URL("../../src/system/protocol.ts", import.meta.url).href)});
       const out = (f) => { try { return "sent " + f(); } catch (e) { return e; } };
       const traps = [];
       const proxy = new Proxy(new TypeError("JSON.stringify cannot serialize BigInt."), {
@@ -372,7 +372,7 @@ describe("appJson gives the naive bigint-refusing stringify's exact text or erro
   });
 
   test("on Node, a stand-in `Bun` global neither breaks the import nor turns the fast path on", () => {
-    const protocol = JSON.stringify(new URL("../../src/system/protocol.ts", import.meta.url).pathname);
+    const protocol = JSON.stringify(new URL("../../src/system/protocol.ts", import.meta.url).href);
     const probe = (setup: string) => {
       const script = `${setup}
         const { appJson } = await import(${protocol});
@@ -390,7 +390,7 @@ describe("appJson gives the naive bigint-refusing stringify's exact text or erro
   test("a BigInt.prototype.toJSON present while the module loads doesn't change how a bigint is refused later", () => {
     const script = `
       BigInt.prototype.toJSON = () => "ok";
-      const { appJson } = await import(${JSON.stringify(new URL("../../src/system/protocol.ts", import.meta.url).pathname)});
+      const { appJson } = await import(${JSON.stringify(new URL("../../src/system/protocol.ts", import.meta.url).href)});
       delete BigInt.prototype.toJSON;
       try { appJson({ n: 1n }); console.log("sent"); } catch (e) { console.log(e.constructor.name + ": " + e.message); }
     `;

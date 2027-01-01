@@ -217,7 +217,7 @@ test("takes a cache lock whose dead holder left it behind", async () => {
   try {
     const lock = path.join(root, "v8-4-13-000000000000000000000000.lock");
     mkdirSync(lock, { mode: 0o700 });
-    const dead = Bun.spawn({ cmd: ["true"], stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    const dead = Bun.spawn({ cmd: [process.execPath, "-e", ""], stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     await dead.exited;
     writeFileSync(path.join(lock, "pid"), String(dead.pid));
 

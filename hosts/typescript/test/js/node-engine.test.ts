@@ -987,7 +987,11 @@ function watchedHost() {
   );
   // `effect` resolves from the repository's copy.
   mkdirSync(join(dir, "node_modules"), { recursive: true });
-  symlinkSync(join(import.meta.dir, "..", "..", "node_modules", "effect"), join(dir, "node_modules", "effect"));
+  symlinkSync(
+    join(import.meta.dir, "..", "..", "node_modules", "effect"),
+    join(dir, "node_modules", "effect"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
   return Object.assign(nodeHost(join(dir, "host.ts"), [], dir), {
     /** The same app on `effectHost()`, no platform: escapes go to the watch alone. */
     effectHost: () => nodeHost(join(dir, "effect-host.ts"), [], dir, [...NODE_IMPORTS.slice(0, 5), "--import", pathToFileURL(join(src, "system", "preload-builtins.ts")).href]),
@@ -1097,7 +1101,11 @@ describe("ws on Node under effectHost()", () => {
       ].join("\n"),
     );
     mkdirSync(join(dir, "node_modules"), { recursive: true });
-    symlinkSync(join(import.meta.dir, "..", "..", "node_modules", "effect"), join(dir, "node_modules", "effect"));
+    symlinkSync(
+      join(import.meta.dir, "..", "..", "node_modules", "effect"),
+      join(dir, "node_modules", "effect"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
     const imports = [...NODE_IMPORTS.slice(0, 5), "--import", pathToFileURL(join(src, "system", "preload-builtins.ts")).href];
     return nodeHost(join(dir, "host.ts"), [], dir, imports);
   }
@@ -1226,7 +1234,11 @@ describe("an Effect HTTP server on Node under pure effectHost()", () => {
       ].join("\n"),
     );
     mkdirSync(join(dir, "node_modules"), { recursive: true });
-    symlinkSync(join(import.meta.dir, "..", "..", "node_modules", "effect"), join(dir, "node_modules", "effect"));
+    symlinkSync(
+      join(import.meta.dir, "..", "..", "node_modules", "effect"),
+      join(dir, "node_modules", "effect"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
     const imports = [...NODE_IMPORTS.slice(0, 5), "--import", pathToFileURL(join(src, "system", "preload-builtins.ts")).href];
     return nodeHost(join(dir, "host.ts"), [], dir, imports);
   }

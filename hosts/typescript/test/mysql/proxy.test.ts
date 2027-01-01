@@ -90,18 +90,18 @@ async function waits(trial: MysqlTrial): Promise<void> {
   }
 }
 
-beforeAll(async () => {
-  host = mysqlServer({ setup: migrate });
-  // Start the owned server once for the whole file (the first trial runs the setup callback).
-  const trial = await host.trial();
-  await trial.close();
-}, 180_000);
-
-afterAll(async () => {
-  await host.close();
-}, 60_000);
-
 describeMysql("the MySQL proxy host", () => {
+  beforeAll(async () => {
+    host = mysqlServer({ setup: migrate });
+    // Start the owned server once for the whole file (the first trial runs the setup callback).
+    const trial = await host.trial();
+    await trial.close();
+  }, 180_000);
+
+  afterAll(async () => {
+    await host.close();
+  }, 60_000);
+
   test("mysql2 query, execute and statement reuse relay unchanged", async () => {
     // Catches: done() at the first response packet (the relay would meet its own reply as an
     // orphan and drop the connection), and COM_STMT_EXECUTE treated as housekeeping (a prepared
