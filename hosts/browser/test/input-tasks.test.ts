@@ -462,6 +462,21 @@ for (const [device, event] of [["keyboard", "keyup"], ["mouse", "mouseup"]] as c
   }, 60_000);
 }
 
+describe.skipIf(process.platform === "darwin")("a mouse move in a popup arrives, and its act ends", () => {
+  for (const [name, move] of [
+    ["page.mouse", (popup) => popup.mouse.move(5, 5)],
+    ["CDP", async (popup) => (await popup.context().newCDPSession(popup)).send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5 })],
+  ] as [string, (popup: Page) => Promise<unknown>][]) test(name, async () => {
+    const run = async (page: Page) => {
+      if (page.context().pages().length === 1) await openPopup(page);
+      await popupOf(page).evaluate("addEventListener('mousemove', () => log.push('mousemove'))");
+      await move(popupOf(page));
+    };
+    expect(await fastAndSlow(run)).toEqual([["mousemove"], ["mousemove"]]);
+    expect(await fastAndSlow(run, openPopup)).toEqual([["mousemove"], ["mousemove"]]);
+  }, 60_000);
+});
+
 describe.skipIf(process.platform === "darwin")("input to a popup in the act that opens it, and again after a reload", () => {
   for (const [name, press] of [
     ["page.keyboard", async (popup) => {

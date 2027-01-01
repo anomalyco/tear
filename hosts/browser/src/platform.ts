@@ -818,9 +818,11 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       const proto = Object.getPrototypeOf(session) as { send(...args: [method: string, params?: object, options?: object]): Promise<never> };
       const send = (method: string, params?: object, options?: object) => {
         const sent = proto.send.call(session, method, params, options);
+        const type = (params as { type?: string } | undefined)?.type;
+        if (type === "mouseMoved") return this.whileWaiting(page, false, sent);
         if (method !== "Input.dispatchTouchEvent") return sent;
         const { waiting } = this;
-        const moved = (params as { type?: string } | undefined)?.type === "touchMove";
+        const moved = type === "touchMove";
         return this.whileWaiting(page, true, moved ? sent.then((r) => this.commitScroll(page, waiting).then(() => r)) : sent);
       };
       session.send = (method: string, params?: object, options?: object) => {
@@ -859,7 +861,9 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     popup.frames().forEach(watch);
     popup.on("frameattached", watch);
     wrap(popup.keyboard, ["down", "up", "press", "type"], afterFrame);
-    wrap(popup.mouse, ["move", "down", "up", "click"], afterFrame);
+    wrap(popup.mouse, ["down", "up", "click"], afterFrame);
+    // Chromium answers a mouse move at the next frame.
+    wrap(popup.mouse, ["move"], (send) => this.whileWaiting(popup, false, afterFrame(send)));
   }
 
   async deliver(node: string, item: WireMessage | "timers", _schedule: Schedule | undefined): Promise<void> {
