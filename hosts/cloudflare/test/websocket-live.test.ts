@@ -6,7 +6,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { addressed } from "@tear/host/effect";
 import type { Schedule, ScheduleLog } from "@tear/host/system";
-import { TearWebSocket, validateCloseCode } from "../src/websocket.ts";
+import { TearWebSocket, WebSocketPair, validateCloseCode } from "../src/websocket.ts";
+import { bufferCases } from "./fixtures/buffers.ts";
 import { log } from "./fixtures/log.ts";
 import { MS, Rig, T0, fixtureHost } from "./helpers.ts";
 
@@ -420,6 +421,17 @@ test("a buffer over shared memory is sent as its bytes, as on workerd", () => {
   ws.bind("c", { send: (body) => sent.push(body), close: () => {} });
   ws.send(shared as unknown as ArrayBuffer);
   expect(sent).toEqual([{ bytes: Buffer.from([255, 1]).toString("base64") }]);
+});
+
+test("a pair end sends the bytes workerd reads from a detached, resized, overridden or shared buffer", () => {
+  const { values, bytes, overwrite } = bufferCases();
+  const sent: unknown[] = [];
+  const server = new WebSocketPair()[1];
+  // Sent before the 101, so the frames wait for the connection.
+  for (const value of Object.values(values)) server.send(value);
+  overwrite();
+  server.bind("c", { send: (body) => sent.push(body), close: () => {} });
+  expect(sent).toEqual(Object.values(bytes).map((b) => ({ bytes: Buffer.from(b).toString("base64") })));
 });
 
 test("close codes match workerd's range", () => {

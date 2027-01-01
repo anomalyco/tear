@@ -3,8 +3,8 @@
  * `WebSocketRequestResponsePair`, `new Response(null, { status: 101, webSocket })`, `caches`,
  * and the socket objects a Durable Object accepts with the hibernation API (`ctx.acceptWebSocket`).
  */
-import { types } from "node:util";
 import type { Body } from "@tear/host/system";
+import { bufferBytes } from "./buffers.ts";
 import { bytesOf, forgetRefusals } from "./wire.ts";
 
 export const READY_CONNECTING = 0;
@@ -22,7 +22,8 @@ export interface SocketSink {
 
 function frame(data: string | ArrayBuffer | ArrayBufferView): Body {
   if (typeof data === "string") return { text: data };
-  const bytes = types.isAnyArrayBuffer(data) ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  // A value the types refuse sends what it always has here, usually an empty frame.
+  const bytes = bufferBytes(data) ?? new Uint8Array((data as ArrayBufferView).buffer, (data as ArrayBufferView).byteOffset, (data as ArrayBufferView).byteLength);
   return { bytes: Buffer.from(bytes).toString("base64") };
 }
 

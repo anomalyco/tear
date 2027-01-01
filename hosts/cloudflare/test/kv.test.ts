@@ -5,7 +5,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { addressed } from "@tear/host/effect";
 import type { Schedule } from "@tear/host/system";
-import { KV_STALE_MS } from "../src/kv.ts";
+import { KV_STALE_MS, KvStore } from "../src/kv.ts";
+import { bufferCases } from "./fixtures/buffers.ts";
 import { MS, Rig, fixtureHost } from "./helpers.ts";
 
 let rig: Rig | null = null;
@@ -22,6 +23,18 @@ async function open(): Promise<Rig> {
 
 const text = (r: Rig, c: string) => JSON.parse(r.response(c)!.text);
 
+/** A store of its own, called directly: its namespace takes values a request can't carry. */
+function openStore(r: Rig) {
+  const store = new KvStore("T", `${r.dataDir}/kv-test.sqlite`);
+  const kv = store.namespace({
+    node: "worker",
+    nowNs: () => r.T,
+    io: (_label, fn) => Promise.resolve().then(fn),
+    choose: () => 0,
+  });
+  return { store, kv };
+}
+
 describe("the API", () => {
   test("put, get, delete; the writer reads its own write", async () => {
     const r = await open();
@@ -35,15 +48,7 @@ describe("the API", () => {
 
   test("getWithMetadata, list with prefix, limit and cursor, json and arrayBuffer reads, validation", async () => {
     const r = await open();
-    const ctx = {
-      node: "worker",
-      nowNs: () => r.T,
-      io: <T>(_l: string, f: () => T | Promise<T>) => Promise.resolve().then(f),
-      choose: () => 0,
-    };
-    const { KvStore } = await import("../src/kv.ts");
-    const store = new KvStore("T", `${r.dataDir}/kv-test.sqlite`);
-    const kv = store.namespace(ctx);
+    const { store, kv } = openStore(r);
     await kv.put("a", "1", { metadata: { m: 1 } });
     await kv.put("b", "{\"x\":2}");
     await kv.put("c", new Uint8Array([1, 2]));
@@ -86,6 +91,71 @@ describe("the API", () => {
     await kv.put("t", "x", { expirationTtl: 60 });
     r.T += 61_000n * MS;
     expect(await kv.get("t")).toBeNull();
+    store.close();
+  });
+
+  test("put() stores the bytes workerd reads from a detached, resized, overridden or shared buffer", async () => {
+    const { store, kv } = openStore(await open());
+    const { values, bytes, overwrite } = bufferCases();
+    const puts = Object.entries(values).map(([name, value]) => kv.put(name, value));
+    overwrite();
+    await Promise.all(puts);
+    const stored: Record<string, number[]> = {};
+    for (const name of Object.keys(values)) {
+      const got = await kv.get(name, "arrayBuffer");
+      expect(got).toBeInstanceOf(ArrayBuffer);
+      stored[name] = [...new Uint8Array(got as ArrayBuffer)];
+    }
+    expect(stored).toEqual(bytes);
+    // Overridden Uint8Array.prototype.slice / constructor and a Proxy prototype on a genuine buffer
+    // must not leak post-put mutations or trigger prototype walks during stream detection.
+    const origSlice = Uint8Array.prototype.slice;
+    const origCtorDesc = Object.getOwnPropertyDescriptor(Uint8Array.prototype, "constructor")!;
+    try {
+      const mut = new Uint8Array([1, 2]);
+      Uint8Array.prototype.slice = function (this: Uint8Array<ArrayBuffer>) { return this; };
+      const pending = kv.put("slice-override", mut.buffer);
+      Uint8Array.prototype.slice = origSlice;
+      mut[0] = 9;
+      await pending;
+      const sliceGot = await kv.get("slice-override", "arrayBuffer");
+      expect(sliceGot).toBeInstanceOf(ArrayBuffer);
+      expect([...new Uint8Array(sliceGot as ArrayBuffer)]).toEqual([1, 2]);
+
+      Object.defineProperty(Uint8Array.prototype, "constructor", {
+        configurable: true,
+        get() { throw new Error("ctor-getter"); },
+      });
+      await kv.put("ctor-override", new Uint8Array([3, 4]));
+      Object.defineProperty(Uint8Array.prototype, "constructor", origCtorDesc);
+      const ctorGot = await kv.get("ctor-override", "arrayBuffer");
+      expect(ctorGot).toBeInstanceOf(ArrayBuffer);
+      expect([...new Uint8Array(ctorGot as ArrayBuffer)]).toEqual([3, 4]);
+    } finally {
+      Uint8Array.prototype.slice = origSlice;
+      Object.defineProperty(Uint8Array.prototype, "constructor", origCtorDesc);
+    }
+    const proxied = new Uint8Array([5, 6]);
+    Object.setPrototypeOf(
+      proxied,
+      new Proxy(Uint8Array.prototype, {
+        getPrototypeOf() { throw new Error("unexpected walk"); },
+      }),
+    );
+    await kv.put("proxy-proto", proxied);
+    const proxyGot = await kv.get("proxy-proto", "arrayBuffer");
+    expect(proxyGot).toBeInstanceOf(ArrayBuffer);
+    expect([...new Uint8Array(proxyGot as ArrayBuffer)]).toEqual([5, 6]);
+    for (const value of [null, undefined, 1, {}, [1]]) {
+      let err: unknown;
+      try {
+        await kv.put("k", value as never);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(TypeError);
+      expect((err as Error).message).toBe("KV put() accepts only strings, ArrayBuffers, ArrayBufferViews, and ReadableStreams as values.");
+    }
     store.close();
   });
 });

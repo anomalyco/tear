@@ -10,10 +10,10 @@
  * one. `list` is always fresh.
  */
 import type { Database } from "bun:sqlite";
+import { copyBufferBytes } from "./buffers.ts";
 import { configureJournal, openDatabase } from "./sqlite.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { types } from "node:util";
 
 /** How long after a write another node may still read the previous value. */
 export const KV_STALE_MS = 60_000;
@@ -222,16 +222,15 @@ export class KvStore {
         // Read before anything is awaited: the options count as they are at the call.
         const { expirationTtl, expiration: expirationAt, metadata: md } = options;
         const metadata = md === undefined ? null : (JSON.stringify(md) ?? null);
+        const raw = typeof value === "string" ? null : copyBufferBytes(value);
         const bytes =
           typeof value === "string"
             ? encoder.encode(value)
-            : types.isAnyArrayBuffer(value)
-              ? new Uint8Array(value.slice(0))
-              : ArrayBuffer.isView(value)
-                ? new Uint8Array(value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength))
-                : value instanceof ReadableStream
-                  ? new Uint8Array(await new Response(value).arrayBuffer())
-                  : null;
+            : raw !== null
+              ? raw
+              : value instanceof ReadableStream
+                ? new Uint8Array(await new Response(value).arrayBuffer())
+                : null;
         if (bytes === null) throw new TypeError("KV put() accepts only strings, ArrayBuffers, ArrayBufferViews, and ReadableStreams as values.");
         const nowS = Number(ctx.nowNs() / 1_000_000_000n);
         let expiration: number | null = null;

@@ -5,7 +5,8 @@
  * a client close reaches `webSocketClose`; `ctx.abort` disconnects with 1006.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { log } from "./fixtures/log.ts";
+import { bufferCases } from "./fixtures/buffers.ts";
+import { log, socketJob } from "./fixtures/log.ts";
 import { Rig, fixtureHost } from "./helpers.ts";
 
 let rig: Rig;
@@ -42,6 +43,21 @@ test("accept, message, evict (hibernation): the socket and its attachment surviv
   await rig.run();
   // A new instance (mem from 1), the same socket and attachment (n from 1 to 2).
   expect(rig.frames(ws).at(-1)).toBe(JSON.stringify({ echo: "again", n: 2, mem: 1, tags: ["room"] }));
+});
+
+test("a hibernatable socket sends the bytes workerd reads from a detached, resized, overridden or shared buffer", async () => {
+  const { values, bytes, overwrite } = bufferCases();
+  socketJob.run = (socket) => {
+    for (const value of Object.values(values)) socket.send(value);
+    overwrite();
+  };
+  const ws = rig.wsOpen("/ws/counter?name=w&tag=room");
+  await rig.run();
+  rig.wsSend(ws, "run");
+  const replies = await rig.run();
+  expect(replies.every((r) => r.ok)).toBe(true);
+  const sent = rig.client.flatMap((m) => (m.conn === ws && m.kind === "ws-message" ? [m.body] : []));
+  expect(sent).toEqual(Object.values(bytes).map((b) => ({ bytes: Buffer.from(b).toString("base64") })));
 });
 
 test("the handshake's headers reach the Worker, and the object it forwards them to", async () => {

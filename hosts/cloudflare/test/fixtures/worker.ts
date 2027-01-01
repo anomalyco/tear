@@ -16,7 +16,7 @@ const workerStreams = new Map<string, ReadableStreamDefaultController<Uint8Array
 const workerStreamCancels: string[] = [];
 const workerEncoder = new TextEncoder();
 
-import { log } from "./log.ts";
+import { log, socketJob } from "./log.ts";
 
 export { log };
 
@@ -657,6 +657,7 @@ export class Probe {
     const a = ws.deserializeAttachment() as { n: number };
     ws.serializeAttachment({ n: a.n + 1 });
     if (msg === "close") ws.close(4000, "bye");
+    else if (msg === "run") socketJob.run(ws);
     else ws.send(JSON.stringify({ echo: msg, n: a.n + 1, mem: this.mem, tags: this.state.getTags(ws) }));
   }
 
