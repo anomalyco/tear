@@ -125,6 +125,8 @@ export async function openWorkerd(transform: Transform = (s) => s): Promise<Prob
     async close() {
       try {
         await mf.dispose()
+        // Miniflare's server may still hold a zero-delay timer, which would fail the next trial in this process.
+        await Bun.sleep(10)
       } finally {
         rmSync(persist, { recursive: true, force: true })
       }
