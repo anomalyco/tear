@@ -642,6 +642,8 @@ export class TearServerResponse extends EventEmitter {
   private controller: ReadableStreamDefaultController<Uint8Array> | null = null;
   private readonly pending: Uint8Array[] = [];
   private ended = false;
+  /** The status committed when the head went out, so later `statusCode` assignments don't flip bodyless mode. */
+  private sentStatus: number | null = null;
 
   private readonly port: HttpPort;
   private readonly conn: string;
@@ -715,7 +717,8 @@ export class TearServerResponse extends EventEmitter {
 
   /** Whether Bun's server ignores written chunks because the response carries no body (HEAD, 204, 304). */
   private hasNoBody(): boolean {
-    return onBun && ((this.req as { method?: string } | null)?.method === "HEAD" || this.statusCode === 204 || this.statusCode === 304);
+    const status = this.sentStatus ?? this.statusCode;
+    return onBun && ((this.req as { method?: string } | null)?.method === "HEAD" || status === 204 || status === 304);
   }
 
   write(chunk: unknown, encoding?: unknown, cb?: () => void): boolean {
@@ -726,7 +729,8 @@ export class TearServerResponse extends EventEmitter {
     }
     const noBody = this.hasNoBody();
     // Before the head goes out: the app can still answer 500 to a chunk the runtime refuses.
-    if (!noBody) {
+    // Bun <1.5.0 still checks falsy chunks (0, NaN, false, 0n) in `write` even on bodyless responses.
+    if (!noBody || (onOldBun && !chunk)) {
       checkChunk("server", chunk);
       if (onBun && types.isStringObject(chunk)) chunk = String(chunk);
     }
@@ -767,6 +771,8 @@ export class TearServerResponse extends EventEmitter {
         cb = encoding as () => void;
         encoding = undefined;
       }
+      // Bun checks falsy chunks (0, NaN, false, 0n) in `end()` even on bodyless responses.
+      if (onBun && !chunk && chunk !== undefined && chunk !== null) checkChunk("server", chunk);
       // To Node anything falsy, such as `0`, is no chunk.
       if (onBun ? chunk !== undefined && chunk !== null : chunk) this.write(chunk, encoding);
     }
@@ -804,6 +810,7 @@ export class TearServerResponse extends EventEmitter {
   private send(): void {
     if (this.headersSent) return;
     this.headersSent = true;
+    this.sentStatus = this.statusCode;
     const pending = this.pending;
     const ended = () => this.ended;
     const body = new ReadableStream<Uint8Array>({

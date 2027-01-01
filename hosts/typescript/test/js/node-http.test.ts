@@ -875,11 +875,18 @@ describe.each(["bun", "node"] as const)("node:http body chunks on %s", (engine) 
     const g = structuredClone(got["server bodyless"]!);
     const w = structuredClone(want["server bodyless"]!);
     if (engine === "bun" && Bun.semver.satisfies(Bun.version, "<1.5.0")) {
-      const late = "205 statusCode write({})";
-      expect(g[late]!.headersSent).toBe(false);
-      expect(w[late]!.headersSent).toBe(true);
-      delete g[late]!.headersSent, delete w[late]!.headersSent;
-      delete g[late]!.body, delete w[late]!.body;
+      for (const late of [
+        "204 statusCode write(0)",
+        "204 statusCode write(false)",
+        "304 statusCode write(NaN)",
+        "HEAD 200 statusCode write(0n)",
+        "205 statusCode write({})",
+      ]) {
+        expect(g[late]!.headersSent).toBe(false);
+        expect(w[late]!.headersSent).toBe(true);
+        delete g[late]!.headersSent, delete w[late]!.headersSent;
+        delete g[late]!.body, delete w[late]!.body;
+      }
     }
     expect(g).toEqual(w);
   });
@@ -940,6 +947,61 @@ test("a Buffer whose byteLength getter throws still propagates on Node, rather t
     clientErr: "boom-getter",
     serverErr: "none",
   });
+});
+
+test("changing statusCode after headers are sent does not toggle bodyless mode on Bun", async () => {
+  const http = await import("node:http");
+  const seen: Record<string, string> = {};
+  const h = track(
+    drive(
+      js<null, string>({
+        start: () => {
+          http.createServer((req, res) => {
+            if (req.url === "/200-to-204-body") {
+              res.write("a");
+              res.statusCode = 204;
+              res.write("b");
+              res.end();
+            } else if (req.url === "/200-to-204-obj") {
+              res.write("a");
+              res.statusCode = 204;
+              try {
+                res.write({} as unknown as string);
+                seen["200-to-204-obj"] = "no-throw";
+              } catch (err) {
+                seen["200-to-204-obj"] = (err as { code?: string }).code ?? "no-code";
+              }
+              res.end("c");
+            } else if (req.url === "/204-to-200-body") {
+              res.writeHead(204);
+              res.statusCode = 200;
+              res.write("b");
+              res.end();
+            } else if (req.url === "/204-to-200-obj") {
+              res.writeHead(204);
+              res.statusCode = 200;
+              res.write({} as unknown as string);
+              seen["204-to-200-obj"] = "ok";
+              res.end();
+            }
+          }).listen(80);
+          return null;
+        },
+      }),
+      "server",
+    ),
+  );
+  ok(await h.open());
+  const r1 = ok(await h.deliver(msg.request("c1", "client", "server", "GET", "http://server.tear.test/200-to-204-body")));
+  expect(json(r1.out)).toMatchObject([{ kind: "response", status: 200, body: { text: "ab" } }]);
+  const r2 = ok(await h.deliver(msg.request("c2", "client", "server", "GET", "http://server.tear.test/200-to-204-obj")));
+  expect(json(r2.out)).toMatchObject([{ kind: "response", status: 200, body: { text: "ac" } }]);
+  expect(seen["200-to-204-obj"]).toBe("ERR_INVALID_ARG_TYPE");
+  const r3 = ok(await h.deliver(msg.request("c3", "client", "server", "GET", "http://server.tear.test/204-to-200-body")));
+  expect(json(r3.out)).toMatchObject([{ kind: "response", status: 204, body: { text: "" } }]);
+  const r4 = ok(await h.deliver(msg.request("c4", "client", "server", "GET", "http://server.tear.test/204-to-200-obj")));
+  expect(json(r4.out)).toMatchObject([{ kind: "response", status: 204, body: { text: "" } }]);
+  expect(seen["204-to-200-obj"]).toBe("ok");
 });
 
 void raw;
