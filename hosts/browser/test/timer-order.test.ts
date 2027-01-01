@@ -459,27 +459,63 @@ describe("timers due in the same millisecond", () => {
     document.body.append(frame);
   })`;
 
-  test("a fetch started by a sandboxed frame's held callback completes after the batch", async () => {
-    const expected = Array.from({ length: 200 }, (_, i) => `timer ${i}`);
-    for (let run = 0; run < 3; run++) {
-      const result = await fire(sandboxedFrame(`
-        setTimeout(() => {
-          parent.postMessage("timer 0", "*");
-          void fetch("/response.txt").then((r) => r.text()).then((text) => parent.postMessage(text, "*"));
-        }, 10);
-        for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("timer " + i, "*"), 10);
-      `), "0", 40);
-      expect(result).toEqual({ log: [...expected, "ok"], nextTimerNs: null });
-    }
-  }, 60_000);
+  for (const [name, before] of [
+    ["", ""],
+    [" that removes other nodes than the body and root", 'document.body.append("text"); document.body.lastChild.remove(); document.head.remove();'],
+  ] as const) {
+    test(`a fetch started by a sandboxed frame's held callback${name} completes after the batch`, async () => {
+      const expected = Array.from({ length: 200 }, (_, i) => `timer ${i}`);
+      for (let run = 0; run < 3; run++) {
+        const result = await fire(sandboxedFrame(`
+          setTimeout(() => {
+            ${before}
+            parent.postMessage("timer 0", "*");
+            void fetch("/response.txt").then((r) => r.text()).then((text) => parent.postMessage(text, "*"));
+          }, 10);
+          for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("timer " + i, "*"), 10);
+        `), "0", 40);
+        expect(result).toEqual({ log: [...expected, "ok"], nextTimerNs: null });
+      }
+    }, 60_000);
+  }
 
-  for (const [name, before, after] of [
-    ["a navigation", "", ""],
-    ["document.open() and a navigation", 'document.open(); document.write("<body>"); document.close();', ""],
-    ["a navigation without a body", "document.body.remove();", 'document.documentElement.append(document.createElement("body"));'],
+  for (const [name, setup, before, after] of [
+    ["a navigation", "", "", ""],
+    ["document.open() and a navigation", "", 'document.open(); document.write("<body>"); document.close();', ""],
+    ["a navigation without a body", "", "document.body.remove();", 'document.documentElement.append(document.createElement("body"));'],
+    ["a navigation while the body is out of the document", "", "const body = document.body; body.remove();", "document.documentElement.append(body);"],
+    ["a navigation while the root is out of the document", "", "const root = document.documentElement; root.remove();", "document.append(root);"],
+    ["document.open() and a navigation with the same body back", "", 'const { body } = document; document.open(); document.write("<body>"); document.body = body;', ""],
+    [
+      "a body removal under overridden prototypes",
+      `const origIter = Array.prototype[Symbol.iterator];
+      Array.prototype[Symbol.iterator] = function () {
+        if (this[0] instanceof MutationRecord) throw new Error("override iter");
+        return origIter.call(this);
+      };
+      Object.prototype[0] = Object.prototype[1] = {};
+      Object.prototype.subtree = true;
+      Object.defineProperty(MutationRecord.prototype, "removedNodes", { get() { return []; } });
+      Object.defineProperty(NodeList.prototype, "length", { get() { return 0; } });
+      if (typeof Navigation === "function") Object.defineProperty(Navigation.prototype, "currentEntry", { get() { return {}; } });
+      const savedBody = document.body, savedRoot = document.documentElement;
+      Object.defineProperty(Document.prototype, "body", { configurable: true, get() { return null; } });
+      Object.defineProperty(Document.prototype, "documentElement", { configurable: true, get() { return null; } });
+      window.dispatchEvent(new Event("DOMContentLoaded"));
+      document.addEventListener("DOMContentLoaded", (e) => e.stopPropagation());`,
+      "savedBody.remove();",
+      "savedRoot.append(savedBody);",
+    ],
+    [
+      "a body removal with Function.prototype.call overridden",
+      "",
+      'const body = document.body; Function.prototype.call = () => { throw new Error("override call"); }; body.remove();',
+      "document.documentElement.append(body);",
+    ],
   ] as const) {
     test(`${name} in a sandboxed frame's held callback ends the batch`, async () => {
       const { log } = await fire(sandboxedFrame(`
+        ${setup}
         setTimeout(() => { parent.postMessage("first", "*"); ${before} location.href = "/child.html"; ${after} }, 10);
         for (let i = 1; i < 200; i++) setTimeout(() => parent.postMessage("stray", "*"), 10);
       `), "0", 40);

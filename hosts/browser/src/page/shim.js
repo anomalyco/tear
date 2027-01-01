@@ -1523,16 +1523,56 @@
   // Opaque-origin frames have no Navigation API, but `beforeunload` fires at the same point.
   // It only ends batching: nothing tells when a mailto: link or stop() ends the navigation,
   // so timers held until then could be stuck. Chromium skips it without a body, and
-  // document.open() removes the listener, so batch only while the parsed body is in place.
-  let parsedBody;
-  if (W.origin === "null") {
-    W.addEventListener("DOMContentLoaded", () => { if (parsedBody === undefined) parsedBody = W.document.body; });
-    W.addEventListener("beforeunload", (event) => { if (event.isTrusted) parsedBody = null; });
+  // document.open() removes the listener and the root, so batch only until the parsed body or
+  // root is removed. A callback can put it back, so observe the removal: its record arrives
+  // in the callback's microtasks, before the next timer.
+  let parsedBody, parsedRoot, drainOpaqueRemovals;
+  const opaqueOrigin = W.origin === "null";
+  const navCurrentEntryGet = W.Navigation && Object.getOwnPropertyDescriptor(W.Navigation.prototype, "currentEntry")?.get;
+  const rawNavCurrentEntry = navCurrentEntryGet ? Function.prototype.call.bind(navCurrentEntryGet) : null;
+  if (opaqueOrigin && !isDetWorker) {
+    const rawDocBody = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Document.prototype, "body").get);
+    const rawDocRoot = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(Document.prototype, "documentElement").get);
+    const rawRemovedNodes = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(W.MutationRecord.prototype, "removedNodes").get);
+    const rawNodeListLength = Function.prototype.call.bind(Object.getOwnPropertyDescriptor(W.NodeList.prototype, "length").get);
+    let disconnect;
+    const endBatch = () => { parsedBody = parsedRoot = null; disconnect(); };
+    const checkRemovals = (records) => {
+      for (let r = 0; r < records.length; r++) {
+        const removed = rawRemovedNodes(records[r]);
+        for (let i = 0, n = rawNodeListLength(removed); i < n; i++) {
+          if (removed[i] === parsedBody || removed[i] === parsedRoot) { endBatch(); return; }
+        }
+      }
+    };
+    const observer = new W.MutationObserver(checkRemovals);
+    const observe = observer.observe.bind(observer);
+    const takeRecords = observer.takeRecords.bind(observer);
+    disconnect = observer.disconnect.bind(observer);
+    drainOpaqueRemovals = () => { if (parsedBody != null) checkRemovals(takeRecords()); };
+    const observeOpts = { __proto__: null, childList: true };
+    rawEtAdd(W, "DOMContentLoaded", (event) => {
+      if (!event.isTrusted || parsedBody !== undefined) return;
+      parsedBody = rawDocBody(W.document);
+      if (parsedBody === null) return;
+      parsedRoot = rawDocRoot(W.document);
+      // Not the subtree: changes inside the body are common and don't matter here.
+      observe(W.document, observeOpts);
+      if (parsedRoot !== null) observe(parsedRoot, observeOpts);
+    }, true);
+    rawEtAdd(W, "beforeunload", (event) => { if (event.isTrusted) endBatch(); });
   }
   const timerRealm = {
     heldTimers, release: releaseHeld, live: timerRealmIsLive, navigating: timerNavigationPending, url: () => W.location.href,
-    canBatch: () => isDetWorker || timerNavigation?.currentEntry != null ||
-      (parsedBody != null && W.document.body === parsedBody),
+    canBatch: () => {
+      if (isDetWorker) return true;
+      if (!opaqueOrigin) {
+        return timerNavigation != null && (rawNavCurrentEntry ? rawNavCurrentEntry(timerNavigation) : timerNavigation.currentEntry) != null;
+      }
+      if (parsedBody == null) return false;
+      drainOpaqueRemovals();
+      return parsedBody != null;
+    },
   };
   let heldOrder = null;
   let markedRawMs = Infinity;
@@ -1731,9 +1771,9 @@
 
   const RealFileReader = W.FileReader;
   const TimerBatchPromise = W.Promise;
-  const addReaderListener = RealFileReader.prototype.addEventListener;
-  const readTimerBatch = RealFileReader.prototype.readAsArrayBuffer;
-  const stopTimerBatch = W.Event.prototype.stopImmediatePropagation;
+  const addReaderListener = Function.prototype.call.bind(RealFileReader.prototype.addEventListener);
+  const readTimerBatch = Function.prototype.call.bind(RealFileReader.prototype.readAsArrayBuffer);
+  const stopTimerBatch = Function.prototype.call.bind(W.Event.prototype.stopImmediatePropagation);
   const emptyTimerBlob = new RealBlob();
   // A FileReader event runs even with virtual time paused. Its native dispatch
   // drains microtasks after each listener without running another browser task.
@@ -1741,19 +1781,19 @@
     return new TimerBatchPromise((resolve) => {
       const reader = new RealFileReader();
       for (let i = 0; i < count; i++) {
-        addReaderListener.call(reader, "loadend", (event) => {
+        addReaderListener(reader, "loadend", (event) => {
           // The previous timer's microtasks can cancel the next timer or navigate.
           const timer = readyHeldTimer(targetMs);
           if (timer?.realm === realm && timer.due === due && realm.canBatch()) {
             realm.release(timer, targetMs);
           } else {
-            stopTimerBatch.call(event);
+            stopTimerBatch(event);
             resolve(moreHeld(targetMs));
           }
         });
       }
-      addReaderListener.call(reader, "loadend", () => resolve(moreHeld(targetMs)));
-      readTimerBatch.call(reader, emptyTimerBlob);
+      addReaderListener(reader, "loadend", () => resolve(moreHeld(targetMs)));
+      readTimerBatch(reader, emptyTimerBlob);
     });
   }
   const queueTimerCallback = W.queueMicrotask.bind(W);

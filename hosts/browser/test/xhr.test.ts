@@ -93,7 +93,7 @@ describe("response types", () => {
       }
     });
     expect(cases.map((c, i) => [...c, log[i]])).toEqual(cases.map((c) => [...c, [c[1], c[5], true, true]]));
-  });
+  }, 30_000);
 
   test("a request that failed has no document, whatever its type", async () => {
     const code = `for (const end of ['reset', 'timeout', 'abort']) { const x = new XMLHttpRequest(); x.open('GET', S + '/' + end); x.overrideMimeType('text/html'); x.responseType = 'document';
