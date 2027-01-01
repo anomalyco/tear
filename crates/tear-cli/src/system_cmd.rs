@@ -16,7 +16,8 @@
 use super::component_build::{build_component, ComponentRef};
 use super::ts_worker::{bun, condition_args, display_path, node, MbtCliResolver};
 use crate::output::{
-    badge, badge_with_masked, shell_word, stack_lines, CliError, CliResult, Outcome, Verdict,
+    badge, badge_with_masked, shell_flag_word, shell_word, stack_lines, CliError, CliResult,
+    Outcome, Verdict,
 };
 use crate::recording;
 use crate::time_budget::{self, Budget};
@@ -2418,13 +2419,17 @@ fn replay_command(
     let conditions = if conditions.is_empty() {
         String::new()
     } else {
-        format!(" --conditions {}", shell_word(&conditions.join(",")))
+        format!(
+            " {}",
+            shell_flag_word("--conditions", &conditions.join(","))
+        )
     };
     format!(
-        "tear test {} --test {}{conditions}{}{masks} --replay {token}",
+        "tear test {} {}{conditions}{}{masks} {}",
         shell_word(file),
-        shell_word(test),
-        opts.bug.flag()
+        shell_flag_word("--test", test),
+        opts.bug.flag(),
+        shell_flag_word("--replay", token),
     )
 }
 
@@ -2466,7 +2471,7 @@ impl BugChoice {
         match self {
             Self::None => String::new(),
             Self::Declared => " --plant-bug".to_owned(),
-            Self::Named(name) => format!(" --bug-name {}", shell_word(name)),
+            Self::Named(name) => format!(" {}", shell_flag_word("--bug-name", name)),
         }
     }
 }
@@ -3409,6 +3414,11 @@ mod tests {
             ),
             "tear test a.system.ts --test chat --plant-bug --masks run --replay T"
         );
+        let expected_condition = if cfg!(windows) {
+            "'@org/source'"
+        } else {
+            "@org/source"
+        };
         assert_eq!(
             replay_command(
                 "a.system.ts",
@@ -3417,7 +3427,9 @@ mod tests {
                 &opts(&["--plant-bug"]),
                 "T"
             ),
-            "tear test a.system.ts --test chat --conditions @org/source --plant-bug --replay T"
+            format!(
+                "tear test a.system.ts --test chat --conditions {expected_condition} --plant-bug --replay T"
+            )
         );
     }
 

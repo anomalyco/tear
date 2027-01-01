@@ -7,7 +7,9 @@ use crate::export_cmd::{
     token_prefix, write_stdout, ExportGenerated, ExportOpts, Runner,
 };
 use crate::file_safety::atomic_write;
-use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
+use crate::output::{
+    shell_flag_word, shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict,
+};
 use crate::system_cmd::{SystemExportReplayRequest, SystemFile};
 use crate::ts_worker::MbtCliResolver;
 use serde_json::{json, Value};
@@ -233,8 +235,7 @@ fn build_system_export_comment(opts: &ExportOpts, file: &str) -> String {
     let mut parts = vec!["tear".to_owned(), "export".to_owned(), shell_word(file)];
     if opts.plant_bug {
         if let Some(ref bn) = opts.bug_name {
-            parts.push("--bug-name".to_owned());
-            parts.push(shell_word(bn));
+            parts.push(shell_flag_word("--bug-name", bn));
         } else {
             parts.push("--plant-bug".to_owned());
         }
@@ -242,15 +243,13 @@ fn build_system_export_comment(opts: &ExportOpts, file: &str) -> String {
     if opts.include_bug {
         parts.push("--include-bug".to_owned());
     }
-    parts.push("--replay".to_owned());
-    parts.push(shell_word(&opts.token));
+    parts.push(shell_flag_word("--replay", &opts.token));
     if opts.runner != Runner::Vitest {
         parts.push("--runner".to_owned());
         parts.push(opts.runner.as_str().to_owned());
     }
     for c in &opts.conditions {
-        parts.push("--conditions".to_owned());
-        parts.push(shell_word(c));
+        parts.push(shell_flag_word("--conditions", c));
     }
     parts.join(" ")
 }
@@ -259,17 +258,14 @@ fn build_system_debug_comment(opts: &ExportOpts, file: &str) -> String {
     let mut parts = vec!["tear".to_owned(), "test".to_owned(), shell_word(file)];
     if opts.plant_bug {
         if let Some(ref bn) = opts.bug_name {
-            parts.push("--bug-name".to_owned());
-            parts.push(shell_word(bn));
+            parts.push(shell_flag_word("--bug-name", bn));
         } else {
             parts.push("--plant-bug".to_owned());
         }
     }
-    parts.push("--replay".to_owned());
-    parts.push(shell_word(&opts.token));
+    parts.push(shell_flag_word("--replay", &opts.token));
     for c in &opts.conditions {
-        parts.push("--conditions".to_owned());
-        parts.push(shell_word(c));
+        parts.push(shell_flag_word("--conditions", c));
     }
     parts.join(" ")
 }

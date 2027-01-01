@@ -7,7 +7,7 @@ use super::test_format as fmt;
 use super::test_targets::{self, Target};
 use super::ts_worker::{MbtCliResolver, TsFileWorker};
 use crate::output::{
-    badge_with_masked, shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict,
+    badge_with_masked, shell_flag_word, CliError, CliResult, GlobalFlags, Outcome, Verdict,
 };
 use crate::time_budget::{self, Budget};
 use serde_json::{json, Value};
@@ -550,13 +550,13 @@ impl Opts {
             BugChoice::None => {}
             BugChoice::Declared => out.push_str(" --plant-bug"),
             BugChoice::Named(name) => {
-                out.push_str(&format!(" --bug-name {}", shell_word(name)));
+                out.push_str(&format!(" {}", shell_flag_word("--bug-name", name)));
             }
         }
         if !self.conditions.is_empty() {
             out.push_str(&format!(
-                " --conditions {}",
-                shell_word(&self.conditions.join(","))
+                " {}",
+                shell_flag_word("--conditions", &self.conditions.join(","))
             ));
         }
         if self.rounds != 0 {
@@ -772,7 +772,7 @@ fn plans_for(targets: &[Target], filters: &[String], opts: &Opts) -> CliResult<V
                 for test in select(&described, filters) {
                     plans.push(Plan {
                         id: test.id.clone(),
-                        target: format!("--host {}", shell_word(command)),
+                        target: shell_flag_word("--host", command),
                         kind: PlanKind::Host {
                             command: command.clone(),
                             test,
@@ -1150,7 +1150,7 @@ fn record(
     token: &str,
     bug: Option<&str>,
 ) -> CliResult<Value> {
-    let rerun = format!(" --test {}{}", shell_word(&plan.id), opts.suffix());
+    let rerun = format!(" {}{}", shell_flag_word("--test", &plan.id), opts.suffix());
     let run = crate::recording::TestRun {
         test_id: &plan.id,
         target: &plan.target,

@@ -378,9 +378,9 @@ EXAMPLES:
 /// conditions).
 pub fn replay_command(target: &str, test: &str, suffix: &str, token: &str) -> String {
     format!(
-        "tear test {target} --test {}{suffix} --replay {}",
-        crate::output::shell_word(test),
-        crate::output::shell_word(token)
+        "tear test {target} {}{suffix} {}",
+        crate::output::shell_flag_word("--test", test),
+        crate::output::shell_flag_word("--replay", token)
     )
 }
 

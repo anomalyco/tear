@@ -3,7 +3,9 @@
 //! regression test that replays the recorded actions through the test itself.
 
 use crate::file_safety::{atomic_write, resolve_path_identity};
-use crate::output::{shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict};
+use crate::output::{
+    shell_flag_word, shell_word, CliError, CliResult, GlobalFlags, Outcome, Verdict,
+};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -689,12 +691,12 @@ pub(crate) fn reject_host_target(command: &str, args: &[String]) -> CliResult<()
     let target = if args[i] == "--host" {
         args.get(i + 1).map_or_else(
             || "--host <cmd>".to_owned(),
-            |cmd| format!("--host {}", shell_word(cmd)),
+            |cmd| shell_flag_word("--host", cmd),
         )
     } else {
-        format!(
-            "--host {}",
-            shell_word(args[i].strip_prefix("--host=").unwrap_or_default())
+        shell_flag_word(
+            "--host",
+            args[i].strip_prefix("--host=").unwrap_or_default(),
         )
     };
     Err(CliError::new(unsupported_target_message(
@@ -1440,23 +1442,20 @@ fn build_export_comment(
         parts.push(shell_word(test_id));
     }
     if let Some(ref bn) = opts.bug_name {
-        parts.push("--bug-name".to_owned());
-        parts.push(shell_word(bn));
+        parts.push(shell_flag_word("--bug-name", bn));
     } else if opts.plant_bug {
         parts.push("--plant-bug".to_owned());
     }
     if opts.include_bug {
         parts.push("--include-bug".to_owned());
     }
-    parts.push("--replay".to_owned());
-    parts.push(shell_word(&opts.token));
+    parts.push(shell_flag_word("--replay", &opts.token));
     if opts.runner != Runner::Vitest {
         parts.push("--runner".to_owned());
         parts.push(opts.runner.as_str().to_owned());
     }
     if let Some(ref title) = opts.name {
-        parts.push("--name".to_owned());
-        parts.push(shell_word(title));
+        parts.push(shell_flag_word("--name", title));
     }
     if opts.rounds {
         parts.push("--concurrency".to_owned());
@@ -1465,8 +1464,7 @@ fn build_export_comment(
         }
     }
     if !opts.conditions.is_empty() {
-        parts.push("--conditions".to_owned());
-        parts.push(shell_word(&opts.conditions.join(",")));
+        parts.push(shell_flag_word("--conditions", &opts.conditions.join(",")));
     }
     sanitize_line_comment(&parts.join(" "))
 }
@@ -1483,12 +1481,10 @@ fn build_debug_comment(
         shell_word(display_file),
     ];
     if include_test {
-        parts.push("--test".to_owned());
-        parts.push(shell_word(test_id));
+        parts.push(shell_flag_word("--test", test_id));
     }
     if let Some(ref bn) = opts.bug_name {
-        parts.push("--bug-name".to_owned());
-        parts.push(shell_word(bn));
+        parts.push(shell_flag_word("--bug-name", bn));
     } else if opts.plant_bug {
         parts.push("--plant-bug".to_owned());
     }
@@ -1499,11 +1495,9 @@ fn build_debug_comment(
         }
     }
     if !opts.conditions.is_empty() {
-        parts.push("--conditions".to_owned());
-        parts.push(shell_word(&opts.conditions.join(",")));
+        parts.push(shell_flag_word("--conditions", &opts.conditions.join(",")));
     }
-    parts.push("--replay".to_owned());
-    parts.push(shell_word(&opts.token));
+    parts.push(shell_flag_word("--replay", &opts.token));
     sanitize_line_comment(&parts.join(" "))
 }
 

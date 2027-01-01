@@ -533,10 +533,10 @@ pub fn single_host_manifest(
         "bug": bug,
         "replayToken": token,
         "replayCommand": format!(
-            "tear test {}{} --replay {}",
+            "tear test {}{} {}",
             run.target,
             run.rerun,
-            crate::output::shell_word(token)
+            crate::output::shell_flag_word("--replay", token)
         ),
         "epochNs": "0",
         "clock": false,
