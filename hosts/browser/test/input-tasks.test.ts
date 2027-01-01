@@ -364,26 +364,56 @@ for (const [device, event] of [["keyboard", "keyup"], ["mouse", "mouseup"]] as c
   }, 60_000);
 }
 
-describe.skipIf(process.platform === "darwin")("input to a popup that loads a new document after its first input", () => {
+describe.skipIf(process.platform === "darwin")("input to a popup in the act that opens it, and again after a reload", () => {
   for (const [name, press] of [
-    ["page.keyboard", (popup) => popup.keyboard.press("Enter")],
-    ["a locator", (popup) => popup.locator("#post").press("Enter")],
+    ["page.keyboard", async (popup) => {
+      await popup.evaluate("document.getElementById('plain').focus()");
+      await popup.keyboard.press("Enter");
+    }],
     ["CDP", async (popup) => {
+      await popup.evaluate("document.getElementById('plain').focus()");
       const cdp = await popup.context().newCDPSession(popup);
       await cdp.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
     }],
+    ["a locator", (popup) => popup.locator("#plain").press("Enter")],
+    ["page.press in a page without height", async (popup) => {
+      await popup.evaluate("document.documentElement.style.cssText = 'height: 0; overflow: hidden'");
+      await popup.press("#plain", "Enter");
+    }],
+    ["a forced click", (popup) => popup.click("#plain", { force: true })],
+    ["clearing a field, which presses Delete", async (popup) => {
+      await popup.evaluate("document.body.innerHTML += '<input id=field value=old oninput=log.push(&quot;click&quot;)>'");
+      await popup.locator("#field").clear();
+    }],
+    ["an element handle", async (popup) => (await popup.$("#plain"))!.press("Enter")],
   ] as [string, (popup: Page) => Promise<void>][]) test(name, async () => {
     const run = async (page: Page) => {
       await openPopup(page);
-      const popup = popupOf(page);
-      await popup.press("#post", "a");
-      await popup.reload();
-      await popup.evaluate("document.getElementById('post').focus()");
-      await press(popup);
+      await press(popupOf(page));
+      await popupOf(page).reload();
+      await press(popupOf(page));
     };
-    expect(await fastAndSlow(run)).toEqual([["message"], ["message"]]);
+    expect(await fastAndSlow(run)).toEqual(Array(2).fill(["click", "click"]));
   }, 60_000);
 });
+
+test("one turn of the wheel in a popup scrolls once in the act that opens it", async () => {
+  for (const ms of [0, 400]) {
+    const h = harness(browser<void, null, number>({ files, observe: (page) => popupOf(page).evaluate("scrollY"), act: async (page) => {
+      await openPopup(page);
+      await popupOf(page).evaluate(tall);
+      await popupOf(page).mouse.wheel(0, 40);
+      await Bun.sleep(ms);
+    } }));
+    await h.open();
+    try {
+      ok(await h.act(null));
+      expect(await h.observe<number>()).toBe(40);
+    } finally {
+      await h.close();
+    }
+  }
+}, 60_000);
 
 // Overlapping frames make Chromium's GPU process exit.
 test.skipIf(process.platform === "darwin")("a popup's first frame waits for the one being drawn", async () => {

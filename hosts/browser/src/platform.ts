@@ -792,6 +792,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
   /**
    * Chromium drops input to a new document in a popup until its first frame. A locator's click waits for frames by itself,
    * but a key press, `page.mouse` and input over CDP don't, so a popup's actions and input wait here for that frame.
+   * Playwright runs no locator handler for a forced click, an element handle or a page without height.
    */
   private drawBeforeInput(popup: Page): void {
     let drawn: Promise<void> | null = null;
@@ -806,13 +807,13 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
     this.firstFrames.set(popup, draw);
     // Playwright goes on with the action once this settles, so it doesn't after a timeout.
     void popup.addLocatorHandler(popup.locator(":root"), () => draw().catch(() => new Promise(() => {})), { noWaitAfter: true }).catch(() => {});
-    for (const [device, names] of [[popup.keyboard, ["down", "up", "press", "type"]], [popup.mouse, ["move", "down", "up", "click", "wheel"]]] as const) {
-      const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<void>>;
+    for (const [device, names] of [[popup.keyboard, ["down", "up", "press", "type"]], [popup.mouse, ["move", "down", "up", "click", "wheel"]], [popup, ["click", "press", "$"]]] as const) {
+      const methods = device as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
       for (const name of names) {
         const send = methods[name]!.bind(device);
         methods[name] = async (...args) => {
           await draw();
-          await send(...args);
+          return send(...args);
         };
       }
     }
