@@ -515,8 +515,7 @@ export class BrowserPlatform<App = void, Action = unknown, Snap = unknown> imple
       policy: "pause",
       initialVirtualTime: this.virtualMs / 1000,
     })) as { virtualTimeTicksBase?: number };
-    // Behind that clock: during a scroll Chromium waits until a frame is a few ms old, and the clock is paused.
-    this.baseFrameTicksMs = Math.max(0, Math.ceil(vtRes.virtualTimeTicksBase ?? 0) - 100);
+    this.baseFrameTicksMs = Math.ceil(vtRes.virtualTimeTicksBase ?? 0) + 1000;
 
     const path = typeof o.url === "function" ? o.url(this.ctx) : (o.url ?? "/");
     const target = new URL(path, this.appUrl());

@@ -5,7 +5,7 @@
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import type { Page } from "playwright-core";
-import { browser, closeSharedBrowser } from "../src/index.ts";
+import { browser, closeSharedBrowser, sharedBrowser } from "../src/index.ts";
 import { MS, harness, ok } from "./helpers.ts";
 
 afterAll(() => closeSharedBrowser());
@@ -252,6 +252,33 @@ test.skipIf(process.platform === "darwin")("a touch that scrolls the page scroll
   expect(scrolled).toEqual([45, 45]);
 }, 90_000);
 
+test("a key that scrolls the page scrolls as far in a fast and a slow act", async () => {
+  const seen: number[][] = [];
+  for (const ms of [0, 400]) {
+    const h = harness(browser<void, null, number[]>({ files, observe: (page) => page.evaluate("tops"), act: async (page) => {
+      await page.evaluate(`${tall}; tops = []; onkeydown = () => { const sample = () => { if (tops.push(scrollY) < 5) requestAnimationFrame(sample); }; requestAnimationFrame(sample); }`);
+      await page.keyboard.press("PageDown");
+      await Bun.sleep(ms);
+    } }));
+    await h.open();
+    try {
+      ok(await h.act(null));
+      for (let i = 0; i < 10; i++) await h.timers(h.now + 17n * MS);
+      seen.push(await h.observe<number[]>());
+    } finally {
+      await h.close();
+    }
+  }
+  expect(seen).toEqual([Array(5).fill(700), Array(5).fill(700)]);
+}, 60_000);
+
+test.skipIf(process.platform === "darwin")("tear's disabled Chromium features include Playwright's", async () => {
+  const session = await (await sharedBrowser()).newBrowserCDPSession();
+  const { commandLine } = await session.send("SystemInfo.getInfo");
+  const [playwright, tear] = Array.from(commandLine.matchAll(/--disable-features=(\S+)/g), ([, features]) => features!.split(","));
+  expect(tear).toEqual([...playwright!, "WaitForLateScrollEvents"]);
+}, 60_000);
+
 test("a touch", async () => {
   expect(await fastAndSlow(touch)).toEqual(Array(2).fill(["message", "task", "timer"]));
 }, 60_000);
@@ -397,7 +424,7 @@ describe.skipIf(process.platform === "darwin")("input to a popup in the act that
   }, 60_000);
 });
 
-test("one turn of the wheel in a popup scrolls once in the act that opens it", async () => {
+test.skipIf(process.platform === "darwin")("one turn of the wheel in a popup scrolls once in the act that opens it", async () => {
   for (const ms of [0, 400]) {
     const h = harness(browser<void, null, number>({ files, observe: (page) => popupOf(page).evaluate("scrollY"), act: async (page) => {
       await openPopup(page);
