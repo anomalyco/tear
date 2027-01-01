@@ -508,6 +508,61 @@ pub struct LinkHost<L> {
     service_steps: Vec<ServiceStepRecord>,
 }
 
+/// Pure Windows verbatim-prefix stripper matching `tear-cli`'s rules: converts `\\?\<drive>:\...`
+/// to `<drive>:\...` and valid `\\?\UNC\<server>\<share>...` to `\\<server>\<share>...`, leaving
+/// non-verbatim paths, device/volume namespaces, bare `\\?\C:`, non-UTF-8 paths, and UNC paths
+/// with malformed root structure (empty `server`/`share`, `.`, `..`, `?`, or `/` in those root
+/// segments) untouched.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    let Some(rest) = s.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(br"UNC\") {
+        let unc_rest = &rest[4..];
+        if let Some((server, after_server)) = unc_rest.split_once('\\') {
+            let share = after_server
+                .split_once('\\')
+                .map_or(after_server, |(s, _)| s);
+            let valid_segment = |seg: &str| {
+                !seg.is_empty() && !matches!(seg, "." | ".." | "?") && !seg.contains('/')
+            };
+            if valid_segment(server) && valid_segment(share) {
+                return PathBuf::from(format!(r"\\{unc_rest}"));
+            }
+        }
+        return path;
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+/// Formats a canonical `record_dir` for the host protocol (`Request::Open.record_dir`): on
+/// Windows, strips the verbatim prefix only when the simplified spelling resolves back to the
+/// exact same canonical directory (`fs::canonicalize(&stripped) == Ok(dir)`), so trailing-dot
+/// directories stay verbatim instead of aliasing a sibling directory. No-op on non-Windows.
+fn host_record_dir_value(dir: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let stripped = strip_windows_verbatim_prefix(dir.to_path_buf());
+        if stripped != dir
+            && std::fs::canonicalize(&stripped)
+                .ok()
+                .as_deref()
+                .is_some_and(|resolved| resolved == dir)
+        {
+            return stripped.to_string_lossy().into_owned();
+        }
+    }
+    dir.to_string_lossy().into_owned()
+}
+
 impl<L: HostLink> LinkHost<L> {
     pub fn new(link: impl Into<L>) -> Self {
         Self {
@@ -803,23 +858,16 @@ impl<L: HostLink> LinkHost<L> {
                 &format!("record directory {}: {e}", dir.display()),
             )
         })?;
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut dir = std::fs::canonicalize(&dir).map_err(|e| {
+        let dir = std::fs::canonicalize(&dir).map_err(|e| {
             self.error(
                 "open",
                 1,
                 &format!("record directory {}: {e}", dir.display()),
             )
         })?;
-        #[cfg(windows)]
-        {
-            let s = dir.to_string_lossy();
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                if !rest.starts_with("UNC\\") {
-                    dir = PathBuf::from(rest);
-                }
-            }
-        }
+        // Keep the native canonical path in `self.record_dir` so repeated trial clears
+        // (`remove_dir_all` / `create_dir_all`) always hit the exact same filesystem object,
+        // even under Windows trailing-dot directories.
         self.record_dir = Some(dir);
         Ok(())
     }
@@ -861,10 +909,7 @@ impl<L: HostLink> LinkHost<L> {
             urls: urls_all.clone(),
             data_dir: self.data_dir.to_string_lossy().into_owned(),
             shared_dir: None,
-            record_dir: self
-                .record_dir
-                .as_deref()
-                .map(|dir| dir.to_string_lossy().into_owned()),
+            record_dir: self.record_dir.as_deref().map(host_record_dir_value),
             test: Some(test.to_owned()),
             bug: self.bug.clone(),
             restart: false,
@@ -1510,20 +1555,10 @@ mod tests {
         }
     }
 
-    /// A path as the host sees it: canonical, without Windows' verbatim prefix.
+    /// A path as the host sees it: canonical, without Windows' verbatim prefix when equivalent.
     fn host_path(path: impl AsRef<Path>) -> String {
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut path = std::fs::canonicalize(path).unwrap();
-        #[cfg(windows)]
-        {
-            let s = path.to_string_lossy();
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                if !rest.starts_with("UNC\\") {
-                    path = PathBuf::from(rest);
-                }
-            }
-        }
-        path.to_string_lossy().into_owned()
+        let path = std::fs::canonicalize(path).unwrap();
+        host_record_dir_value(&path)
     }
 
     impl HostLink for Quiet {
@@ -1814,6 +1849,123 @@ mod tests {
             "the host is told the directory tear made, not the relative path"
         );
         assert!(wanted.is_dir(), "that directory was made for the host");
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_malformed_roots() {
+        for (input, expected) in [
+            (r"\\?\C:\repo\rec\host", r"C:\repo\rec\host"),
+            (r"\\?\c:\repo\rec\host", r"c:\repo\rec\host"),
+            (r"\\?\UNC\srv\share\rec\host", r"\\srv\share\rec\host"),
+            (r"\\?\unc\srv\share\rec\host", r"\\srv\share\rec\host"),
+            (r"\\?\UNC\srv\share", r"\\srv\share"),
+        ] {
+            let out = strip_windows_verbatim_prefix(PathBuf::from(input));
+            assert_eq!(out, PathBuf::from(expected), "input: {input:?}");
+            assert_eq!(
+                strip_windows_verbatim_prefix(out.clone()),
+                out,
+                "idempotent: {input:?}"
+            );
+        }
+        for unchanged in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\rec",
+            r"\\?\pipe\my-pipe",
+            r"\\?\C:",
+            r"\\?\UNC\",
+            r"\\?\UNC\srv",
+            r"\\?\UNC\.\pipe\test",
+            r"\\?\UNC\?\C:\x",
+            r"\\?\UNC\srv\/share",
+            r"C:\repo\rec\host",
+            "/tmp/rec/host",
+        ] {
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(unchanged)),
+                PathBuf::from(unchanged),
+                "should keep unchanged: {unchanged:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_keeps_trailing_dot_record_dir_verbatim_and_isolated_across_trials() {
+        let target_dir = std::env::current_exe()
+            .expect("current test exe")
+            .parent()
+            .expect("target dir")
+            .to_path_buf();
+        let base = tempfile::tempdir_in(target_dir).unwrap();
+        let base_canon = std::fs::canonicalize(base.path()).unwrap();
+        let plain_root = base_canon.join("demo");
+        let dotted_root = base_canon.join("demo.");
+        struct DottedCleanup(PathBuf);
+        impl Drop for DottedCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DottedCleanup(dotted_root.clone());
+
+        let plain_host = plain_root.join("rec/host");
+        let dotted_host = dotted_root.join("rec/host");
+        std::fs::create_dir_all(&plain_host).unwrap();
+        std::fs::create_dir_all(&dotted_host).unwrap();
+        std::fs::write(plain_host.join("plain-keep.txt"), "sentinel").unwrap();
+        std::fs::write(dotted_host.join("stale.png"), "old").unwrap();
+
+        let mut host: LinkHost<Quiet> = LinkHost::new(Quiet::new());
+        host.set_record_dir(Some(&dotted_host));
+        host.open("t", 1, None, &[]).expect("first open");
+        assert!(
+            !dotted_host.join("stale.png").exists(),
+            "stale file in demo.\\rec\\host is cleared"
+        );
+        assert!(
+            plain_host.join("plain-keep.txt").is_file(),
+            "first open must not touch sibling demo\\rec\\host"
+        );
+
+        std::fs::write(dotted_host.join("trial1.png"), "from trial 1").unwrap();
+        host.open("t", 2, None, &[]).expect("second open (--twice)");
+        assert!(
+            !dotted_host.join("trial1.png").exists(),
+            "second open clears demo.\\rec\\host"
+        );
+        assert!(
+            plain_host.join("plain-keep.txt").is_file(),
+            "second open must still never touch sibling demo\\rec\\host"
+        );
+
+        let expected_dotted = std::fs::canonicalize(&dotted_host)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            expected_dotted.starts_with(r"\\?\"),
+            "canonical dotted path should be verbatim: {expected_dotted}"
+        );
+        assert_eq!(
+            host.link().record_dirs,
+            [Some(expected_dotted.clone()), Some(expected_dotted)],
+            "Open.record_dir must stay verbatim for trailing-dot directory"
+        );
+
+        // Ordinary path strips `\\?\` for Open.record_dir while clearing its own directory.
+        let mut plain_link: LinkHost<Quiet> = LinkHost::new(Quiet::new());
+        plain_link.set_record_dir(Some(&plain_host));
+        plain_link.open("t", 1, None, &[]).expect("plain open");
+        let sent_plain = plain_link.link().record_dirs[0].as_ref().unwrap();
+        assert!(
+            !sent_plain.starts_with(r"\\?\"),
+            "ordinary Open.record_dir leaked verbatim prefix: {sent_plain}"
+        );
+        assert_eq!(
+            sent_plain,
+            &strip_windows_verbatim_prefix(std::fs::canonicalize(&plain_host).unwrap())
+                .to_string_lossy()
+        );
     }
 
     /// A link that answers open after a fixed delay, recording every deadline it was given.

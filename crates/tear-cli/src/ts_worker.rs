@@ -2,7 +2,10 @@
 //! and its host runs as a warm Bun process (`bun @tear/mbt/cli host <file> <id>`) that tear drives
 //! over the host protocol.
 
-use crate::output::{with_stack, CliError, CliResult};
+use crate::output::{
+    strip_verbatim_file_and_parent_if_equivalent, strip_verbatim_prefix, with_stack, CliError,
+    CliResult,
+};
 use serde_json::Value;
 use std::collections::{hash_map::Entry, HashMap};
 use std::path::{Path, PathBuf};
@@ -11,21 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tear_mbt_core::test::TestInfo;
 use tear_run::test::SingleTest;
 use tear_run::HostCommand;
-
-#[cfg(windows)]
-fn strip_verbatim(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if !rest.starts_with("UNC\\") {
-            return PathBuf::from(rest);
-        }
-    }
-    p
-}
-#[cfg(not(windows))]
-fn strip_verbatim(p: PathBuf) -> PathBuf {
-    p
-}
 
 pub(super) fn bun() -> String {
     std::env::var("TEAR_BUN")
@@ -67,7 +55,7 @@ fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
     if !out.status.success() {
         return Err(CliError::new(format!(
             "{} needs @anomaly/tear installed (bun add -d @anomaly/tear): {}",
-            dir.display(),
+            strip_verbatim_prefix(dir.to_path_buf()).display(),
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
@@ -76,7 +64,7 @@ fn mbt_cli(dir: &Path, conditions: &[String]) -> CliResult<PathBuf> {
     if cli.is_empty() {
         return Err(CliError::new(format!(
             "resolving @tear/mbt from {}: bun printed no path",
-            dir.display()
+            strip_verbatim_prefix(dir.to_path_buf()).display()
         )));
     }
     Ok(PathBuf::from(cli))
@@ -136,10 +124,11 @@ fn describe_file(file: &Path, dir: &Path, cli: &Path, conditions: &[String]) -> 
     let failed = || {
         let stderr = String::from_utf8_lossy(&run.stderr);
         let stderr = stderr.trim();
+        let display_file = strip_verbatim_prefix(file.to_path_buf());
         CliError::new(if stderr.is_empty() {
-            format!("reading {} failed ({})", file.display(), run.status)
+            format!("reading {} failed ({})", display_file.display(), run.status)
         } else {
-            format!("reading {} failed: {stderr}", file.display())
+            format!("reading {} failed: {stderr}", display_file.display())
         })
     };
     let listed = listed.ok_or_else(failed)?;
@@ -167,7 +156,7 @@ impl TsFileWorker {
     pub(super) fn start(file: &Path, resolver: &mut MbtCliResolver<'_>) -> CliResult<Self> {
         let named = file;
         let file = std::fs::canonicalize(file)
-            .map(strip_verbatim)
+            .map(strip_verbatim_file_and_parent_if_equivalent)
             .map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
         let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
         let (cli, described) = resolver.describe(&file)?;
@@ -182,7 +171,10 @@ impl TsFileWorker {
             })
             .and_then(|v| {
                 serde_json::from_value(v).map_err(|e| {
-                    CliError::new(format!("bad test list from {}: {e}", file.display()))
+                    CliError::new(format!(
+                        "bad test list from {}: {e}",
+                        strip_verbatim_prefix(file.clone()).display()
+                    ))
                 })
             })?;
         if tests.is_empty() {
@@ -235,13 +227,14 @@ impl TsFileWorker {
 /// `file` relative to the working directory when it's under it (and that isn't `/`), else as
 /// it is.
 pub(super) fn display_path(file: &Path) -> String {
+    let file = strip_verbatim_prefix(file.to_path_buf());
     let cwd = std::env::current_dir()
         .ok()
-        .and_then(|d| std::fs::canonicalize(d).ok().map(strip_verbatim))
+        .and_then(|d| std::fs::canonicalize(d).ok().map(strip_verbatim_prefix))
         .filter(|d| d.parent().is_some());
     cwd.and_then(|d| file.strip_prefix(d).ok().map(Path::to_path_buf))
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| file.to_path_buf())
+        .unwrap_or(file)
         .to_string_lossy()
         .into_owned()
 }
@@ -308,6 +301,35 @@ fn private_dir_in(tmp: &Path, sub: &str) -> Result<PathBuf, String> {
     let dir = base.join(sub);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_path;
+    use crate::output::strip_verbatim_prefix;
+    use std::path::Path;
+
+    #[test]
+    fn display_path_relativizes_and_strips_verbatim_prefix() {
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap())
+            .map(strip_verbatim_prefix)
+            .unwrap();
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("output.rs");
+        let canon = std::fs::canonicalize(&file).unwrap();
+        let shown = display_path(&canon);
+        assert!(
+            !shown.starts_with(r"\\?\"),
+            "display_path leaked verbatim prefix: {shown}"
+        );
+        let stripped = strip_verbatim_prefix(canon);
+        if let Ok(expected_rel) = stripped.strip_prefix(&cwd) {
+            assert_eq!(shown, expected_rel.to_string_lossy());
+        } else {
+            assert_eq!(shown, stripped.to_string_lossy());
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

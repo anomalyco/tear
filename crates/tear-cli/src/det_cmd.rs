@@ -1,4 +1,4 @@
-use crate::output::{CliError, CliResult, GlobalFlags, Outcome, Verdict};
+use crate::output::{strip_verbatim_prefix, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use serde_json::{json, Map, Value};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -165,11 +165,12 @@ fn shm_lock_path(shm_path: &Path) -> PathBuf {
 
 fn acquire_shm_lock(shm_path: &Path) -> CliResult<ShmLock> {
     let lock_path = shm_lock_path(shm_path);
+    let display_lock = strip_verbatim_prefix(lock_path.clone());
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| {
             CliError::new(format!(
                 "failed to create directory {}: {e}",
-                parent.display()
+                strip_verbatim_prefix(parent.to_path_buf()).display()
             ))
         })?;
     }
@@ -183,7 +184,7 @@ fn acquire_shm_lock(shm_path: &Path) -> CliResult<ShmLock> {
     let file = opts.open(&lock_path).map_err(|e| {
         CliError::new(format!(
             "failed to open lock file {} for TEAR_SHM {}: {e}",
-            lock_path.display(),
+            display_lock.display(),
             shm_path.display()
         ))
     })?;
@@ -193,7 +194,7 @@ fn acquire_shm_lock(shm_path: &Path) -> CliResult<ShmLock> {
             return Err(CliError::new(format!(
                 "TEAR_SHM {} is already in use (lock {} is held by another tear det exec)",
                 shm_path.display(),
-                lock_path.display()
+                display_lock.display()
             )));
         }
         Err(std::fs::TryLockError::Error(e)) => {

@@ -171,6 +171,128 @@ pub fn shell_flag_word(flag: &str, value: &str) -> String {
     }
 }
 
+/// Strips Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...` and
+/// `\\?\UNC\server\share...` -> `\\server\share...`) so canonicalized paths stay readable in
+/// terminal output, error messages, replay commands, and JSON reports.
+///
+/// No-op on non-Windows targets so Unix paths are never altered. On Windows, leaves
+/// non-verbatim paths, device/volume namespace paths (`\\?\Volume{...}`, `\\?\pipe\...`,
+/// `\\?\Device\...`, `\\?\GLOBALROOT\...`, `\\.\...`), bare drive-volume paths (`\\?\C:`),
+/// non-UTF-8 paths, and UNC paths with malformed root structure (empty `server`/`share`, `.`,
+/// `..`, `?`, or `/` inside the `server` or `share` root segments) untouched.
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix(path)
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+/// Strips a Windows verbatim prefix only when the simplified spelling still resolves to the
+/// exact same canonical filesystem object (`fs::canonicalize(&stripped) == Ok(path)`).
+///
+/// Ordinary drive (`C:\...`) and UNC (`\\server\share\...`) paths pass this check, while
+/// extended-only paths such as trailing-dot directories (`\\?\C:\review\demo.`) whose plain
+/// spelling would silently alias another object (`C:\review\demo`) stay verbatim. Always a
+/// no-op on non-Windows targets.
+pub(crate) fn strip_verbatim_if_equivalent(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let stripped = strip_windows_verbatim_prefix(path.clone());
+        if stripped != path
+            && std::fs::canonicalize(&stripped)
+                .ok()
+                .as_deref()
+                .is_some_and(|resolved| resolved == path.as_path())
+        {
+            return stripped;
+        }
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+/// Like [`strip_verbatim_if_equivalent`], but also requires the simplified path's parent
+/// directory to resolve back to the native path's parent directory.
+///
+/// Used where a child tool (Bun/Node) derives its working directory and module resolution root
+/// from `file.parent()`: if a plain sibling directory holds a file symlink back to the real
+/// file under a trailing-dot directory, the file spellings match while their parent
+/// directories differ, so the path stays verbatim. Always a no-op on non-Windows targets.
+pub(crate) fn strip_verbatim_file_and_parent_if_equivalent(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let stripped = strip_windows_verbatim_prefix(path.clone());
+        if stripped == path {
+            return path;
+        }
+        let file_same = std::fs::canonicalize(&stripped)
+            .ok()
+            .as_deref()
+            .is_some_and(|resolved| resolved == path.as_path());
+        if !file_same {
+            return path;
+        }
+        let parent_same = match (path.parent(), stripped.parent()) {
+            (Some(orig_parent), Some(stripped_parent)) => std::fs::canonicalize(stripped_parent)
+                .ok()
+                .as_deref()
+                .is_some_and(|resolved| resolved == orig_parent),
+            (None, None) => true,
+            _ => false,
+        };
+        if parent_same {
+            stripped
+        } else {
+            path
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+/// Pure Windows verbatim-prefix stripper shared by [`strip_verbatim_prefix`] and cross-platform
+/// unit tests. UNC validation checks the root structure only (rejecting empty `server`/`share`
+/// segments, `.`, `..`, `?`, and `/` in the `server` or `share` segments), not general filename
+/// characters beyond the share root.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    let Some(rest) = s.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(br"UNC\") {
+        let unc_rest = &rest[4..];
+        if let Some((server, after_server)) = unc_rest.split_once('\\') {
+            let share = after_server
+                .split_once('\\')
+                .map_or(after_server, |(s, _)| s);
+            let valid_segment = |seg: &str| {
+                !seg.is_empty() && !matches!(seg, "." | ".." | "?") && !seg.contains('/')
+            };
+            if valid_segment(server) && valid_segment(share) {
+                return PathBuf::from(format!(r"\\{unc_rest}"));
+            }
+        }
+        return path;
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 /// `s` as one POSIX sh word, used on Unix and for persisted files or machine-consumed JSON
 /// fields that must stay byte-identical across operating systems.
 pub(crate) fn shell_word_posix(s: &str) -> String {
@@ -396,8 +518,212 @@ pub fn finish(res: CliResult<Outcome>, flags: &GlobalFlags) -> i32 {
 mod tests {
     use super::{
         shell_flag_word, shell_flag_word_posix, shell_flag_word_powershell, shell_word,
-        shell_word_posix, shell_word_powershell, unquote_shell_word_posix, with_stack,
+        shell_word_posix, shell_word_powershell, strip_verbatim_file_and_parent_if_equivalent,
+        strip_verbatim_if_equivalent, strip_verbatim_prefix, strip_windows_verbatim_prefix,
+        unquote_shell_word_posix, with_stack,
     };
+    use std::path::PathBuf;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drives_unc_devices_and_plain_paths() {
+        for (input, expected) in [
+            (r"\\?\C:\repo\file.ts", r"C:\repo\file.ts"),
+            (r"\\?\c:\repo\file.ts", r"c:\repo\file.ts"),
+            (r"\\?\D:\", r"D:\"),
+            (
+                r"\\?\D:\dir with spaces\it's.ts",
+                r"D:\dir with spaces\it's.ts",
+            ),
+            (r"\\?\C:\项目\测试\app.tear.ts", r"C:\项目\测试\app.tear.ts"),
+            (r"\\?\UNC\srv\share\file.ts", r"\\srv\share\file.ts"),
+            (r"\\?\UNC\srv\share", r"\\srv\share"),
+            (r"\\?\UNC\srv\share\", r"\\srv\share\"),
+            (r"\\?\unc\srv\share\file.ts", r"\\srv\share\file.ts"),
+            (r"\\?\UNC\192.168.1.10\c$\dir", r"\\192.168.1.10\c$\dir"),
+            (r"\\?\UNC\服务器\共享\文件.ts", r"\\服务器\共享\文件.ts"),
+        ] {
+            let stripped = strip_windows_verbatim_prefix(PathBuf::from(input));
+            assert_eq!(stripped, PathBuf::from(expected), "input: {input:?}");
+            assert_eq!(stripped.to_str(), Some(expected), "exact str: {input:?}");
+            assert_eq!(
+                strip_windows_verbatim_prefix(stripped.clone()),
+                stripped,
+                "must be idempotent: {input:?}"
+            );
+        }
+
+        // Device/volume namespaces, malformed UNC/drive verbatim paths, and non-verbatim paths
+        // must be returned unchanged and stay idempotent.
+        for unchanged in [
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\out.json",
+            r"\\?\pipe\my-pipe",
+            r"\\?\Device\HarddiskVolume1\out.json",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\out.json",
+            r"\\?\C:",
+            r"\\?\C:relative\file.ts",
+            r"\\?\C:/forward/file.ts",
+            r"\\?\1:\not-a-drive",
+            r"\\?\UNC\",
+            r"\\?\UNC\srv",
+            r"\\?\UNC\srv\",
+            r"\\?\UNC\\share\file.ts",
+            r"\\?\UNC\srv\\file.ts",
+            r"\\?\UNC\.\pipe\test",
+            r"\\?\UNC\?\C:\x",
+            r"\\?\UNC\..\share\file.ts",
+            r"\\?\UNC\srv\/share",
+            r"\\?\UNC\srv/bad\share",
+            r"\\?\UNC\srv\.\file.ts",
+            r"\\?\UNC\srv\..\file.ts",
+            r"\\?\UNC\srv\?\file.ts",
+            r"\\?\UNC\srv\share/sub",
+            r"\\.\pipe\my-pipe",
+            r"\\.\COM1",
+            r"C:\repo\file.ts",
+            r"\\srv\share\file.ts",
+            "/usr/local/bin/tear",
+            "examples/counter",
+            "",
+        ] {
+            let kept = strip_windows_verbatim_prefix(PathBuf::from(unchanged));
+            assert_eq!(
+                kept,
+                PathBuf::from(unchanged),
+                "should keep unchanged: {unchanged:?}"
+            );
+            assert_eq!(kept.to_str(), Some(unchanged), "exact str: {unchanged:?}");
+            assert_eq!(
+                strip_windows_verbatim_prefix(kept.clone()),
+                kept,
+                "must be idempotent: {unchanged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_preserves_non_utf8_paths() {
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let raw = PathBuf::from(OsString::from_vec(b"\\\\?\\C:\\bad\xff.ts".to_vec()));
+            assert!(raw.to_str().is_none());
+            assert_eq!(strip_windows_verbatim_prefix(raw.clone()), raw);
+        }
+        #[cfg(windows)]
+        {
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = r"\\?\C:\bad_".encode_utf16().collect();
+            wide.push(0xD800); // unpaired UTF-16 surrogate
+            wide.extend(".ts".encode_utf16());
+            let raw = PathBuf::from(OsString::from_wide(&wide));
+            assert!(raw.to_str().is_none());
+            assert_eq!(strip_windows_verbatim_prefix(raw.clone()), raw);
+        }
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_matches_platform() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\C:\repo\file.ts")),
+                PathBuf::from(r"C:\repo\file.ts")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\file.ts")),
+                PathBuf::from(r"\\srv\share\file.ts")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\pipe\my-pipe")),
+                PathBuf::from(r"\\?\pipe\my-pipe")
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from(r"\\?\C:\repo\file.ts")),
+                PathBuf::from(r"\\?\C:\repo\file.ts")
+            );
+            assert_eq!(
+                strip_verbatim_prefix(PathBuf::from("/tmp/repo/file.ts")),
+                PathBuf::from("/tmp/repo/file.ts")
+            );
+        }
+    }
+
+    #[test]
+    fn strip_verbatim_if_equivalent_simplifies_ordinary_paths_and_keeps_trailing_dot_verbatim() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let native = std::fs::canonicalize(&manifest).unwrap();
+        let expected = strip_verbatim_prefix(native.clone());
+        assert_eq!(strip_verbatim_if_equivalent(native.clone()), expected);
+        assert_eq!(
+            strip_verbatim_file_and_parent_if_equivalent(native),
+            expected
+        );
+
+        #[cfg(windows)]
+        {
+            let target_dir = std::env::current_exe()
+                .expect("current test exe")
+                .parent()
+                .expect("target dir")
+                .to_path_buf();
+            let base = tempfile::tempdir_in(target_dir).unwrap();
+            let base_canon = std::fs::canonicalize(base.path()).unwrap();
+            let plain_dir = base_canon.join("demo");
+            let dotted_dir = base_canon.join("demo.");
+            struct DottedCleanup(PathBuf);
+            impl Drop for DottedCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = DottedCleanup(dotted_dir.clone());
+            std::fs::create_dir_all(&plain_dir).unwrap();
+            std::fs::create_dir_all(&dotted_dir).unwrap();
+            let dotted_file = dotted_dir.join("app.tear.ts");
+            let plain_file = plain_dir.join("app.tear.ts");
+            std::fs::write(&dotted_file, "").unwrap();
+            std::fs::write(&plain_file, "").unwrap();
+
+            // `demo.` would silently alias `demo` if stripped, so it must stay verbatim.
+            assert_eq!(strip_verbatim_if_equivalent(dotted_dir.clone()), dotted_dir);
+            assert_eq!(
+                strip_verbatim_if_equivalent(dotted_file.clone()),
+                dotted_file
+            );
+            assert_eq!(
+                strip_verbatim_file_and_parent_if_equivalent(dotted_file.clone()),
+                dotted_file
+            );
+            // `demo` resolves back to itself (both file and parent) and simplifies cleanly.
+            assert_eq!(
+                strip_verbatim_if_equivalent(plain_dir.clone()),
+                strip_verbatim_prefix(plain_dir.clone())
+            );
+            assert_eq!(
+                strip_verbatim_file_and_parent_if_equivalent(plain_file.clone()),
+                strip_verbatim_prefix(plain_file)
+            );
+
+            // When privileges allow creating a file symlink from `demo\linked.tear.ts` to
+            // `demo.\linked.tear.ts`, the file spelling resolves back to the same target while
+            // the parent directory differs (`demo` vs `demo.`), so the file+parent helper must
+            // still keep the verbatim path.
+            let dotted_linked = dotted_dir.join("linked.tear.ts");
+            let plain_linked = plain_dir.join("linked.tear.ts");
+            std::fs::write(&dotted_linked, "").unwrap();
+            if std::os::windows::fs::symlink_file(&dotted_linked, &plain_linked).is_ok() {
+                assert_eq!(
+                    strip_verbatim_file_and_parent_if_equivalent(dotted_linked.clone()),
+                    dotted_linked
+                );
+            }
+        }
+    }
 
     #[test]
     fn shell_word_posix_quotes_only_when_needed() {

@@ -3,7 +3,7 @@
 //! destination) and an exclusive lock on a sibling lock file. The lock file is never
 //! renamed or deleted, so its identity is stable while a holder is active.
 
-use crate::output::{CliError, CliResult};
+use crate::output::{strip_verbatim_prefix, CliError, CliResult};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -277,8 +277,12 @@ impl Drop for FileLock {
 /// process lock a fresh inode underneath the waiter.
 pub fn exclusive_lock(lock_path: &Path) -> CliResult<FileLock> {
     if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| CliError::new(format!("failed creating {}: {e}", parent.display())))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            CliError::new(format!(
+                "failed creating {}: {e}",
+                strip_verbatim_prefix(parent.to_path_buf()).display()
+            ))
+        })?;
     }
     let file = OpenOptions::new()
         .read(true)
@@ -289,11 +293,15 @@ pub fn exclusive_lock(lock_path: &Path) -> CliResult<FileLock> {
         .map_err(|e| {
             CliError::new(format!(
                 "failed opening lock file {}: {e}",
-                lock_path.display()
+                strip_verbatim_prefix(lock_path.to_path_buf()).display()
             ))
         })?;
-    file.lock()
-        .map_err(|e| CliError::new(format!("failed locking {}: {e}", lock_path.display())))?;
+    file.lock().map_err(|e| {
+        CliError::new(format!(
+            "failed locking {}: {e}",
+            strip_verbatim_prefix(lock_path.to_path_buf()).display()
+        ))
+    })?;
     Ok(FileLock { file })
 }
 
