@@ -1347,7 +1347,6 @@ impl<'a> Trial<'a> {
                 if !self.fabric.is_node(&node) {
                     return Err(bad());
                 }
-                self.fabric.cut(&node, None, true);
                 self.interrupt(|n| n == node);
                 let host = self.fabric.host_of(&node).unwrap_or_default().to_owned();
                 let need = SystemNeed::Evict {
@@ -1355,6 +1354,13 @@ impl<'a> Trial<'a> {
                     now_ns: self.fabric.now,
                 };
                 let reply = self.ask_host(need, &node).await?;
+                // The host may name connections that outlive the node's memory: the rest are reset.
+                let kept: Vec<String> = reply
+                    .result
+                    .as_ref()
+                    .and_then(|r| serde_json::from_value(r["kept"].clone()).ok())
+                    .unwrap_or_default();
+                self.fabric.evict(&node, &kept);
                 self.touched.insert(node.clone());
                 self.absorb(&node, &host, reply)?;
             }

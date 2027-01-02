@@ -223,6 +223,12 @@ export class Wire {
     return this.inbound.size;
   }
 
+  /** Whether requests or WebSockets keep the node working. A response stream does while the app waits for more of it. */
+  get working(): boolean {
+    const reading = [...this.outbound.values()].some((out) => out.state === "streaming" && (out.controller?.desiredSize ?? 0) > 0);
+    return this.serving > 0 || this.waiting > 0 || this.holdsSockets || reading;
+  }
+
   /** Response body pumps that yielded at the turn's budget and are waiting for a later turn. */
   get hasPausedPumps(): boolean {
     for (const inb of this.inbound.values()) {

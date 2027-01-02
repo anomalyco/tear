@@ -309,7 +309,7 @@ interface PlatformAdapter {
   observe(node: string): Promise<unknown>;                     // never wakes an evicted node
   quiet(node: string): boolean;                                // no queued events, no pending I/O
   nextTimerNs?(node: string): bigint | null;                   // timers the platform keeps (alarms)
-  evict(node: string): void;                                   // memory dropped, storage kept
+  evict(node: string): readonly string[] | void;               // memory dropped, storage kept; the connections that stay open
   close(): Promise<void>;
   drainOut(): Message[];                                       // everything sent since the last reply
   drainEvents(): SystemEvent[];

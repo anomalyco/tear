@@ -304,7 +304,7 @@ export class SystemHostDispatcher {
       case "evict": {
         const node = this.known(request.node);
         this.moveClock(request.nowNs);
-        this.platform.evict(request.node);
+        const kept = this.platform.evict(request.node) ?? [];
         this.runtime.purge?.(request.node);
         node.evicted = true;
         for (const [actId, actNode] of this.pending) {
@@ -312,7 +312,7 @@ export class SystemHostDispatcher {
           this.pending.delete(actId);
           this.done.push({ id: actId, error: `node ${request.node} was evicted` });
         }
-        return {};
+        return kept.length > 0 ? { result: { kept } } : {};
       }
     }
   }

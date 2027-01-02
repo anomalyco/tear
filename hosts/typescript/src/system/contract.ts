@@ -138,8 +138,12 @@ export interface PlatformAdapter {
    * runtime's (an evicted node has no runtime timers).
    */
   nextTimerNs?(node: string): bigint | null;
-  /** Drops the node's memory and keeps its storage; no finalizers run. */
-  evict(node: string): void;
+  /**
+   * Drops the node's memory and keeps its storage; no finalizers run. Returns the names of the
+   * connections that outlive the memory (an idle Durable Object's hibernatable WebSockets), if any: tear
+   * resets all the others.
+   */
+  evict(node: string): readonly string[] | void;
   close(): Promise<void>;
   /** Everything sent since the last drain, in send order. */
   drainOut(): Message[];

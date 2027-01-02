@@ -319,6 +319,10 @@ interface DoNode extends SocketOwner {
   readonly scheduler: StepScheduler;
   /** URL of inbound ws-open connections before they are accepted. */
   readonly pendingWsUrls: Map<string, string>;
+  /** What keeps the instance from hibernating: handlers that aren't done, and `ctx.waitUntil` work. */
+  readonly working: Set<Promise<unknown>>;
+  /** Hibernatable connections the app closed after the peer: that close may still be on its way. */
+  readonly answered: Set<string>;
   /** In-flight secondary handler calls (e.g. webSocketError) that must settle before quiet (#4). */
   readonly pendingCalls: Set<Promise<unknown>>;
   /** Times the object was instantiated (for tests and messages). */
@@ -978,16 +982,46 @@ export class CloudflarePlatform implements PlatformAdapter {
     return alarm === null || now < alarm ? now : alarm;
   }
 
-  evict(node: string): void {
+  /**
+   * Drops the node's memory. An object that could have hibernated keeps its hibernatable WebSockets.
+   * workerd never hibernates a busy one, whose clients may wait for work that is lost: all end with 1006.
+   */
+  evict(node: string): readonly string[] {
     const t = this.live();
     if (node === this.workerNode) {
       this.dropLive(t, t.workerSockets);
       t.socketEnded = false;
       t.worker.close(true);
       t.worker = this.newWire(t, node);
-      return;
+      return [];
     }
-    this.reset(t, this.doNode(t, node), null);
+    const d = this.doNode(t, node);
+    const busy = this.isBusy(t, d);
+    this.reset(t, d, null, busy);
+    return busy ? [] : [...d.sockets.keys(), ...d.answered];
+  }
+
+  /**
+   * Whether workerd would keep the object in memory: it has work that isn't done, a timer (however
+   * long), a request in or out, a closed gate, or a WebSocket that can't hibernate. An alarm isn't
+   * work, nor is a promise only the app's own code waits for.
+   */
+  private isBusy(t: Trial, d: DoNode): boolean {
+    return (
+      d.working.size > 0 ||
+      !gateOpen(d.gate) ||
+      d.wire.working ||
+      [...d.sockets.values()].some((s) => s.live === true) ||
+      t.runtime.quiet(d.name).nextTimerNs !== null
+    );
+  }
+
+  /** Counts `p` as the work of the object's instance `gen` until it settles; one reset meanwhile has none. */
+  private work(d: DoNode, gen: number, p: Promise<unknown>): void {
+    if (gen !== d.generation) return;
+    d.working.add(p);
+    const done = () => d.working.delete(p);
+    void p.then(done, done);
   }
 
   /**
@@ -1032,9 +1066,10 @@ export class CloudflarePlatform implements PlatformAdapter {
    * are reset with the reason (their callers' error), output the gate held is dropped
    * with its unconfirmed writes, a fired alarm whose handler didn't finish fires again, and the
    * instance and its built context go; its Scope is dropped, not closed, so no finalizer runs. Its
-   * fibers and sleeps are purged by the runtime. Hibernated WebSockets stay (an abort closes them).
+   * fibers and sleeps are purged by the runtime. Hibernated WebSockets stay, unless it was
+   * aborted or `busy`.
    */
-  private reset(t: Trial, d: DoNode, aborted: string | null): void {
+  private reset(t: Trial, d: DoNode, aborted: string | null, busy = false): void {
     const reason = aborted ?? "evicted";
     d.generation += 1;
     d.failed = null;
@@ -1095,10 +1130,11 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.store.retryAlarm();
     d.instance = null;
     d.wrappers = new Map();
-    // An abort disconnects the object's WebSockets, as workerd does; an eviction only the ones whose
-    // peer still waits for an answer to its close.
+    d.working.clear();
+    // An abort disconnects the object's WebSockets, as workerd does, and so does evicting a busy
+    // one; else only the ones whose peer still waits for an answer to its close.
     for (const s of d.sockets.values()) {
-      if (aborted === null && s.unanswered !== true) continue;
+      if (aborted === null && !busy && s.unanswered !== true) continue;
       d.wire.markClosed(s.conn);
       t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
       d.sockets.delete(s.conn);
@@ -1575,6 +1611,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       wrappers: new Map(),
       pendingWsUrls: new Map(),
       pendingCalls: new Set(),
+      working: new Set(),
+      answered: new Set(),
       starts: 0,
     };
     d.kick = () => this.kick(t, d);
@@ -1648,8 +1686,9 @@ export class CloudflarePlatform implements PlatformAdapter {
     if (d.instance !== null) return;
     const env = t.isolateEnvs.get(d.className) ?? this.makeEnv(t);
     t.isolateEnvs.set(d.className, env);
+    const gen = d.generation;
     const state = makeState(d, d.id, {
-      waitUntil: (p) => void p.catch(() => {}),
+      waitUntil: (p) => this.work(d, gen, p),
       abort: (reason) => {
         // Inside the object's own run: reset now (callers see the reason), purge its fibers after the run.
         this.reset(t, d, reason);
@@ -1748,7 +1787,9 @@ export class CloudflarePlatform implements PlatformAdapter {
         live.closing = true;
         this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code, reason });
         // The peer closed it first, so this answer ends it.
-        if (live.unanswered === true) d.sockets.delete(s.conn);
+        if (live.unanswered !== true) return;
+        d.sockets.delete(s.conn);
+        d.answered.add(s.conn);
       },
       attachment: {
         get: () => {
@@ -2188,6 +2229,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, (inst.wiring.alarm?.(info) ?? Effect.void).pipe(Effect.provideContext(inst.context)), now)
         : t.runtime.run(d.name, () => inst.object.alarm?.(info) as void | Promise<void>, now),
     );
+    if (!ran.done) this.work(d, gen, ran.result);
     follow(
       ran,
       () => {
@@ -2206,12 +2248,14 @@ export class CloudflarePlatform implements PlatformAdapter {
    */
   private async call(t: Trial, d: DoNode, name: string, run: (inst: DoInstance) => unknown, after?: () => void, wsForError?: SocketEnd): Promise<void> {
     const inst = d.instance!;
+    const gen = d.generation;
     const now = t.clock.nowNs();
     const ran = await this.invoke<unknown>(() =>
       inst.kind === "effect"
         ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, ((run(inst) as Effect.Effect<unknown, unknown, unknown> | undefined) ?? Effect.void).pipe(Effect.provideContext(inst.context)), now)
         : t.runtime.run(d.name, () => run(inst) as Promise<unknown>, now),
     );
+    if (!ran.done) this.work(d, gen, ran.result);
     follow(
       ran,
       () => after?.(),

@@ -1882,9 +1882,9 @@ pub struct StreamDecisions {
 /// How a reply ended.
 #[derive(Clone, Debug)]
 pub enum ReplyOutcome {
-    /// `ok`, nothing more (`open`, `turn`, `evict`, `close`).
+    /// `ok`, nothing more (`open`, `turn`, `close`).
     Plain,
-    /// `ok` with a `result` (an `act`'s, a `settle`'s snapshot).
+    /// `ok` with a `result` (an `act`'s, a `settle`'s snapshot, the connections an `evict` kept).
     Result(Box<RawValue>),
     /// `ok`, but the `act`'s result comes later in a `done` entry.
     Pending,

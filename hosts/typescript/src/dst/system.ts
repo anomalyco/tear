@@ -1323,10 +1323,12 @@ class SystemSessionImpl implements DstSystemSession {
       case "evict": {
         const node = s("node");
         if (node === undefined) throw new Error("env.evict needs a node");
-        this.sw.cut(node, undefined, true);
         this.interruptPending((n) => n === node, 'node "' + node + '" was evicted');
         const host = this.hostForNode(node);
         const { reply } = await this.send(host, { op: "evict", node, nowNs: this.sw.nowNs });
+        // The host may name connections that outlive the node's memory: the rest are reset.
+        const result = reply.ok && "result" in reply ? (reply.result as { kept?: string[] } | null) : null;
+        this.sw.evict(node, result?.kept ?? []);
         this.absorbReply(node, host.decl.name, reply);
         return;
       }

@@ -1337,6 +1337,23 @@ describe("openSystem() restart", () => {
   });
 });
 
+describe("openSystem() evict", () => {
+  test("keeps a connection the host names, with a message held on its way", async () => {
+    const sys = await openSystem(path.join(import.meta.dir, "fixtures/evict.system.ts"), { seed: 7n });
+    try {
+      await sys.hold("do:Room/a", "worker");
+      await sys.act("client", "one");
+      await sys.evict("do:Room/a");
+      await sys.evict("do:Room/a");
+      await sys.release("do:Room/a", "worker");
+      await sys.act("client", "two");
+      expect(await sys.observe<readonly string[]>("client")).toEqual(["one 1", "two 1"]);
+    } finally {
+      await sys.close();
+    }
+  });
+});
+
 describe("openSystem() integration on examples/two-host-race/chat.system.ts (non-browser)", () => {
   const twoHostSystem = path.join(REPO_ROOT, "examples/two-host-race/chat.system.ts");
 
