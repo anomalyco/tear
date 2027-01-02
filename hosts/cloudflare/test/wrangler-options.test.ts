@@ -527,6 +527,10 @@ describe("a config error's line", () => {
     for (const name of ["__proto__", "constructor", "toString"]) {
       const jsonc = jsoncOf([["r2_buckets", name], ["vars", name, "HERE"]]);
       expect(failure("wrangler.jsonc", jsonc)).toBe(`wrangler.jsonc line ${here(jsonc)}: binding ${name} is declared twice`);
+      const toml = tomlOf([["r2_buckets", name], ["vars", name, "HERE"]]);
+      expect(failure("wrangler.toml", toml)).toBe(`wrangler.toml line ${here(toml)}: binding ${name} is declared twice`);
+      const tomlReversed = tomlOf([["vars", name], ["r2_buckets", name, "HERE"]]);
+      expect(failure("wrangler.toml", tomlReversed)).toBe(`wrangler.toml line ${here(tomlReversed)}: binding ${name} is declared twice`);
       expect(() => wranglerConfig(parseToml(tomlOf([["r2_buckets", name]])), "/")).not.toThrow();
     }
   });
