@@ -685,7 +685,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     for (const { binding } of cfg.r2Buckets) {
       const value = Object.hasOwn(t.extraEnv, binding) ? t.extraEnv[binding] : undefined;
       if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-        throw new SystemFailure("defect", `r2_buckets binding ${binding} is missing: tear doesn't emulate R2, so supply a stand-in for it through the env option`);
+        throw new SystemFailure("defect", `r2_buckets binding ${binding} ${value === undefined ? "is missing" : "must be an object"}: tear doesn't emulate R2, so supply a stand-in for it through the env option`);
       }
     }
     const mod = await this.isolate(t, "worker");

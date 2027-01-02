@@ -64,13 +64,16 @@ describe("r2_buckets in the config", () => {
     expect(loadWrangler(config("wrangler.json", JSON.stringify(json))).r2Buckets).toEqual([{ binding: "BUCKET", bucketName: null }]);
   });
 
+  test("an empty binding name is accepted, matching Wrangler and workerd", () => {
+    expect(wranglerConfig(parseToml('main = "w.ts"\n[[r2_buckets]]\nbinding = ""\n'), "/").r2Buckets).toEqual([{ binding: "", bucketName: null }]);
+  });
+
   test.each([
     ['r2_buckets = "BUCKET"', "r2_buckets must be an array of tables"],
     ['r2_buckets = ["BUCKET"]', "r2_buckets must be an array of tables"],
     ['[r2_buckets]\nbinding = "BUCKET"', "r2_buckets must be an array of tables"],
     ['[[r2_buckets]]\nbucket_name = "my-bucket"', "each r2_buckets entry needs binding"],
     ["[[r2_buckets]]\nbinding = 1", "each r2_buckets entry needs binding"],
-    ['[[r2_buckets]]\nbinding = ""', "each r2_buckets entry needs binding"],
     ['[[r2_buckets]]\nbinding = "A"\n[[r2_buckets]]\nbinding = "A"', "binding A is declared twice"],
     ['[[kv_namespaces]]\nbinding = "A"\n[[r2_buckets]]\nbinding = "A"', "binding A is declared twice"],
     ['[vars]\nA = "text"\n[[r2_buckets]]\nbinding = "A"', "binding A is declared twice"],
@@ -121,10 +124,13 @@ describe("a trial of a Worker with r2_buckets", () => {
   const open = (rig: Rig, dataDir = tempDir(), restart = false) =>
     rig.handle({ op: "open", seed: 1n, nowNs: rig.T, nodes: ["worker"], urls: URLS, dataDir, bug: null, restart });
 
-  const missing = (binding: string) => ({
+  const refused = (binding: string, problem: string) => ({
     ok: false,
-    error: { kind: "defect", message: `r2_buckets binding ${binding} is missing: tear doesn't emulate R2, so supply a stand-in for it through the env option` },
+    error: { kind: "defect", message: `r2_buckets binding ${binding} ${problem}: tear doesn't emulate R2, so supply a stand-in for it through the env option` },
   });
+  const missing = (binding: string) => refused(binding, "is missing");
+  const notObject = (binding: string) => refused(binding, "must be an object");
+  const NOT_OBJECTS = [null, "text", "", 123, 0, Number.NaN, true, false, Symbol("bucket"), 1n];
 
   async function request(rig: Rig, method: string, path: string, body?: string) {
     const conn = rig.send(path, method, body);
@@ -141,9 +147,6 @@ describe("a trial of a Worker with r2_buckets", () => {
         () => ({}),
         () => ({ bucket: {}, PAYMENTS_URL: "" }),
         () => ({ BUCKET: undefined }),
-        () => ({ BUCKET: null }),
-        () => ({ BUCKET: "text" }),
-        () => ({ BUCKET: 123 }),
         () => Object.create({ BUCKET: {} }),
         () => nonEnum,
       ]) {
@@ -154,9 +157,26 @@ describe("a trial of a Worker with r2_buckets", () => {
       }
     });
 
+    test(`doesn't open with a stand-in that isn't an object, and leaves nothing installed, on ${name}`, async () => {
+      for (const value of NOT_OBJECTS) {
+        const rig = rigFor(BUCKET, { runtime: runtime(), env: () => ({ BUCKET: value }) });
+        expect([value, await open(rig)]).toMatchObject([value, notObject("BUCKET")]);
+        expect(globalsInstalled()).toBe(false);
+        expect("WebSocketPair" in globalThis).toBe(false);
+      }
+    });
+
+    test(`takes a function with R2's methods as a stand-in, on ${name}`, async () => {
+      const rig = rigFor(BUCKET, { runtime: runtime(), env: (ctx) => ({ BUCKET: Object.assign(() => {}, bucket(ctx)) }) });
+      expect(await open(rig)).toMatchObject({ ok: true });
+      expect(await request(rig, "PUT", "/a.txt", "hello")).toEqual({ status: 200, text: "stored" });
+      expect(await request(rig, "GET", "/object/a.txt")).toEqual({ status: 200, text: "hello" });
+    });
+
     test(`uses the stand-in in the Worker and its objects, before and after a restart, on ${name}`, async () => {
       let supply = true;
-      const rig = rigFor(BUCKET, { runtime: runtime(), env: (ctx) => (supply ? { BUCKET: bucket(ctx) } : {}) });
+      let broken: { readonly value: unknown } | null = null;
+      const rig = rigFor(BUCKET, { runtime: runtime(), env: (ctx) => (broken !== null ? { BUCKET: broken.value } : supply ? { BUCKET: bucket(ctx) } : {}) });
       const dataDir = tempDir();
       expect(await open(rig, dataDir)).toMatchObject({ ok: true });
       expect(await request(rig, "GET", "/a.txt")).toEqual({ status: 404, text: "none" });
@@ -169,6 +189,13 @@ describe("a trial of a Worker with r2_buckets", () => {
       supply = false;
       expect(await open(rig, dataDir, true)).toMatchObject(missing("BUCKET"));
       expect(globalsInstalled()).toBe(false);
+      for (const value of NOT_OBJECTS) {
+        broken = { value };
+        expect([value, await open(rig, dataDir, true)]).toMatchObject([value, notObject("BUCKET")]);
+        expect(globalsInstalled()).toBe(false);
+        expect("WebSocketPair" in globalThis).toBe(false);
+      }
+      broken = null;
       supply = true;
       expect(await open(rig, dataDir, true)).toMatchObject({ ok: true });
       expect(await request(rig, "GET", "/b.txt")).toEqual({ status: 200, text: "from the object" });
@@ -176,10 +203,12 @@ describe("a trial of a Worker with r2_buckets", () => {
     });
   }
 
-  test("names the one binding of two that is missing", async () => {
+  test("names the one binding of two that is missing or isn't an object", async () => {
     const two = [...BUCKET, { binding: "ASSETS" }];
     expect(await open(rigFor(two, { env: () => ({ BUCKET: {} }) }))).toMatchObject(missing("ASSETS"));
     expect(await open(rigFor(two, { env: () => ({ ASSETS: {} }) }))).toMatchObject(missing("BUCKET"));
+    expect(await open(rigFor(two, { env: () => ({ BUCKET: {}, ASSETS: null }) }))).toMatchObject(notObject("ASSETS"));
+    expect(await open(rigFor(two, { env: () => ({ BUCKET: "text" }) }))).toMatchObject(notObject("BUCKET"));
     expect(await open(rigFor(two, { env: () => ({ ASSETS: {}, BUCKET: {} }) }))).toMatchObject({ ok: true });
   });
 
@@ -337,7 +366,7 @@ describe("a trial of a Worker with r2_buckets", () => {
     expect(await request(okRig, "GET", "/")).toEqual({ status: 200, text: JSON.stringify({ own: true, protoOk: true, text: "safe" }) });
   });
 
-  test("a missing R2 stand-in fails before the Worker module is evaluated", async () => {
+  test("an R2 stand-in that is missing or isn't an object fails before the Worker module is evaluated", async () => {
     const key = "__tearR2TopLevelSideEffect";
     const g = globalThis as Record<string, unknown>;
     delete g[key];
@@ -352,6 +381,14 @@ describe("a trial of a Worker with r2_buckets", () => {
       rigs.push(failRig);
       expect(await open(failRig)).toMatchObject(missing("BUCKET"));
       expect(g[key]).toBeUndefined();
+      for (const [, runtime] of RUNTIMES) {
+        for (const value of NOT_OBJECTS) {
+          const rig = new Rig(cloudflare({ wrangler: join(dir, "wrangler.json"), runtime: runtime(), env: () => ({ BUCKET: value }) }));
+          rigs.push(rig);
+          expect([value, await open(rig)]).toMatchObject([value, notObject("BUCKET")]);
+          expect(g[key]).toBeUndefined();
+        }
+      }
 
       const okRig = new Rig(cloudflare({ wrangler: join(dir, "wrangler.json"), env: () => ({ BUCKET: {} }) }));
       rigs.push(okRig);
