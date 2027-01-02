@@ -149,6 +149,11 @@ static __inline DWORD real_pid_teb(void) {
 }
 
 /* ------------------------------------------------------------------ safe env readers */
+/* Check whether a UTF-16 env var is set to a non-empty value without copying its contents. */
+static int env_is_nonempty_w(const wchar_t *name) {
+    return GetEnvironmentVariableW(name, NULL, 0) > 1;
+}
+
 /* Read a UTF-16 env var into a fixed buffer. On missing, empty, or truncated (n >= cap),
  * explicitly NUL-terminates buf[0] = 0 and returns 0. */
 static DWORD env_read_w(const wchar_t *name, wchar_t *buf, DWORD cap) {
@@ -4294,6 +4299,12 @@ static void load_env_nt_dir(const wchar_t *var,
                             wchar_t *nt_dst, size_t *nt_len_out,
                             wchar_t *long_nt_dst, size_t *long_nt_len_out,
                             size_t cap) {
+    if (nt_dst && cap > 0) nt_dst[0] = 0;
+    if (nt_len_out) *nt_len_out = 0;
+    if (long_nt_dst && cap > 0) long_nt_dst[0] = 0;
+    if (long_nt_len_out) *long_nt_len_out = 0;
+    if (!nt_dst || !nt_len_out || !long_nt_dst || !long_nt_len_out || cap < 2) return;
+    size_t eff_cap = cap <= MAX_PATH ? cap : MAX_PATH;
     wchar_t stack_dir[MAX_PATH], long_dir[MAX_PATH];
     DWORD len = 0;
     int heap_alloc = 0;
@@ -4302,24 +4313,18 @@ static void load_env_nt_dir(const wchar_t *var,
     /* Only register the normalized path if it fits without truncation;
      * a truncated directory prefix would falsely match sibling paths. */
     wchar_t probe[MAX_PATH + 1];
-    size_t probe_cap = cap < MAX_PATH ? (cap + 1) : (MAX_PATH + 1);
+    size_t probe_cap = eff_cap + 1;
     size_t n = norm_nt_path(dir, (size_t)len, probe, probe_cap);
-    if (n > 0 && n < cap) {
+    if (n > 0 && n < eff_cap && n < probe_cap - 1) {
         memcpy(nt_dst, probe, (n + 1) * sizeof(wchar_t));
         *nt_len_out = n;
-    } else {
-        nt_dst[0] = 0;
-        *nt_len_out = 0;
     }
     DWORD ln = GetLongPathNameW(dir, long_dir, MAX_PATH);
     if (ln > 0 && ln < MAX_PATH) {
         size_t nl = norm_nt_path(long_dir, (size_t)ln, probe, probe_cap);
-        if (nl > 0 && nl < cap) {
+        if (nl > 0 && nl < eff_cap && nl < probe_cap - 1) {
             memcpy(long_nt_dst, probe, (nl + 1) * sizeof(wchar_t));
             *long_nt_len_out = nl;
-        } else {
-            long_nt_dst[0] = 0;
-            *long_nt_len_out = 0;
         }
     }
     if (heap_alloc) HeapFree(GetProcessHeap(), 0, dir);
@@ -4650,8 +4655,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         DetourRestoreAfterWith();
         init(h);
     } else if (reason == DLL_PROCESS_DETACH) {
-        wchar_t v[4];
-        if (env_read_w(L"TEAR_DET_SUMMARY", v, 4)) summary();
+        if (env_is_nonempty_w(L"TEAR_DET_SUMMARY")) summary();
     }
     return TRUE;
 }

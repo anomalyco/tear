@@ -118,9 +118,47 @@ int wmain(int argc, wchar_t **argv) {
         SetEnvironmentVariableW(L"OPENSSL_ia32cap", L"0:0");
         SetEnvironmentVariableW(L"OPENSSL_armcap", L"0");
         SetEnvironmentVariableW(L"SWIFT_DETERMINISTIC_HASHING", L"1");
-        wchar_t ncpu[32];
-        if (GetEnvironmentVariableW(L"TEAR_NCPU", ncpu, 32) && ncpu[0]) {
-            SetEnvironmentVariableW(L"NUMBER_OF_PROCESSORS", ncpu);
+        {
+            wchar_t ncpu_stack[32];
+            wchar_t *ncpu = NULL;
+            int ncpu_heap = 0;
+            DWORD n = GetEnvironmentVariableW(L"TEAR_NCPU", ncpu_stack, 32);
+            if (n > 0 && n < 32) {
+                ncpu_stack[n] = 0;
+                ncpu = ncpu_stack;
+            } else if (n >= 32 && n <= 65536) {
+                HANDLE heap = GetProcessHeap();
+                for (int attempt = 0; heap && attempt < 4; attempt++) {
+                    if (n > 65536) break;
+                    wchar_t *p = (wchar_t *)HeapAlloc(heap, 0, (size_t)n * sizeof(wchar_t));
+                    if (!p) break;
+                    DWORD n2 = GetEnvironmentVariableW(L"TEAR_NCPU", p, n);
+                    if (n2 == 0) {
+                        HeapFree(heap, 0, p);
+                        break;
+                    }
+                    if (n2 < n) {
+                        p[n2] = 0;
+                        ncpu = p;
+                        ncpu_heap = 1;
+                        break;
+                    }
+                    HeapFree(heap, 0, p);
+                    n = n2;
+                }
+            }
+            if (ncpu && ncpu[0]) {
+                unsigned long long v = _wcstoui64(ncpu, NULL, 0);
+                if (v > 0 && v <= 0xFFFFFFFFULL) {
+                    wchar_t canon[32];
+                    _snwprintf(canon, 32, L"%llu", v);
+                    canon[31] = 0;
+                    SetEnvironmentVariableW(L"NUMBER_OF_PROCESSORS", canon);
+                } else {
+                    SetEnvironmentVariableW(L"NUMBER_OF_PROCESSORS", ncpu);
+                }
+            }
+            if (ncpu_heap) HeapFree(GetProcessHeap(), 0, ncpu);
         }
     }
     STARTUPINFOW parent_si;

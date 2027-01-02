@@ -224,6 +224,14 @@ fn win_safe_env_read_probe_entry() {
     println!("PROBE:host={host}");
     println!("PROBE:user={user}");
     println!("PROBE:ncpu={ncpu}");
+    // Read NUMBER_OF_PROCESSORS from the raw PEB environment block (`GetEnvironmentStringsW`
+    // via `std::env::vars`) because Windows 11's `GetEnvironmentVariableW("NUMBER_OF_PROCESSORS")`
+    // dynamically overrides the value with the host processor count.
+    let num_procs = std::env::vars()
+        .find(|(k, _)| k.eq_ignore_ascii_case("NUMBER_OF_PROCESSORS"))
+        .map(|(_, v)| v)
+        .unwrap_or_else(|| "<UNSET>".to_owned());
+    println!("PROBE:num_procs={num_procs}");
     println!("PROBE:pid={pid}");
 
     if std::env::var_os("PROBE_CHECK_PROFILE").is_some() {
@@ -296,6 +304,7 @@ fn win_safe_env_read_probe_entry() {
             "gc_net_passthrough_ext",
             "gc_allow_ports",
             "gc_hooks_off",
+            "gc_hooks_on",
         ] {
             println!("PROBE:min_{key}={}", parse_kv(&child_stdout, key));
         }
@@ -325,6 +334,10 @@ fn win_safe_env_read_grandchild_entry() {
     println!(
         "PROBE:gc_hooks_off={}",
         std::env::var("TEAR_HOOKS_OFF").unwrap_or_else(|_| "<UNSET>".to_owned())
+    );
+    println!(
+        "PROBE:gc_hooks_on={}",
+        std::env::var("TEAR_HOOKS_ON").unwrap_or_else(|_| "<UNSET>".to_owned())
     );
 }
 
@@ -410,6 +423,11 @@ fn long_env_u64_parses_seed_ncpu_and_net_strict() {
         parse_kv(&stdout, "ncpu"),
         "7",
         "leading-zero hex >64-char TEAR_NCPU must apply to GetSystemInfo"
+    );
+    assert_eq!(
+        parse_kv(&stdout, "num_procs"),
+        "7",
+        "tear_launch.exe must read overlong TEAR_NCPU safely without stack garbage in NUMBER_OF_PROCESSORS"
     );
     assert_eq!(
         parse_kv(&stdout, "blocked_port"),
@@ -562,8 +580,8 @@ fn long_fixed_env_vars_do_not_crash_and_degrade_safely() {
         "overlong TEAR_TIMER_MODE must safely degrade to TimerMode::Off"
     );
     assert!(
-        !stderr.contains("[tear_det]"),
-        "overlong TEAR_DET_SUMMARY must safely degrade without summary output, got:\n{stderr}"
+        stderr.contains("[tear_det]"),
+        "non-empty overlong TEAR_DET_SUMMARY must print summary safely via existence probe, got:\n{stderr}"
     );
     assert_eq!(
         parse_kv(&stdout, "child_pid"),
@@ -612,6 +630,7 @@ fn normal_short_env_vars_regression() {
     assert_eq!(shm.seed(), 12345);
     assert_eq!(shm.timer_mode(), TimerMode::Auto);
     assert_eq!(parse_kv(&stdout, "ncpu"), "4");
+    assert_eq!(parse_kv(&stdout, "num_procs"), "4");
     assert_eq!(parse_kv(&stdout, "host"), "custom-host");
     assert_eq!(parse_kv(&stdout, "user"), "custom-user");
     assert_eq!(parse_kv(&stdout, "pid"), "4242");
@@ -679,11 +698,17 @@ fn overlong_policy_vars_propagate_canonically_to_child() {
         long_off.push_str(&format!("pad{i:03},"));
     }
     long_off.push_str("time,rand");
+    let mut long_on = String::new();
+    for i in 0..45 {
+        long_on.push_str(&format!("pad{i:03},"));
+    }
+    long_on.push_str("tid,ossl");
     assert!(
         long_sw.len() >= 64
             && long_pt.len() >= 64
             && long_ports.len() >= 512
             && long_off.len() >= 256
+            && long_on.len() >= 256
     );
 
     let out = launch_probe(
@@ -694,6 +719,7 @@ fn overlong_policy_vars_propagate_canonically_to_child() {
             ("TEAR_NET_PASSTHROUGH_EXT", long_pt),
             ("TEAR_ALLOW_LOOPBACK_PORTS", long_ports),
             ("TEAR_HOOKS_OFF", long_off),
+            ("TEAR_HOOKS_ON", long_on),
             ("PROBE_ALLOWED_PORT", allowed_port.to_string()),
             ("PROBE_SPAWN_MINIMAL_CHILD", "1".to_owned()),
         ],
@@ -726,9 +752,246 @@ fn overlong_policy_vars_propagate_canonically_to_child() {
         "time,rand",
         ">=256-char TEAR_HOOKS_OFF must canonicalize active groups for child"
     );
+    assert_eq!(
+        parse_kv(&stdout, "min_gc_hooks_on"),
+        "tid,ossl",
+        ">=256-char TEAR_HOOKS_ON must canonicalize active groups for child"
+    );
     let gc_unix_ns: u64 = parse_kv(&stdout, "min_gc_unix_ns").parse().unwrap();
     assert_ne!(
         gc_unix_ns, TEAR_DEFAULT_EPOCH_NS,
         "child inheriting canonicalized TEAR_HOOKS_OFF must also disable time hooks"
     );
+}
+
+#[test]
+fn exact_cap_boundaries_and_edge_cases() {
+    let dir = unique_test_dir("exact_bounds");
+
+    // 1. TEAR_HOSTNAME / TEAR_USERNAME exact boundaries around cap = 64: 63 (accepted), 64 & 65 (rejected -> defaults).
+    for len in [63usize, 64, 65] {
+        let shm = TearShm::create_ephemeral(
+            dir.join(format!("id_{len}.shm")),
+            42,
+            TEAR_DEFAULT_EPOCH_NS,
+            DetMode::Patch,
+            TimerMode::Off,
+        )
+        .expect("create shm");
+        let h = "h".repeat(len);
+        let u = "u".repeat(len);
+        let out = launch_probe(
+            Some(shm.path()),
+            &[("TEAR_HOSTNAME", h.clone()), ("TEAR_USERNAME", u.clone())],
+        );
+        assert!(
+            out.status.success(),
+            "hostname/username boundary {len} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if len < 64 {
+            assert_eq!(
+                parse_kv(&stdout, "host"),
+                h,
+                "63-char TEAR_HOSTNAME must apply"
+            );
+            assert_eq!(
+                parse_kv(&stdout, "user"),
+                u,
+                "63-char TEAR_USERNAME must apply"
+            );
+        } else {
+            assert_eq!(
+                parse_kv(&stdout, "host"),
+                "tear-node",
+                "{len}-char TEAR_HOSTNAME must safely keep default"
+            );
+            assert_eq!(
+                parse_kv(&stdout, "user"),
+                "tear",
+                "{len}-char TEAR_USERNAME must safely keep default"
+            );
+        }
+    }
+
+    // 2. Stack-to-heap handoff boundaries: USERPROFILE 259 / 260 / 261 (MAX_PATH = 260).
+    for len in [259usize, 260, 261] {
+        let shm = TearShm::create_ephemeral(
+            dir.join(format!("profile_{len}.shm")),
+            42,
+            TEAR_DEFAULT_EPOCH_NS,
+            DetMode::Patch,
+            TimerMode::Off,
+        )
+        .expect("create shm");
+        let profile = format!("C:\\{}", "p".repeat(len - 3));
+        assert_eq!(profile.len(), len);
+        let out = launch_probe(
+            Some(shm.path()),
+            &[
+                ("USERPROFILE", profile.clone()),
+                ("PROBE_CHECK_PROFILE", "1".to_owned()),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "USERPROFILE boundary {len} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            parse_kv(&stdout, "profile"),
+            profile,
+            "{len}-char USERPROFILE must round-trip without truncation"
+        );
+    }
+
+    // 3. Stack-to-heap handoff boundaries: TEAR_HOOKS_OFF 255 / 256 / 257 (stack_w[256]).
+    for len in [255usize, 256, 257] {
+        let shm = TearShm::create_ephemeral(
+            dir.join(format!("hooks_off_{len}.shm")),
+            42,
+            TEAR_DEFAULT_EPOCH_NS,
+            DetMode::Patch,
+            TimerMode::Off,
+        )
+        .expect("create shm");
+        let suffix = ",time";
+        let hooks_off = format!("{}{suffix}", "x".repeat(len - suffix.len()));
+        assert_eq!(hooks_off.len(), len);
+        let out = launch_probe(Some(shm.path()), &[("TEAR_HOOKS_OFF", hooks_off)]);
+        assert!(
+            out.status.success(),
+            "TEAR_HOOKS_OFF boundary {len} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let unix_ns: u64 = parse_kv(&stdout, "unix_ns").parse().unwrap();
+        assert_ne!(
+            unix_ns, TEAR_DEFAULT_EPOCH_NS,
+            "{len}-char TEAR_HOOKS_OFF ending with `,time` must disable time hooks"
+        );
+    }
+
+    // 4. TEAR_ALLOW_LOOPBACK_PORTS exact boundaries around g_saved_allow_ports[512]: 511 / 512 / 513.
+    let allowed_listener = TcpListener::bind("127.0.0.1:0").expect("bind allowed listener");
+    let allowed_port = allowed_listener.local_addr().unwrap().port();
+    let blocked_listener = TcpListener::bind("127.0.0.1:0").expect("bind blocked listener");
+    let blocked_port = blocked_listener.local_addr().unwrap().port();
+    let port_s = allowed_port.to_string();
+    for len in [511usize, 512, 513] {
+        let shm = TearShm::create_ephemeral(
+            dir.join(format!("ports_{len}.shm")),
+            42,
+            TEAR_DEFAULT_EPOCH_NS,
+            DetMode::Patch,
+            TimerMode::Off,
+        )
+        .expect("create shm");
+        let val = format!("{}{port_s}", " ".repeat(len - port_s.len()));
+        assert_eq!(val.len(), len);
+        let out = launch_probe(
+            Some(shm.path()),
+            &[
+                ("TEAR_NET_STRICT", "2".to_owned()),
+                ("TEAR_ALLOW_LOOPBACK_PORTS", val.clone()),
+                ("PROBE_ALLOWED_PORT", port_s.clone()),
+                ("PROBE_BLOCKED_PORT", blocked_port.to_string()),
+                ("PROBE_SPAWN_MINIMAL_CHILD", "1".to_owned()),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "TEAR_ALLOW_LOOPBACK_PORTS boundary {len} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(parse_kv(&stdout, "allowed_port"), "ok");
+        assert_eq!(parse_kv(&stdout, "blocked_port"), "blocked");
+        let expected_child = if len < 512 { val } else { port_s.clone() };
+        assert_eq!(
+            parse_kv(&stdout, "min_gc_allow_ports"),
+            expected_child,
+            "{len}-char TEAR_ALLOW_LOOPBACK_PORTS child propagation mismatch"
+        );
+    }
+    drop(allowed_listener);
+    drop(blocked_listener);
+
+    // 5. TEAR_NO_CHILD_PRELOAD=10 (short non-"1" starting with '1') must NOT skip child injection.
+    {
+        let shm = TearShm::create_ephemeral(
+            dir.join("no_preload_10.shm"),
+            42,
+            TEAR_DEFAULT_EPOCH_NS,
+            DetMode::Patch,
+            TimerMode::Off,
+        )
+        .expect("create shm");
+        let out = launch_probe(
+            Some(shm.path()),
+            &[
+                ("TEAR_NO_CHILD_PRELOAD", "10".to_owned()),
+                ("PROBE_SPAWN_CHILD", "1".to_owned()),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "TEAR_NO_CHILD_PRELOAD=10 probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            parse_kv(&stdout, "child_pid"),
+            "4243",
+            "TEAR_NO_CHILD_PRELOAD=10 must NOT skip child injection"
+        );
+        let child_unix_ns: u64 = parse_kv(&stdout, "child_unix_ns").parse().unwrap();
+        assert_eq!(
+            child_unix_ns, TEAR_DEFAULT_EPOCH_NS,
+            "grandchild under TEAR_NO_CHILD_PRELOAD=10 must stay on virtual clock"
+        );
+    }
+
+    // 6. TEAR_DET_SUMMARY=true (len=4, exceeds old v[4]) prints summary; empty string does not.
+    {
+        let shm_true = TearShm::create_ephemeral(
+            dir.join("summary_true.shm"),
+            42,
+            TEAR_DEFAULT_EPOCH_NS,
+            DetMode::Patch,
+            TimerMode::Off,
+        )
+        .expect("create shm");
+        let out_true = launch_probe(
+            Some(shm_true.path()),
+            &[("TEAR_DET_SUMMARY", "true".to_owned())],
+        );
+        assert!(out_true.status.success());
+        let stderr_true = String::from_utf8_lossy(&out_true.stderr);
+        assert!(
+            stderr_true.contains("[tear_det] vpid=4242"),
+            "TEAR_DET_SUMMARY=true must print summary, got:\n{stderr_true}"
+        );
+
+        let shm_empty = TearShm::create_ephemeral(
+            dir.join("summary_empty.shm"),
+            42,
+            TEAR_DEFAULT_EPOCH_NS,
+            DetMode::Patch,
+            TimerMode::Off,
+        )
+        .expect("create shm");
+        let out_empty = launch_probe(
+            Some(shm_empty.path()),
+            &[("TEAR_DET_SUMMARY", String::new())],
+        );
+        assert!(out_empty.status.success());
+        let stderr_empty = String::from_utf8_lossy(&out_empty.stderr);
+        assert!(
+            !stderr_empty.contains("[tear_det]"),
+            "empty TEAR_DET_SUMMARY must not print summary, got:\n{stderr_empty}"
+        );
+    }
 }
