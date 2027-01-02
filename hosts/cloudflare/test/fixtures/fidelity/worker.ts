@@ -460,6 +460,24 @@ export class Fid {
         if (q.get("crash") === "synced") await storage.sync();
         if (q.get("crash") !== null) this.state.abort("crash");
         return new Response("ok");
+      case "/abort-first":
+        // A crash just before a transaction begins (the object's own, or one nested in it), or in blockConcurrencyWhile.
+        if (q.get("in") === "blockConcurrencyWhile") {
+          await this.state.blockConcurrencyWhile(async () => {
+            try {
+              this.state.abort("crash");
+            } catch {}
+          });
+        }
+        if (q.get("in") === "transaction") {
+          void storage.transaction(async () => {}).catch(() => {});
+          this.state.abort("crash");
+        }
+        await storage.transaction(async (txn) => {
+          void txn.put("a", 1).then(() => this.state.abort("crash")).catch(() => {});
+          await storage.transaction(async () => {});
+        });
+        return new Response("unreachable");
       case "/txn-sync-abort":
         storage.sql.exec("create table s (k text)");
         storage.transactionSync(() => {

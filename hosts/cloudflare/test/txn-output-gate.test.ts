@@ -127,3 +127,19 @@ describe("a put not awaited inside a transaction", () => {
     });
   }
 });
+
+describe("a crash just before a transaction begins, or in blockConcurrencyWhile", () => {
+  for (const where of ["transaction", "nested", "blockConcurrencyWhile"]) {
+    test(`leaves the next instance's transactions working (${where})`, async () => {
+      rig = new Rig(fixtureHost({ wrangler: FIDELITY }));
+      await rig.open();
+      const crashed = rig.send(`/fid/n/abort-first?in=${where}`);
+      await rig.run();
+      expect(rig.response(crashed)!.status).toBe(500);
+      const c = rig.send("/fid/n/txn-then-notify");
+      await rig.run();
+      expect(rig.response(c)).toEqual({ status: 200, text: "ok" });
+      expect(rig.platform.storageFile("do:Fid/n").get("a")).toBeUndefined();
+    });
+  }
+});
