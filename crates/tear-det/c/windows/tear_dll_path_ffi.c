@@ -19,6 +19,10 @@ wchar_t *tear_dll_path_make_extended_ffi(const wchar_t *path, DWORD *out_err) {
     return tear_make_extended_path_w(path, out_err);
 }
 
+void tear_dll_path_strip_extended_if_short_ffi(wchar_t *buf, DWORD written) {
+    tear_strip_extended_prefix_if_short_w(buf, written);
+}
+
 void tear_dll_path_heap_free_ffi(void *ptr) {
     if (ptr) {
         HeapFree(GetProcessHeap(), 0, ptr);

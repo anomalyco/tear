@@ -19,8 +19,11 @@ const TEAR_DLL_PATH_ERR_ENCODING: i32 = 2;
 const TEAR_DLL_PATH_ERR_TOO_LONG: i32 = 3;
 const TEAR_DLL_PATH_ERR_NOT_FOUND: i32 = 4;
 
+const CP_ACP: u32 = 0;
+const CP_UTF7: u32 = 65000;
 const CP_UTF8: u32 = 65001;
 const CP_GB18030: u32 = 54936;
+const CP_ISO2022_JP: u32 = 50220;
 const ERROR_DIRECTORY: u32 = 267;
 
 #[link(name = "kernel32")]
@@ -51,6 +54,7 @@ extern "C" {
         out_win_err: *mut u32,
     ) -> i32;
     fn tear_dll_path_make_extended_ffi(path: *const u16, out_err: *mut u32) -> *mut u16;
+    fn tear_dll_path_strip_extended_if_short_ffi(buf: *mut u16, written: u32);
     fn tear_dll_path_heap_free_ffi(ptr: *mut c_void);
 }
 
@@ -222,6 +226,14 @@ fn call_make_extended_ffi(input: &str) -> (Option<String>, u32) {
         tear_dll_path_heap_free_ffi(ptr as *mut c_void);
         (Some(s), err)
     }
+}
+
+fn call_strip_extended_if_short_ffi(input: &str) -> String {
+    let mut wide: Vec<u16> = input.encode_utf16().chain(std::iter::once(0)).collect();
+    let written = (wide.len() - 1) as u32;
+    unsafe { tear_dll_path_strip_extended_if_short_ffi(wide.as_mut_ptr(), written) };
+    let nul_pos = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    String::from_utf16(&wide[..nul_pos]).expect("valid UTF-16 after strip")
 }
 
 #[test]
@@ -829,5 +841,160 @@ fn c_helper_codepage_and_length_boundary_unit_tests() {
         assert_eq!(st, TEAR_DLL_PATH_ERR_NOT_FOUND);
         assert!(out.is_none());
         assert_eq!(err, ERROR_DIRECTORY);
+    }
+
+    // 12. Exact MAX_PATH boundary (259 non-NUL / 260 bytes incl. NUL passes through unchanged;
+    //     260 non-NUL / 261 bytes incl. NUL triggers short/extended path fallback).
+    {
+        let base_str = guard.path().to_string_lossy().replace('/', "\\");
+        // Ensure enough headroom to craft exact 259-byte and 260-byte existing paths.
+        if base_str.is_ascii() && base_str.len() + 12 <= 259 {
+            let mut dir_str = base_str.clone();
+            // Grow subdirectories while leaving room for "/<name>.dll" (<= 60 chars)
+            while dir_str.len() + 60 < 259 {
+                let seg = "d_0123456789_abcdefghij";
+                dir_str.push('\\');
+                dir_str.push_str(seg);
+            }
+            fs::create_dir_all(extended_path(Path::new(&dir_str))).expect("create exact-len dir");
+
+            // Exact 259 non-NUL chars (= 260 bytes incl. NUL = MAX_PATH) with a '/' separator
+            let rem_259 = 259 - dir_str.len() - 1 - 4; // '/' + ".dll"
+            let name_259 = format!("{}.dll", "a".repeat(rem_259));
+            let disk_259 = PathBuf::from(&dir_str).join(&name_259);
+            fs::write(extended_path(&disk_259), b"stub").expect("create 259-char file");
+            let input_259 = format!("{dir_str}/{name_259}");
+            assert_eq!(input_259.len(), 259);
+
+            let w259 = wide_nul(OsStr::new(&input_259));
+            let (st259, out259, bytes259, _) = call_convert_ffi(CP_UTF8, &w259, true);
+            assert_eq!(st259, TEAR_DLL_PATH_OK);
+            assert_eq!(bytes259, 260);
+            let out259 = out259.expect("259-char ANSI output");
+            assert_eq!(
+                &out259[..259],
+                input_259.as_bytes(),
+                "259-char (260-byte incl. NUL) path fits MAX_PATH and must NOT be rewritten"
+            );
+
+            // Exact 260 non-NUL chars (= 261 bytes incl. NUL = MAX_PATH + 1) with a '/' separator
+            let rem_260 = 260 - dir_str.len() - 1 - 4;
+            let name_260 = format!("{}.dll", "b".repeat(rem_260));
+            let disk_260 = PathBuf::from(&dir_str).join(&name_260);
+            fs::write(extended_path(&disk_260), b"stub").expect("create 260-char file");
+            let input_260 = format!("{dir_str}/{name_260}");
+            assert_eq!(input_260.len(), 260);
+
+            let w260 = wide_nul(OsStr::new(&input_260));
+            let (st260, out260, bytes260, _) = call_convert_ffi(CP_UTF8, &w260, true);
+            assert_eq!(st260, TEAR_DLL_PATH_OK);
+            let out260 = out260.expect("260-char ANSI output");
+            let out260_str = std::str::from_utf8(&out260[..bytes260 as usize - 1]).unwrap();
+            assert_ne!(
+                out260_str, input_260,
+                "260-char (261-byte incl. NUL) path exceeds MAX_PATH and must resolve via short/extended path"
+            );
+            assert!(
+                !out260_str.contains('/'),
+                "resolved >MAX_PATH path must canonicalize '/': got {out260_str:?}"
+            );
+        }
+    }
+
+    // 13. Never strip \\?\ from non-drive paths such as \\?\Volume{...}\a.dll
+    {
+        let vol_slash = "//?/Volume{01234567-89ab-cdef-0123-456789abcdef}/a.dll";
+        let (vol_ext, _) = call_make_extended_ffi(vol_slash);
+        assert_eq!(
+            vol_ext.as_deref(),
+            Some(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a.dll")
+        );
+        let vol_after_strip =
+            call_strip_extended_if_short_ffi(vol_ext.as_deref().expect("volume extended path"));
+        assert_eq!(
+            vol_after_strip, r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\a.dll",
+            "\\\\?\\Volume{{...}} must never be stripped into a relative path"
+        );
+
+        // Plain drive and UNC paths under MAX_PATH still strip cleanly
+        assert_eq!(
+            call_strip_extended_if_short_ffi(r"\\?\C:\short\a.dll"),
+            r"C:\short\a.dll"
+        );
+        assert_eq!(
+            call_strip_extended_if_short_ffi(r"\\?\UNC\server\share\a.dll"),
+            r"\\server\share\a.dll"
+        );
+    }
+
+    // 14. CP_ACP (0) resolution and no-flag code pages (UTF-7 65000, ISO-2022-JP 50220)
+    {
+        let ascii_w = wide_nul(OsStr::new(r"C:\a.dll"));
+        let (st_acp, out_acp, _, _) = call_convert_ffi(CP_ACP, &ascii_w, false);
+        assert_eq!(
+            st_acp, TEAR_DLL_PATH_OK,
+            "CP_ACP (0) must resolve GetACP() cleanly without ERROR_INVALID_PARAMETER"
+        );
+        assert_eq!(
+            out_acp.as_deref(),
+            Some(&b"C:\\a.dll\0"[..]),
+            "CP_ACP ASCII path must match verbatim"
+        );
+
+        let bad_surr = wide_nul_units(&[
+            b'C' as u16,
+            b':' as u16,
+            b'\\' as u16,
+            0xD800,
+            b'\\' as u16,
+            b'a' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+        ]);
+        let (st_acp_bad, out_acp_bad, _, _) = call_convert_ffi(CP_ACP, &bad_surr, false);
+        assert_eq!(st_acp_bad, TEAR_DLL_PATH_ERR_ENCODING);
+        assert!(out_acp_bad.is_none());
+
+        if unsafe { IsValidCodePage(CP_UTF7) } != 0 {
+            let (st_utf7, out_utf7, bytes_utf7, _) = call_convert_ffi(CP_UTF7, &ascii_w, false);
+            assert_eq!(
+                st_utf7, TEAR_DLL_PATH_OK,
+                "CP_UTF7 (65000) must accept C:\\a.dll via dwFlags=0 round-trip"
+            );
+            let out_utf7 = out_utf7.expect("UTF-7 output");
+            assert!(bytes_utf7 > 0 && out_utf7[bytes_utf7 as usize - 1] == 0);
+        }
+
+        if unsafe { IsValidCodePage(CP_ISO2022_JP) } != 0 {
+            let (st_iso, out_iso, bytes_iso, _) = call_convert_ffi(CP_ISO2022_JP, &ascii_w, false);
+            assert_eq!(
+                st_iso, TEAR_DLL_PATH_OK,
+                "CP 50220 (ISO-2022-JP) must accept C:\\a.dll via dwFlags=0 round-trip"
+            );
+            let out_iso = out_iso.expect("ISO-2022-JP output");
+            assert!(bytes_iso > 0 && out_iso[bytes_iso as usize - 1] == 0);
+
+            let emoji_w = wide_nul_units(&[
+                b'C' as u16,
+                b':' as u16,
+                b'\\' as u16,
+                0xD83D,
+                0xDE80,
+                b'\\' as u16,
+                b'a' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+            ]);
+            let (st_iso_bad, out_iso_bad, _, _) = call_convert_ffi(CP_ISO2022_JP, &emoji_w, false);
+            assert_eq!(
+                st_iso_bad, TEAR_DLL_PATH_ERR_ENCODING,
+                "CP 50220 (ISO-2022-JP) must reject unrepresentable emoji via round-trip check"
+            );
+            assert!(out_iso_bad.is_none());
+        }
     }
 }

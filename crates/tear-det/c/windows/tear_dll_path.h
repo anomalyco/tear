@@ -3,7 +3,7 @@
  * Detours' DetourCreateProcessWithDllExW / UpdateImportsXX writes an ANSI (CP_ACP)
  * DLL name into the target process PE import table. Converting with a fixed
  * char[MAX_PATH] buffer while ignoring WideCharToMultiByte's return value causes
- * uninitialized stack reads on paths >= MAX_PATH bytes and silent '?' corruption
+ * uninitialized stack reads on paths > MAX_PATH bytes and silent '?' corruption
  * when characters cannot be represented in the active ANSI code page.
  *
  * Semantics for bare DLL names vs. explicit paths:
@@ -14,9 +14,10 @@
  *   deliberately does NOT run SearchPathW on bare names because the launcher's
  *   directory/CWD/PATH can differ from the target executable's directory and
  *   SearchPathW can also match directory entries.
- * - Explicit paths (containing '\', '/', or ':') additionally support 8.3 short
- *   path / extended \\?\ resolution and verify that the target exists and is a
- *   file (not a directory) before calling DetourCreateProcessWithDllExW.
+ * - Explicit paths (containing '\', '/', or ':', plus '.' and '..') additionally
+ *   support 8.3 short path / extended \\?\ resolution and verify that the target
+ *   exists and is a file (not a directory) before calling
+ *   DetourCreateProcessWithDllExW.
  */
 #ifndef TEAR_DLL_PATH_H
 #define TEAR_DLL_PATH_H
@@ -25,6 +26,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <string.h>
 #include <wchar.h>
 
 /* Detours AllocExeHelper (creatwth.cpp) validates each DLL string with
@@ -45,6 +47,30 @@ static BOOL tear_is_explicit_path_w(const wchar_t *path) {
     if (!path) return FALSE;
     if (wcscmp(path, L".") == 0 || wcscmp(path, L"..") == 0) return TRUE;
     return (wcschr(path, L'\\') != NULL || wcschr(path, L'/') != NULL || wcschr(path, L':') != NULL);
+}
+
+static BOOL tear_is_drive_abs_w(const wchar_t *p, size_t len) {
+    return (len >= 3 &&
+            ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
+            p[1] == L':' && p[2] == L'\\');
+}
+
+/* Strip a Win32 extended-length prefix only when the resulting non-extended path
+ * fits within MAX_PATH (<= 259 wide chars excl. NUL) AND is a plain drive-letter
+ * path (\\?\X:\...) or UNC path (\\?\UNC\...). Never strip \\?\ from non-drive
+ * paths such as \\?\Volume{...}\..., which would corrupt them into relative paths. */
+static void tear_strip_extended_prefix_if_short_w(wchar_t *buf, DWORD written) {
+    if (!buf) return;
+    if (written >= 8 && wcsncmp(buf, L"\\\\?\\UNC\\", 8) == 0 && (written - 6) < MAX_PATH) {
+        buf[0] = L'\\';
+        buf[1] = L'\\';
+        memmove(buf + 2, buf + 8, (SIZE_T)(written - 8 + 1) * sizeof(wchar_t));
+    } else if (written >= 7 &&
+               wcsncmp(buf, L"\\\\?\\", 4) == 0 &&
+               tear_is_drive_abs_w(buf + 4, (size_t)(written - 4)) &&
+               (written - 4) < MAX_PATH) {
+        memmove(buf, buf + 4, (SIZE_T)(written - 4 + 1) * sizeof(wchar_t));
+    }
 }
 
 /* Canonicalize a path via GetFullPathNameW (resolving relative paths, '/', '.',
@@ -112,9 +138,7 @@ static wchar_t *tear_make_extended_path_w(const wchar_t *path, DWORD *out_err) {
     }
 
     /* Drive-letter absolute path: X:\... */
-    if (written >= 3 &&
-        ((full[0] >= L'A' && full[0] <= L'Z') || (full[0] >= L'a' && full[0] <= L'z')) &&
-        full[1] == L':' && full[2] == L'\\') {
+    if (tear_is_drive_abs_w(full, (size_t)written)) {
         wchar_t *ext = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (4 + (size_t)written + 1) * sizeof(wchar_t));
         if (!ext) {
             HeapFree(GetProcessHeap(), 0, full);
@@ -187,15 +211,7 @@ static wchar_t *tear_query_short_path_w(const wchar_t *path, DWORD *out_err) {
     }
 
     if (!input_had_ext && ext_buf) {
-        if (wcsncmp(short_w, L"\\\\?\\UNC\\", 8) == 0 && (written - 6) < MAX_PATH) {
-            /* Restore \\server\share\... when the shortened UNC path fits under MAX_PATH. */
-            short_w[0] = L'\\';
-            short_w[1] = L'\\';
-            memmove(short_w + 2, short_w + 8, (SIZE_T)(written - 8 + 1) * sizeof(wchar_t));
-        } else if (wcsncmp(short_w, L"\\\\?\\", 4) == 0 && (written - 4) < MAX_PATH) {
-            /* Strip \\?\ when the 8.3 short path fits cleanly under MAX_PATH. */
-            memmove(short_w, short_w + 4, (SIZE_T)(written - 4 + 1) * sizeof(wchar_t));
-        }
+        tear_strip_extended_prefix_if_short_w(short_w, written);
     }
 
     if (ext_buf) HeapFree(GetProcessHeap(), 0, ext_buf);
@@ -236,6 +252,21 @@ static BOOL tear_dll_explicit_file_exists_w(const wchar_t *path, DWORD *out_err)
     return TRUE;
 }
 
+/* Code pages for which both WideCharToMultiByte and MultiByteToWideChar require
+ * dwFlags == 0 (and WideCharToMultiByte requires lpUsedDefaultChar == NULL). */
+static BOOL tear_cp_rejects_flags(UINT cp) {
+    return (cp == CP_SYMBOL /* 42 */ ||
+            cp == CP_UTF7 /* 65000 */ ||
+            (cp >= 50220 && cp <= 50229) ||
+            (cp >= 57002 && cp <= 57011));
+}
+
+static UINT tear_resolve_codepage(UINT cp) {
+    if (cp == CP_ACP) return GetACP();
+    if (cp == CP_OEMCP) return GetOEMCP();
+    return cp;
+}
+
 /* Convert a wide string into a HeapAlloc'd byte string for the given code page
  * without silent substitution or truncation. *out_bytes includes trailing NUL. */
 static tear_dll_path_status_t tear_wide_to_codepage_lossless(
@@ -253,32 +284,51 @@ static tear_dll_path_status_t tear_wide_to_codepage_lossless(
         return TEAR_DLL_PATH_ERR_EMPTY;
     }
 
+    cp = tear_resolve_codepage(cp);
+
     int need = 0;
     DWORD flags = 0;
+    DWORD rt_flags = 0;
     BOOL use_default_check = FALSE;
     BOOL used_default = FALSE;
     BOOL need_roundtrip = FALSE;
 
     if (cp == CP_UTF8 || cp == 54936 /* GB18030 */) {
         /* UTF-8 / GB18030 reject WC_NO_BEST_FIT_CHARS and lpUsedDefaultChar
-         * with ERROR_INVALID_FLAGS; use WC_ERR_INVALID_CHARS instead. */
+         * with ERROR_INVALID_FLAGS / ERROR_INVALID_PARAMETER; use WC_ERR_INVALID_CHARS. */
         flags = WC_ERR_INVALID_CHARS;
         need = WideCharToMultiByte(cp, flags, src, -1, NULL, 0, NULL, NULL);
-        if (need == 0 && GetLastError() == ERROR_INVALID_FLAGS) {
-            flags = 0;
-            need_roundtrip = TRUE;
-            need = WideCharToMultiByte(cp, 0, src, -1, NULL, 0, NULL, NULL);
+        if (need == 0) {
+            DWORD err = GetLastError();
+            if (err == ERROR_INVALID_FLAGS || err == ERROR_INVALID_PARAMETER) {
+                flags = 0;
+                rt_flags = 0;
+                need_roundtrip = TRUE;
+                need = WideCharToMultiByte(cp, 0, src, -1, NULL, 0, NULL, NULL);
+            }
         }
+    } else if (tear_cp_rejects_flags(cp)) {
+        /* ISO-2022 (50220-50229), ISCII (57002-57011), UTF-7 (65000), and
+         * CP_SYMBOL (42) require dwFlags == 0 and lpUsedDefaultChar == NULL in
+         * both WideCharToMultiByte and MultiByteToWideChar. */
+        flags = 0;
+        rt_flags = 0;
+        need_roundtrip = TRUE;
+        need = WideCharToMultiByte(cp, 0, src, -1, NULL, 0, NULL, NULL);
     } else {
         flags = WC_NO_BEST_FIT_CHARS;
         use_default_check = TRUE;
         need = WideCharToMultiByte(cp, flags, src, -1, NULL, 0, NULL, &used_default);
-        if (need == 0 && GetLastError() == ERROR_INVALID_FLAGS) {
-            flags = 0;
-            use_default_check = FALSE;
-            used_default = FALSE;
-            need_roundtrip = TRUE;
-            need = WideCharToMultiByte(cp, 0, src, -1, NULL, 0, NULL, NULL);
+        if (need == 0) {
+            DWORD err = GetLastError();
+            if (err == ERROR_INVALID_FLAGS || err == ERROR_INVALID_PARAMETER) {
+                flags = 0;
+                rt_flags = 0;
+                use_default_check = FALSE;
+                used_default = FALSE;
+                need_roundtrip = TRUE;
+                need = WideCharToMultiByte(cp, 0, src, -1, NULL, 0, NULL, NULL);
+            }
         }
     }
 
@@ -305,7 +355,14 @@ static tear_dll_path_status_t tear_wide_to_codepage_lossless(
     }
 
     if (need_roundtrip) {
-        int rt_need = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, buf, written, NULL, 0);
+        int rt_need = MultiByteToWideChar(cp, rt_flags, buf, written, NULL, 0);
+        if (rt_need <= 0 && rt_flags != 0) {
+            DWORD err = GetLastError();
+            if (err == ERROR_INVALID_FLAGS || err == ERROR_INVALID_PARAMETER) {
+                rt_flags = 0;
+                rt_need = MultiByteToWideChar(cp, 0, buf, written, NULL, 0);
+            }
+        }
         if (rt_need <= 0) {
             DWORD err = GetLastError();
             HeapFree(GetProcessHeap(), 0, buf);
@@ -318,7 +375,7 @@ static tear_dll_path_status_t tear_wide_to_codepage_lossless(
             if (out_win_err) *out_win_err = ERROR_OUTOFMEMORY;
             return TEAR_DLL_PATH_ERR_OOM;
         }
-        int rt_written = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, buf, written, rt, rt_need);
+        int rt_written = MultiByteToWideChar(cp, rt_flags, buf, written, rt, rt_need);
         BOOL match = (rt_written > 0 && rt_written <= rt_need && rt[rt_written - 1] == L'\0' && wcscmp(rt, src) == 0);
         HeapFree(GetProcessHeap(), 0, rt);
         if (!match) {
@@ -335,10 +392,11 @@ static tear_dll_path_status_t tear_wide_to_codepage_lossless(
 
 /* Resolve a wide DLL path or bare DLL name into a HeapAlloc'd ANSI string for
  * code page `cp`.
- * - For explicit paths (containing '\', '/', or ':'): falls back to
- *   GetShortPathNameW (with canonicalized \\?\ / \\?\UNC\ support) when direct
- *   conversion fails or meets/exceeds MAX_PATH bytes, and when check_exists is
- *   TRUE verifies that the path exists and is a regular file (not a directory).
+ * - For explicit paths (containing '\', '/', or ':', plus '.' and '..'): falls
+ *   back to GetShortPathNameW (with canonicalized \\?\ / \\?\UNC\ support) when
+ *   direct conversion fails or exceeds MAX_PATH bytes (incl. NUL), and when
+ *   check_exists is TRUE verifies that the path exists and is a regular file
+ *   (not a directory).
  * - For bare DLL names (no '\', '/', or ':'): skips launcher-side filesystem
  *   existence checks and short-path rewrites so the target process resolves the
  *   DLL using its own standard loader search order (e.g. target exe directory). */
@@ -359,6 +417,7 @@ static tear_dll_path_status_t tear_convert_dll_path_for_cp(
         return TEAR_DLL_PATH_ERR_EMPTY;
     }
 
+    cp = tear_resolve_codepage(cp);
     BOOL is_explicit = tear_is_explicit_path_w(dll);
 
     char *direct = NULL;
@@ -370,7 +429,7 @@ static tear_dll_path_status_t tear_convert_dll_path_for_cp(
         return st;
     }
 
-    if (is_explicit && (st != TEAR_DLL_PATH_OK || direct_bytes >= MAX_PATH)) {
+    if (is_explicit && (st != TEAR_DLL_PATH_OK || direct_bytes > MAX_PATH)) {
         DWORD short_query_err = 0;
         wchar_t *short_w = tear_query_short_path_w(dll, &short_query_err);
         if (!short_w && short_query_err == ERROR_OUTOFMEMORY) {
@@ -392,11 +451,12 @@ static tear_dll_path_status_t tear_convert_dll_path_for_cp(
             }
             if (short_st == TEAR_DLL_PATH_OK) {
                 /* Prefer the resolved short/extended path when direct conversion failed,
-                 * when the short path fits under MAX_PATH, or when direct >= MAX_PATH
-                 * (so \\?\ + canonicalized backslashes are used for non-longPathAware loaders). */
+                 * when the short path fits within MAX_PATH (incl. NUL), or when direct
+                 * exceeds MAX_PATH (so \\?\ + canonicalized backslashes are used for
+                 * non-longPathAware loaders). */
                 if (st != TEAR_DLL_PATH_OK ||
-                    short_bytes < MAX_PATH ||
-                    (direct_bytes >= MAX_PATH && short_bytes <= TEAR_MAX_DLL_ANSI_BYTES)) {
+                    short_bytes <= MAX_PATH ||
+                    (direct_bytes > MAX_PATH && short_bytes <= TEAR_MAX_DLL_ANSI_BYTES)) {
                     if (direct) HeapFree(GetProcessHeap(), 0, direct);
                     direct = short_ansi;
                     direct_bytes = short_bytes;
