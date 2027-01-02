@@ -12,7 +12,8 @@
  */
 import type { SQLQueryBindings } from "bun:sqlite";
 import { packageStorage } from "@tear/host/builtins";
-import { copyListOptions, type DoStore, type ListOptions, encodeValue } from "./storage.ts";
+import { copyListOptions, type DoStore, type ListOptions, type SqlRun, encodeValue, sqliteError } from "./storage.ts";
+import { tokenize } from "./sql.ts";
 import type { WebSocketRequestResponsePair } from "./websocket.ts";
 
 const activeTxn = packageStorage<GatedStorage>("@anomaly/tear-cloudflare", "transaction");
@@ -136,17 +137,110 @@ export function gateOpen(g: InputGate): boolean {
   return g.storage === 0 && g.blocks === 0 && g.transactions === 0;
 }
 
+/** Whether a callback of `blockConcurrencyWhile` or `transaction` runs, or waits to. */
+export function inCallback(g: InputGate): boolean {
+  return g.blocks > 0 || g.transactions > 0;
+}
+
 /**
  * Write ids for the output gate: every write a storage operation makes gets the next `issued`
  * id, and `confirmed` is the last one completed (operations complete in order). Writes inside
  * `transaction()` take no id of their own, as in workerd: a transaction that wrote takes one
- * when it commits, so output sent after it returns waits for the commit, and output it sent
- * while open leaves at once. A message sent while `issued > confirmed` is held until the writes
- * before it are confirmed.
+ * when it commits, so output sent after it returns waits for the commit, and output sent while
+ * it's open only waits until the object's code does. A message sent while `issued > confirmed` is
+ * held until the writes before it are confirmed.
  */
 export interface WriteLog {
   issued: number;
   confirmed: number;
+}
+
+/**
+ * In workerd, everything an object writes until it waits for something other than storage (a timer,
+ * a fetch, the next event) is one transaction: a turn. That shows when a foreign key is only checked
+ * as the transaction ends, so tear opens it for objects that have foreign keys.
+ */
+export interface Turn {
+  open: boolean;
+  /** The write id its end confirms. */
+  id: number;
+  /** `pragma defer_foreign_keys` is on for the next transaction. */
+  deferred: boolean;
+}
+
+export const newTurn = (): Turn => ({ open: false, id: 0, deferred: false });
+
+const DEFER = "pragma defer_foreign_keys = on";
+
+const TRANSACTION_SQL = "To execute a transaction, please use the state.storage.transaction() or state.storage.transactionSync() APIs instead of the SQL BEGIN TRANSACTION or SAVEPOINT statements. The JavaScript API is safer because it will automatically roll back on exceptions, and because it interacts correctly with Durable Objects' automatic atomic write coalescing.";
+
+/** Whether a statement, as its words, begins or ends a transaction. */
+const isTransaction = (words: string) => /^(explain (query plan )?)?(begin|commit|end|rollback|savepoint|release)\b/.test(words);
+
+/** Whether a statement, as its words, only reads. */
+const reads = (words: string) => /^(select|pragma|explain|values)\b/.test(words) || (/^with\b/.test(words) && !/\b(insert|update|delete|replace into)\b/.test(words));
+
+function begin(o: GatedObject): void {
+  o.store.db.run("begin");
+  if (o.turn.deferred) o.store.db.run(DEFER);
+  o.turn.deferred = false;
+}
+
+/** As a read does once it's over, unless a transaction is open. */
+function stopDeferring({ store, turn }: GatedObject): void {
+  if (store.db.inTransaction) return;
+  store.db.run("pragma defer_foreign_keys = off");
+  turn.deferred = false;
+}
+
+/** Opens the turn before a write, unless a transaction is open. `id` is the write's, if it has one. */
+function startTurn(o: GatedObject, id?: number): void {
+  // `insert or rollback` can end a `transaction()` early. What it writes after that is kept, as in workerd.
+  // The same goes for a turn it undid: the object is reset, but keeps what it writes until then.
+  if (o.store.db.inTransaction || o.tx.owner !== null || o.failed !== null) return;
+  begin(o);
+  o.turn.open = true;
+  o.turn.id = id ?? ++o.writes.issued;
+}
+
+/** Commits the turn. If that breaks a foreign key, the object fails: it's reset, without the turn's writes. */
+export function endTurn(o: GatedObject): void {
+  const { turn, store } = o;
+  try {
+    store.db.run("commit");
+  } catch (err) {
+    const why = (sqliteError(err) as Error).message;
+    o.failed = { err: new Error(`Durable Object was reset and rolled back to its last known good state because the application left the database in a state where constraints were violated: ${why}`) };
+    o.letOut("broken");
+    return;
+  }
+  turn.open = false;
+  o.writes.confirmed = turn.id;
+  o.unqueueAlarm();
+}
+
+/** A storage operation the platform completes. */
+export interface Op {
+  (): void;
+  /** It ends the turn, so it waits until the object's code does. */
+  ends?: boolean;
+}
+
+/** Takes the next operation that can complete while the object's code runs. */
+export function takeOp(o: Pick<GatedObject, "ops">): Op | undefined {
+  const at = o.ops.findIndex((op) => op.ends !== true);
+  return at < 0 ? undefined : o.ops.splice(at, 1)[0];
+}
+
+/**
+ * What lets messages of turns that ended out: a body's first `read`, a `sync()`, or a `broken` key.
+ * The end of a `transaction` with no commit to wait for lets any WebSocket message out.
+ */
+export type LetOut = "read" | "sync" | "broken" | "transaction";
+
+/** A `transaction()`. `commitId` is its commit's write id: 0 until it commits, `Infinity` if it can't. */
+export interface Committing {
+  readonly commitId: number;
 }
 
 /** The parts of a platform-side object the state reads. */
@@ -156,11 +250,17 @@ export interface GatedObject {
   readonly writes: WriteLog;
   readonly kick: () => void;
   readonly unqueueAlarm: () => void;
+  /** A turn ended: what was sent so far doesn't depend on a later one. */
+  readonly stored: () => void;
+  readonly letOut: (what: LetOut) => void;
   readonly alarmQueued: () => boolean;
   readonly hasAlarm: () => boolean;
-  readonly ops: Array<() => void>;
+  readonly ops: Op[];
   /** `alarmChanged`: the open transaction changed the alarm, which it may still undo. */
-  readonly tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
+  readonly tx: { owner: Committing | null; waiters: Array<() => void>; alarmChanged: boolean };
+  readonly turn: Turn;
+  /** Set to reset the object once its code is quiet. */
+  failed: { readonly err: unknown } | null;
   readonly generation: number;
 }
 
@@ -176,7 +276,8 @@ function msOf(t: number | Date): number {
 }
 
 /** The asynchronous storage API over the object's file, gated. */
-export class GatedStorage implements DurableObjectStorage {
+export class GatedStorage implements DurableObjectStorage, Committing {
+  commitId = 0;
   private rolledBack = false;
   /** A transaction's: whether one of its operations wrote. */
   private wrote = false;
@@ -229,11 +330,13 @@ export class GatedStorage implements DurableObjectStorage {
         if (o.generation !== gen) return;
         o.gate.storage -= 1;
         try {
+          if (id > 0 && o.store.foreignKeys) startTurn(o, id);
           resolve(f());
         } catch (err) {
           reject(err);
         } finally {
-          if (id > 0) o.writes.confirmed = id;
+          if (o.turn.open) o.turn.id = id || o.turn.id;
+          else if (id > 0) o.writes.confirmed = id;
         }
       });
     });
@@ -241,17 +344,26 @@ export class GatedStorage implements DurableObjectStorage {
     return out;
   }
 
-  /** Resolves once every operation queued before it has completed (they complete in order). */
-  private barrier(): Promise<void> {
+  /**
+   * Resolves once every operation queued before it has completed (they complete in order). With
+   * `end`, the open turn ends then too; if that fails, it only resolves with `goesOn`. `letsOut`:
+   * what it lets out then.
+   */
+  barrier(end = false, goesOn = false, letsOut?: LetOut, txn: object | null = activeTxn.getStore() ?? null): Promise<void> {
     const o = this.o;
     const gen = this.gen;
     o.gate.storage += 1;
     const out = new Promise<void>((resolve) => {
-      o.ops.push(() => {
+      const op: Op = () => {
         if (o.generation !== gen) return;
         o.gate.storage -= 1;
-        resolve();
-      });
+        if (end && o.turn.open) endTurn(o);
+        if (!o.turn.open && o.tx.owner === txn) o.stored();
+        if (letsOut !== undefined) o.letOut(letsOut);
+        if (!end || !o.turn.open || goesOn) resolve();
+      };
+      op.ends = end;
+      o.ops.push(op);
     });
     o.kick();
     return out;
@@ -259,7 +371,7 @@ export class GatedStorage implements DurableObjectStorage {
 
   sync(): Promise<void> {
     this.live();
-    return this.barrier();
+    return this.barrier(true, false, "sync");
   }
 
   get<T = unknown>(key: string): Promise<T | undefined>;
@@ -324,10 +436,26 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   deleteAll(): Promise<void> {
-    return this.op(() => {
-      this.o.store.deleteAll();
+    if (!this.inTransaction && this.o.tx.owner === null) return this.clear();
+    // As in workerd, also if it's other code of the object that runs the transaction. The transaction's own object throws.
+    const refused = new Error("Cannot call deleteAll() within a transaction");
+    if (this.inTransaction) throw refused;
+    return Promise.reject(refused);
+  }
+
+  /** As in workerd, everything is gone at the call, even if the object is reset right after it. */
+  private clear(): Promise<void> {
+    const { o } = this;
+    const done = this.op(() => {
+      // Writes that broke a key as they ended are already lost.
+      if (o.failed !== null && o.store.db.inTransaction) o.store.db.run("rollback");
+      o.store.db.transaction(() => o.store.deleteAll())();
       this.alarmChanged();
     }, true);
+    this.flushOps();
+    if (o.turn.open && o.failed === null) endTurn(o);
+    o.store.enforceForeignKeys();
+    return done;
   }
 
   list<T = unknown>(options?: ListOptions): Promise<Map<string, T>> {
@@ -371,6 +499,7 @@ export class GatedStorage implements DurableObjectStorage {
         if (o.generation === this.gen && db.inTransaction && !parent.rolledBack) {
           db.run(`release savepoint ${sp}`);
         }
+        if (o.generation === this.gen) o.letOut("transaction");
         return res;
       } catch (err) {
         if (o.generation === this.gen) {
@@ -380,6 +509,7 @@ export class GatedStorage implements DurableObjectStorage {
             db.run(`release savepoint ${sp}`);
             o.tx.alarmChanged = alarmChanged;
           }
+          o.letOut("transaction");
         }
         throw err;
       }
@@ -399,7 +529,7 @@ export class GatedStorage implements DurableObjectStorage {
     const txn = new GatedStorage(o, this.gen, true);
     try {
       for (;;) {
-        await this.barrier();
+        await this.barrier(true);
         this.live();
         if (o.tx.owner === null) break;
         await this.untilNoTransaction();
@@ -416,10 +546,11 @@ export class GatedStorage implements DurableObjectStorage {
     };
     const before = stamp();
     o.tx.alarmChanged = false;
-    db.run("begin");
+    begin(o);
     const release = () => {
       o.gate.transactions -= 1;
       o.tx.owner = null;
+      o.letOut("transaction");
       for (const wake of o.tx.waiters.splice(0)) wake();
     };
     let out: T;
@@ -430,6 +561,11 @@ export class GatedStorage implements DurableObjectStorage {
       if (o.generation === this.gen) {
         while (o.ops.length > 0) o.ops.shift()!();
         if (db.inTransaction) db.run("rollback");
+        else if (!txn.rolledBack) {
+          txn.commitId = Infinity;
+          o.failed ??= { err: new Error("internal error") };
+          await this.barrier();
+        }
         release();
       }
       throw err;
@@ -440,13 +576,13 @@ export class GatedStorage implements DurableObjectStorage {
       release();
       return out;
     }
-    if (!txn.wrote && stamp() === before) {
+    if (db.inTransaction && !txn.wrote && stamp() === before) {
       db.run("commit");
       release();
       return out;
     }
     const gen = this.gen;
-    const commitId = ++o.writes.issued;
+    const commitId = txn.commitId = ++o.writes.issued;
     o.gate.storage += 1;
     o.gate.transactions -= 1;
     o.ops.push(() => {
@@ -456,13 +592,17 @@ export class GatedStorage implements DurableObjectStorage {
         db.run("commit");
         this.dropStaleAlarm();
       } catch {
-        if (db.inTransaction) db.run("rollback");
+        // The reset undoes it. workerd doesn't tell the app why.
+        o.failed ??= { err: new Error("internal error") };
+        return;
       }
       o.writes.confirmed = commitId;
     });
     // Operations complete in order, so those from here on queue behind the commit.
     o.tx.owner = null;
     for (const wake of o.tx.waiters.splice(0)) wake();
+    // If the commit fails, the code after it never runs.
+    if (o.store.foreignKeys || !db.inTransaction) await this.barrier();
     return out;
   }
 
@@ -480,26 +620,39 @@ export class GatedStorage implements DurableObjectStorage {
     const db = o.store.db;
     // Operations issued before it belong outside the savepoint, and those issued inside it, inside.
     this.flushOps();
+    // Without foreign keys too, until it returns: the closure may make the first table that has them.
+    const opens = !db.inTransaction;
+    startTurn(o);
     const { alarmChanged } = o.tx;
     // Savepoints with one name nest: SQLite takes the innermost.
     db.run("savepoint _tear_sync");
+    // A deleteAll() in the closure ends the savepoint too. workerd then fails with this error.
+    const onSavepoint = (sql: string) => {
+      try {
+        db.run(`${sql} savepoint _tear_sync`);
+      } catch {
+        throw new Error("internal error");
+      }
+    };
     try {
       const out = closure();
       this.flushOps();
-      db.run("release savepoint _tear_sync");
+      onSavepoint("release");
       this.dropStaleAlarm();
       return out;
     } catch (err) {
       // After ctx.abort() the object was reset, and its transaction rolled back with it.
       if (o.generation === this.gen) {
         this.flushOps();
-        if (db.inTransaction) {
-          db.run("rollback to savepoint _tear_sync");
-          db.run("release savepoint _tear_sync");
+        if (db.inTransaction || o.failed === null) {
+          onSavepoint("rollback to");
+          onSavepoint("release");
           o.tx.alarmChanged = alarmChanged;
         }
       }
       throw err;
+    } finally {
+      if (opens && o.turn.open && !o.store.foreignKeys && o.failed === null) endTurn(o);
     }
   }
 
@@ -507,7 +660,7 @@ export class GatedStorage implements DurableObjectStorage {
   private flushOps(): void {
     const o = this.o;
     if (o.ops.length === 0) return;
-    while (o.ops.length > 0) o.ops.shift()!();
+    for (let op = takeOp(o); op !== undefined; op = takeOp(o)) op();
     o.kick();
   }
 
@@ -563,19 +716,58 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   get sql(): SqlStorage {
-    const store = this.o.store;
+    const o = this.o;
+    const { store, turn } = o;
     const live = () => this.live();
     const flushOps = () => this.flushOps();
     return {
       get databaseSize(): number {
         live();
+        stopDeferring(o);
         return store.databaseSize();
       },
       exec<Row>(query: string, ...bindings: SQLQueryBindings[]): SqlCursor<Row> {
         live();
         flushOps();
-        const run = store.exec<Row>(query, bindings);
-        return cursor(run.rows, run.rawRows, run.columnNames, run.rowsRead, run.rowsWritten);
+        // SQLite forgets `pragma defer_foreign_keys` at a commit, and at a read of a table outside a
+        // transaction (on workerd, once the script with the read ends). tear reads tables of its own,
+        // so it asks right after the app's.
+        let asked = false;
+        let pragma = false;
+        const mayAdd = !store.foreignKeys && /\b(create|alter)\b[^]*\breferences\b/i.test(query);
+        if (mayAdd) store.foreignKeys = true;
+        let forgotten = false;
+        const keepDeferred = () => {
+          if (!asked || store.db.inTransaction) return;
+          const on = store.db.query<{ defer_foreign_keys: number }, []>("pragma defer_foreign_keys").get()!.defer_foreign_keys === 1;
+          forgotten = turn.deferred && !on;
+          turn.deferred = on;
+        };
+        const before = (sql: string) => {
+          if (pragma) keepDeferred();
+          pragma = /defer_foreign_keys/i.test(sql);
+          const words = /^\s*(select|insert|replace|update|delete)\b/i.exec(sql)?.[1]!.toLowerCase() ?? tokenize(sql).flatMap((t) => (t.kind === "word" ? [t.text.toLowerCase()] : [])).join(" ");
+          if (isTransaction(words)) throw new Error(TRANSACTION_SQL);
+          if (reads(words)) {
+            if (turn.deferred) store.db.run(DEFER);
+            asked = turn.deferred || pragma;
+          } else if (store.foreignKeys) startTurn(o);
+        };
+        let run: SqlRun<Row>;
+        try {
+          run = store.exec<Row>(query, bindings, before);
+        } catch (err) {
+          // `insert or rollback` undid all of the turn. workerd resets the object too.
+          if (turn.open && !store.db.inTransaction) o.failed ??= { err: new Error("internal error") };
+          throw err;
+        } finally {
+          keepDeferred();
+          if (mayAdd) store.foreignKeys = store.hasForeignKeys();
+        }
+        if (!forgotten || run.rows.length === 0) return cursor(run);
+        // On workerd the read isn't over, and the pragma stays on, until the app has taken the last row.
+        turn.deferred = true;
+        return cursor(run, () => stopDeferring(o));
       },
     };
   }
@@ -587,29 +779,33 @@ export class GatedStorage implements DurableObjectStorage {
   }
 }
 
-function cursor<Row>(rows: Row[], rawRows: unknown[][], columnNames: string[], rowsRead: number, rowsWritten: number): SqlCursor<Row> {
+/** `onEnd` is called once the last row is taken. */
+function cursor<Row>({ rows, rawRows, columnNames, rowsRead, rowsWritten }: SqlRun<Row>, onEnd?: () => void): SqlCursor<Row> {
   let at = 0;
+  /** The place of the next row, which is then taken. */
+  const take = (n = 1) => {
+    const from = at;
+    at += n;
+    if (n > 0 && at === rows.length) onEnd?.();
+    return from;
+  };
   return {
-    toArray: () => {
-      const rest = rows.slice(at);
-      at = rows.length;
-      return rest;
-    },
+    toArray: () => rows.slice(take(rows.length - at)),
     one: () => {
       if (rows.length - at !== 1) throw new Error(`Expected exactly one result from SQL query, but got ${rows.length - at === 0 ? "no results" : "multiple results"}.`);
-      return rows[at++]!;
+      return rows[take()]!;
     },
-    next: () => (at < rows.length ? { done: false, value: rows[at++]! } : { done: true, value: undefined }),
+    next: () => (at < rows.length ? { done: false, value: rows[take()]! } : { done: true, value: undefined }),
     raw: function* () {
       while (at < rawRows.length) {
-        yield rawRows[at++]!;
+        yield rawRows[take()]!;
       }
     },
     columnNames,
     rowsRead,
     rowsWritten,
     [Symbol.iterator]: function* () {
-      while (at < rows.length) yield rows[at++]!;
+      while (at < rows.length) yield rows[take()]!;
     },
   };
 }
@@ -654,9 +850,15 @@ export function makeState(o: GatedObject, id: DurableObjectId, hooks: StateHooks
     async blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T> {
       if (o.generation !== gen) throw new Evicted();
       o.gate.blocks += 1;
+      // As in workerd, the callback starts once the code waits. What was written before is stored by
+      // then, and what the callback wrote before the code goes on.
+      const endsTurn = (goesOn: boolean) => new GatedStorage(o, gen).barrier(true, goesOn);
       let out: T;
       try {
+        await endsTurn(false);
         out = await callback();
+        // If a key the callback wrote breaks now, the code after it still runs until it waits, for storage too.
+        await endsTurn(true);
       } catch (err) {
         if (o.generation !== gen) throw err;
         // The gate stays closed until the reset, and the caller never resumes, not even in a `catch`.

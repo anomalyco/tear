@@ -57,7 +57,7 @@ export function sqliteError(err: unknown, prefix = ""): unknown {
  * (`libtear_det` + `sqlite3_tearsqlite_init`) using the active `TEAR_SHM` slot. Runs one
  * statement with `bindings`, or a script of several with none.
  */
-export function runSql<Row = Record<string, unknown>>(db: Database, env: SqlEnv, query: string, bindings: readonly SQLQueryBindings[] = []): SqlRun<Row> {
+export function runSql<Row = Record<string, unknown>>(db: Database, env: SqlEnv, query: string, bindings: readonly SQLQueryBindings[] = [], onStatement?: (statement: string) => void): SqlRun<Row> {
   const exec = (): SqlRun<Row> => {
     const statements = splitStatements(query);
     if (statements.length === 0) throw new Error("SQL statement is empty");
@@ -69,6 +69,7 @@ export function runSql<Row = Record<string, unknown>>(db: Database, env: SqlEnv,
     let columnNames: string[] = [];
     let lastText = "";
     for (const [i, text] of statements.entries()) {
+      onStatement?.(text);
       const stmt = db.prepare<Row, SQLQueryBindings[]>(text);
       try {
         if (i === statements.length - 1) {
@@ -194,6 +195,8 @@ export class DoStore {
   readonly path: string;
   /** Slot context for the object's own SQL (`sql.exec`). */
   readonly sqlEnv: SqlEnv;
+  /** Whether the object made a table with foreign keys. It stays so, even if the table goes. */
+  foreignKeys: boolean;
 
   constructor(
     path: string,
@@ -205,6 +208,8 @@ export class DoStore {
     mkdirSync(dirname(path), { recursive: true });
     this.db = openDatabase(path, { create: true });
     configureJournal(this.db, fsync);
+    this.enforceForeignKeys();
+    this.foreignKeys = this.hasForeignKeys();
     // One transaction for the platform's tables: one write, not four.
     this.db.transaction(() => {
       this.db.run(`create table if not exists ${KV_TABLE} (key text primary key, value text not null)`);
@@ -237,10 +242,19 @@ export class DoStore {
     return this.db.query<{ n: number }, []>("select page_count * page_size as n from pragma_page_count(), pragma_page_size()").get()!.n;
   }
 
-  /** The object's own SQL (`ctx.storage.sql.exec`), deterministic, one statement or a script. */
-  exec<Row = Record<string, unknown>>(query: string, bindings: readonly SQLQueryBindings[]): SqlRun<Row> {
+  hasForeignKeys(): boolean {
+    return this.db.query("select 1 from sqlite_master m, pragma_foreign_key_list(m.name) where m.type = 'table' limit 1").get() !== null;
+  }
+
+  /** As workerd does for each new connection. The app can turn them off for its own. */
+  enforceForeignKeys(): void {
+    this.db.run("pragma foreign_keys = on");
+  }
+
+  /** The object's own SQL (`ctx.storage.sql.exec`), deterministic, one statement or a script. `onStatement` is called with each before it runs. */
+  exec<Row = Record<string, unknown>>(query: string, bindings: readonly SQLQueryBindings[], onStatement?: (statement: string) => void): SqlRun<Row> {
     try {
-      return runSql<Row>(this.db, this.sqlEnv, query, bindings);
+      return runSql<Row>(this.db, this.sqlEnv, query, bindings, onStatement);
     } catch (err) {
       throw sqliteError(err);
     }
@@ -309,6 +323,8 @@ export class DoStore {
    * key-value pairs, its alarm, and its own SQL tables (with their indexes, views and triggers).
    */
   deleteAll(): void {
+    // So that tables can go in any order, until the transaction this runs in ends.
+    this.db.run("pragma defer_foreign_keys = on");
     this.db.run(`delete from ${KV_TABLE}`);
     this.db.run(`delete from ${ALARM_TABLE}`);
     const own = this.db

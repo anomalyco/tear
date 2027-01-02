@@ -191,9 +191,9 @@ describe("a throw in blockConcurrencyWhile", () => {
     expect(trace()).toEqual([]);
   });
 
-  test("a synchronous throw lets the handler finish its turn, and what its SQL wrote stays", async () => {
+  test("a synchronous throw lets the handler go on until it waits for more than storage, and what its SQL wrote stays", async () => {
     expect(await call("/sync")).toEqual({ status: 500, text: "boom" });
-    expect(trace()).toEqual(["same turn"]);
+    expect(trace()).toEqual(["same turn", "later turn"]);
     expect(rig.platform.storageFile(OBJ).sql`select name from sqlite_master where name = 't'`).toEqual([{ name: "t" }]);
   });
 

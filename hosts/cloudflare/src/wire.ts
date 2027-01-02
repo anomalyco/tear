@@ -140,7 +140,8 @@ export interface WireOptions {
   readonly loading?: () => boolean;
   /** Every peer's and fake service's address (`open.urls`). */
   readonly urls: Readonly<Record<string, string>>;
-  readonly send: (message: Message) => void;
+  /** `failed`: it's the error a handler threw. */
+  readonly send: (message: Message, failed?: boolean) => void;
   /**
    * An inbound connection is answered with `101` (a WebSocket upgrade): the platform sends the
    * `ws-accept` and takes the connection over. Returns false to answer it as an error instead.
@@ -148,6 +149,8 @@ export interface WireOptions {
   readonly upgrade?: (conn: string, to: string, res: Response) => boolean;
   /** An outbound `ws-open` was accepted: the WebSocket end the caller's response carries. */
   readonly accepted?: (conn: string, to: string, protocol: string | null) => TearWebSocket;
+  /** Ends the object's turn and lets out the requests it sent, or null if there's nothing to do. */
+  readonly endTurn?: () => Promise<void> | null;
   /** The node's closed wire this one replaces: its numbers go on, and its connections stay closed. */
   readonly replaces?: Wire;
 }
@@ -155,7 +158,7 @@ export interface WireOptions {
 export class Wire {
   readonly node: string;
   private readonly origins: ReadonlyArray<readonly [string, string]>;
-  private readonly send: (message: Message) => void;
+  private readonly send: (message: Message, failed?: boolean) => void;
   private readonly opts: Omit<WireOptions, "replaces">;
   private readonly outbound = new Map<string, Outbound>();
   /**
@@ -167,6 +170,9 @@ export class Wire {
   private readonly inbound = new Map<string, Inbound>();
   /** Local work in flight (reading a body): the node isn't quiet until it settles. */
   private readonly local = new Set<Promise<unknown>>();
+  /** Body reads that wait for the turn to end, and what tells `settleLocal` about a new one. */
+  private reads = 0;
+  private onRead: () => void = () => {};
   /** Requests received on this node's inbound connections; forwarding one carries `cf`. */
   private readonly inboundRequests = new WeakSet<Request>();
   private nextConn: number;
@@ -253,8 +259,29 @@ export class Wire {
     this.inboundRequests.add(request);
   }
 
+  /** Waits for local work, unless that waits for the turn to end. */
   async settleLocal(): Promise<void> {
-    while (this.local.size > 0) await Promise.allSettled([...this.local]);
+    while (this.local.size > 0 && this.reads === 0) await Promise.race([Promise.allSettled([...this.local]), new Promise<void>((resolve) => (this.onRead = resolve))]);
+  }
+
+  /** The body of a request or response the node got. In an object, its first read ends the turn, as in workerd. */
+  body(bytes: Uint8Array | null): Uint8Array | ReadableStream<Uint8Array> | null {
+    if (this.opts.endTurn === undefined || bytes === null) return bytes;
+    const pull = async (c: ReadableStreamDefaultController<Uint8Array>) => {
+      // What's written right after the call is part of the turn.
+      await null;
+      const ended = this.dead ? null : this.opts.endTurn!();
+      if (ended !== null) {
+        this.reads += 1;
+        this.onRead();
+        // If the object fails, this never comes, and the body doesn't either.
+        await ended;
+        this.reads -= 1;
+      }
+      if (bytes.length > 0) c.enqueue(bytes.slice());
+      c.close();
+    };
+    return new ReadableStream({ pull }, { highWaterMark: 0 });
   }
 
   private track(p: Promise<unknown>): void {
@@ -263,8 +290,8 @@ export class Wire {
     void p.then(done, done);
   }
 
-  private emit(m: Message): void {
-    if (!this.dead) this.send(m);
+  private emit(m: Message, failed = false): void {
+    if (!this.dead) this.send(m, failed);
   }
 
   /** The node's outbound `fetch`: a request to a `urls` address becomes a `request` message. */
@@ -502,7 +529,7 @@ export class Wire {
         out.resolve(res);
         return;
       }
-      const body = NO_BODY_STATUS.has(msg.status) ? null : bytesOf(msg.body);
+      const body = NO_BODY_STATUS.has(msg.status) ? null : this.body(bytesOf(msg.body));
       let res: Response;
       try {
         res = new Response(body, { status: msg.status, headers });
@@ -862,7 +889,7 @@ export class Wire {
       }
     }
     const text = errorMessage(err);
-    this.emit({ conn, from: this.node, to: inb.from, kind: "response", status: 500, headers: { "content-type": "text/plain" }, body: { text } });
+    this.emit({ conn, from: this.node, to: inb.from, kind: "response", status: 500, headers: { "content-type": "text/plain" }, body: { text } }, true);
   }
 
   /**

@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { KvStore } from "../src/kv.ts";
-import { type GatedObject, GatedStorage } from "../src/state.ts";
+import { type GatedObject, GatedStorage, newTurn } from "../src/state.ts";
 import { DoStore, type ListOptions } from "../src/storage.ts";
 import { T0 } from "./helpers.ts";
 
@@ -48,10 +48,12 @@ describe("Durable Object storage", () => {
       writes: { issued: 0, confirmed: 0 },
       kick: () => {},
       unqueueAlarm: () => {},
+      stored: () => {},
+      letOut: () => {},
       hasAlarm: () => false,
       alarmQueued: () => false,
       ops: [],
-      tx: { owner: null, waiters: [], alarmChanged: false },
+      tx: { owner: null, waiters: [], alarmChanged: false }, turn: newTurn(), failed: null,
       generation: 0,
     };
     storage = new GatedStorage(object, 0);

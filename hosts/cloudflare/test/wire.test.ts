@@ -34,6 +34,17 @@ test("an outbound WebSocket's close is sent and heard once, and a lost connectio
   }
 });
 
+test("a body read by code of an evicted object doesn't end the turn of the next one", async () => {
+  let ended = 0;
+  const wire = new Wire({ node: "n", urls: {}, send: () => {}, endTurn: () => (ended++, null) });
+  const body = () => new Response(wire.body(new TextEncoder().encode("hi"))).text();
+  expect(await body()).toBe("hi");
+  expect(ended).toBe(1);
+  wire.close(false);
+  expect(await body()).toBe("hi");
+  expect(ended).toBe(1);
+});
+
 describe("B2: the wire's crossing messages and AbortSignal", () => {
   const URLS = { payments: "http://payments.tear.test" };
   const setup = () => {

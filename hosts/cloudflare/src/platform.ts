@@ -86,15 +86,24 @@ import { encodeStructured } from "./codec.ts";
 import { ShmSlots } from "./shm.ts";
 import type { SqlEnv } from "./sql.ts";
 import {
+  type Committing,
   type DurableObjectId,
   type DurableObjectNamespace,
   type DurableObjectState,
   type DurableObjectStub,
+  GatedStorage,
   type HibernatableWebSocket,
   type InputGate,
+  type LetOut,
+  type Op,
+  type Turn,
   type WriteLog,
+  endTurn,
   gateOpen,
+  inCallback,
   makeState,
+  newTurn,
+  takeOp,
 } from "./state.ts";
 import { DoStore, StorageFile, storageDir, storagePath } from "./storage.ts";
 import { TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
@@ -290,23 +299,37 @@ interface DoNode extends SocketOwner {
   readonly id: DurableObjectId;
   readonly store: DoStore;
   readonly gate: InputGate;
-  ops: Array<() => void>;
+  ops: Op[];
   io: IoItem[];
-  tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
+  tx: { owner: Committing | null; waiters: Array<() => void>; alarmChanged: boolean };
+  turn: Turn;
   readonly writes: WriteLog;
   /** Write ids dropped unconfirmed by a reset (for the output-gate check). */
   readonly lost: Array<readonly [number, number]>;
-  /** Messages the output gate holds: each waits for write `w`. */
-  held: { readonly m: Message; readonly w: number }[];
+  /**
+   * Messages the output gate holds: each waits for write `w`, and if `untilQuiet`, for the object's
+   * code to wait. `turns`: how many turns ended since it was sent. `behind`: a reply sent while a
+   * callback ran, which it waits for. `txn`: the `transaction()` it was sent in, whose commit it
+   * waits for too.
+   */
+  held: { readonly m: Message; readonly w: number; readonly reply: boolean; readonly failed: boolean; readonly untilQuiet: boolean; readonly rpc: boolean; readonly behind: boolean; readonly txn: Committing | null; turns: number }[];
+  /** Connections of RPC calls the object hasn't answered. */
+  readonly calls: Set<string>;
   kick: () => void;
   unqueueAlarm: () => void;
+  stored: () => void;
+  letOut: (what: LetOut) => void;
   alarmQueued: () => boolean;
   hasAlarm: () => boolean;
   kickScheduled: boolean;
+  /** Timers that fired together: the first has run, and the others wait for the code after it. */
+  timers: (() => void)[];
+  /** Goes on with them, if they wait for local work. */
+  nextTimer: (() => void) | null;
   generation: number;
   /** `ctx.abort` reset the object during a run: its fibers are purged once the run is over. */
   purge: boolean;
-  /** A `blockConcurrencyWhile` callback threw: the object is reset once this turn of it ends. */
+  /** A `blockConcurrencyWhile` callback threw, or a commit failed: the object is reset once this turn of it ends. */
   failed: { readonly err: unknown } | null;
   /** An alarm fired and no event has reached the instance since: a failing constructor fails it too. */
   alarmFired: boolean;
@@ -326,7 +349,7 @@ interface DoNode extends SocketOwner {
 interface Trial {
   readonly req: SystemOpenRequest;
   readonly clock: VirtualClock;
-  readonly runtime: RuntimeAdapter;
+  readonly runtime: RuntimeAdapter & { pendingLocalIo?(node: string): number };
   /** Optional Ring-1 `TEAR_SHM` per-node RNG slot manager. */
   readonly shm: ShmSlots | null;
   /** Each node's current wire, for a runtime other than `effect()` (`routeToWires`). */
@@ -455,7 +478,7 @@ function idHexFromName(className: string, name: string): string {
   return hex(fnv(name)) + hex(fnv(name, fnv(className))) + hex(fnv(className + name)) + hex(fnv(name + "/"));
 }
 
-function toRequest(msg: Extract<WireMessage, { kind: "request" | "ws-open" }>, signal?: AbortSignal, withCf = false): Request {
+function toRequest(msg: Extract<WireMessage, { kind: "request" | "ws-open" }>, signal?: AbortSignal, withCf = false, wire?: Wire): Request {
   if (msg.kind === "ws-open") {
     const headers = webHeaders(msg.headers ?? {});
     headers.set("upgrade", "websocket");
@@ -464,8 +487,9 @@ function toRequest(msg: Extract<WireMessage, { kind: "request" | "ws-open" }>, s
     const req = new Request(msg.url, { method: "GET", headers, signal });
     return withCf ? attachCf(req) : req;
   }
-  const hasBody = msg.body !== null && msg.method !== "GET" && msg.method !== "HEAD";
-  const req = new Request(msg.url, { method: msg.method, headers: webHeaders(msg.headers), body: hasBody && msg.body !== null ? bytesOf(msg.body) : undefined, signal });
+  const bytes = msg.body !== null && msg.method !== "GET" && msg.method !== "HEAD" ? bytesOf(msg.body) : undefined;
+  const body = bytes !== undefined && wire !== undefined ? wire.body(bytes) : bytes;
+  const req = new Request(msg.url, { method: msg.method, headers: webHeaders(msg.headers), body, signal });
   return withCf ? attachCf(req) : req;
 }
 
@@ -599,10 +623,12 @@ export class CloudflarePlatform implements PlatformAdapter {
       const key = `${node}@${restartEpoch}`;
       return { key, seed: deriveSubseed(req.seed, fnv(key), TAG_SQL) };
     };
+    const nowNs = () => clock.nowNs();
+    const fireTimer: FireTimer = (node, fire, failed) => this.fireTimer(t, node, fire, failed);
     const t: Trial = {
       req,
       clock,
-      runtime: runtime instanceof EffectRuntimeAdapter ? wrapEffectShm(runtime, shm, slotOf, () => clock.nowNs()) : routeToWires(runtime, wires, shm, slotOf, () => clock.nowNs()),
+      runtime: runtime instanceof EffectRuntimeAdapter ? wrapEffect(runtime, shm, slotOf, nowNs, fireTimer) : routeToWires(runtime, wires, shm, slotOf, nowNs, fireTimer),
       shm,
       wires,
       extraEnv: {},
@@ -882,6 +908,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       }
       await this.settleNode(t, node);
       d.wire.flush();
+      this.releaseHeld(t, d, "quiet");
     }
     this.raiseFailures(t);
   }
@@ -999,13 +1026,17 @@ export class CloudflarePlatform implements PlatformAdapter {
   /**
    * Drops an object's memory and keeps its storage: eviction when `aborted` is null, else
    * `ctx.abort` or a throw in `blockConcurrencyWhile`, with its reason. Queued and open requests
-   * are reset with the reason (their callers' error), output the gate held is dropped
-   * with its unconfirmed writes, a fired alarm whose handler didn't finish fires again, and the
+   * are reset with the reason (their callers' error), as are those whose reply the gate held. Its
+   * other held output is dropped with its unconfirmed writes, a fired alarm whose handler didn't finish fires again, and the
    * instance and its built context go; its Scope is dropped, not closed, so no finalizer runs. Its
    * fibers and sleeps are purged by the runtime. Hibernated WebSockets stay (an abort closes them).
    */
   private reset(t: Trial, d: DoNode, aborted: string | null): void {
     const reason = aborted ?? "evicted";
+    // A handler that threw: its caller sees that error, unless what was written by then isn't stored.
+    const own = d.turn.open ? [] : d.held.filter((h) => h.failed && !h.rpc);
+    t.out.push(...own.map((h) => h.m));
+    d.held = d.held.filter((h) => !own.includes(h));
     d.generation += 1;
     d.failed = null;
     d.alarmFired = false;
@@ -1020,6 +1051,13 @@ export class CloudflarePlatform implements PlatformAdapter {
       const s = d.sockets.get(h.m.conn);
       if (s !== undefined) s.closing = undefined;
       else t.out.push({ ...h.m, code: 1006, reason });
+    }
+    // A reply that never left: its caller gets the reason, and a socket it accepted never opened.
+    for (const { m } of d.held) {
+      t.ungated.delete(m);
+      if (m.kind !== "response" && m.kind !== "ws-accept") continue;
+      d.sockets.delete(m.conn);
+      t.out.push({ conn: m.conn, from: d.name, to: m.to, kind: "reset", reason });
     }
     d.held = [];
     // A close the peer began while a live socket's listeners ran still gets its answer.
@@ -1044,17 +1082,20 @@ export class CloudflarePlatform implements PlatformAdapter {
           t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
         }
         d.sockets.delete(ev.conn);
-        d.store.removeSocket(ev.conn);
       }
     }
     d.inbox = [];
     d.ops = [];
     d.io = [];
     d.tx = { owner: null, waiters: [], alarmChanged: false };
+    d.turn = newTurn();
     // Closing it runs the object's code that listens for `request.signal`'s abort.
     runningNode.run(d.name, () => d.wire.close(true, reason));
     d.wire = this.newWire(t, d.name);
     if (d.store.db.inTransaction) d.store.db.run("rollback");
+    d.store.enforceForeignKeys();
+    // Only now: the rollback would bring back the rows of the sockets dropped above.
+    for (const { conn } of d.store.sockets()) if (!d.sockets.has(conn)) d.store.removeSocket(conn);
     d.gate.storage = 0;
     d.gate.blocks = 0;
     d.gate.transactions = 0;
@@ -1062,11 +1103,11 @@ export class CloudflarePlatform implements PlatformAdapter {
     d.instance = null;
     d.wrappers = new Map();
     // An abort disconnects the object's WebSockets, as workerd does; an eviction only the ones whose
-    // peer still waits for an answer to its close.
+    // peer still waits for an answer to its close. One whose close left is told nothing more.
     for (const s of d.sockets.values()) {
       if (aborted === null && s.unanswered !== true) continue;
       d.wire.markClosed(s.conn);
-      t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
+      if (s.closing !== true) t.out.push({ conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1006, reason: "Connection ended" });
       d.sockets.delete(s.conn);
       d.store.removeSocket(s.conn);
     }
@@ -1098,6 +1139,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const started = alarm?.running === true && !d.alarmQueued();
     // The constructor may have failed before the alarm was queued: it still fired if it's due.
     const waited = d.alarmQueued() || (d.alarmFired && alarm !== null && alarm.alarmNs <= t.clock.nowNs());
+    this.releaseHeld(t, d, "failed");
     this.reset(t, d, errorMessage(err));
     t.runtime.purge?.(d.name);
     if (!started && !waited) return;
@@ -1259,7 +1301,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       node,
       loading: () => t.loading,
       urls: t.req.urls,
-      send: (m) => this.sendFrom(t, node, m),
+      send: (m, failed) => this.sendFrom(t, node, m, failed),
       upgrade: (conn, to, res) => (node === this.workerNode ? this.proxyUpgrade(t, conn, to, res) : this.acceptUpgrade(t, d()!, conn, to, res)),
       accepted: (conn, _to, protocol) => {
         const end = new TearWebSocket("proxy");
@@ -1271,6 +1313,13 @@ export class CloudflarePlatform implements PlatformAdapter {
         return end;
       },
       replaces: node === this.workerNode ? t.worker : d()?.wire,
+      endTurn:
+        node === this.workerNode
+          ? undefined
+          : () => {
+              const o = d()!;
+              return o.turn.open || o.held.length > 0 ? new GatedStorage(o, o.generation).barrier(true, false, "read", o.tx.owner) : null;
+            },
     });
     if (t.runtime instanceof EffectRuntimeAdapter) t.runtime.bindFetch(node, wire.fetch);
     else t.wires.set(node, wire);
@@ -1278,26 +1327,63 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   /** A node's outgoing message: an object's goes through its output gate. */
-  private sendFrom(t: Trial, node: string, m: Message): void {
+  private sendFrom(t: Trial, node: string, m: Message, failed = false): void {
     const d = t.dos.get(node);
     if (d === undefined) t.out.push(m);
-    else this.doSend(t, d, m);
+    else this.doSend(t, d, m, failed);
   }
 
-  /** An object's outgoing message, through its output gate. */
-  private doSend(t: Trial, d: DoNode, m: Message): void {
+  /**
+   * An object's outgoing message, through its output gate. As in workerd, a reply also waits for
+   * `blockConcurrencyWhile` and `transaction`: if that resets the object, the caller gets the error. An error the handler threw
+   * (`failed`) doesn't wait for that. An RPC call's answer waits no longer than a request does.
+   */
+  private doSend(t: Trial, d: DoNode, m: Message, failed = false): void {
     const pending = d.writes.issued > d.writes.confirmed ? d.writes.issued : 0;
-    if (pending > 0 && this.opts.outputGate !== false) {
-      d.held.push({ m, w: pending });
-      return;
-    }
-    if (pending > 0) t.ungated.set(m, { node: d.name, w: pending });
-    t.out.push(m);
+    const rpc = m.kind === "response" && d.calls.delete(m.conn);
+    const reply = (m.kind === "response" && !failed && !rpc) || m.kind === "ws-accept";
+    const gated = this.opts.outputGate !== false;
+    if (pending > 0 && !gated) t.ungated.set(m, { node: d.name, w: pending });
+    // The code that runs on can still fail the object, or what it wrote: until it waits, nothing leaves.
+    const untilQuiet = reply || failed || rpc || (gated && m.kind !== "reset");
+    // What follows a held reply, such as its body, waits with it.
+    if (untilQuiet || (gated && pending > 0) || d.held.some((h) => h.m.conn === m.conn)) d.held.push({ m, w: pending, reply, failed, untilQuiet, rpc, behind: reply && inCallback(d.gate), txn: d.tx.owner, turns: 0 });
+    else t.out.push(m);
   }
 
-  /** Releases held messages whose writes are confirmed, in order. */
-  private releaseHeld(t: Trial, d: DoNode): void {
-    while (d.held.length > 0 && d.held[0]!.w <= d.writes.confirmed) t.out.push(d.held.shift()!.m);
+  /**
+   * Releases the held messages that wait for nothing any more, in order (see `leaves` for `state`).
+   * Returns whether there was one.
+   */
+  private releaseHeld(t: Trial, d: DoNode, state?: LetOut | "failed" | "quiet"): boolean {
+    const waiting = new Set<string>();
+    const held = d.held.splice(0);
+    for (const h of held) {
+      const blocked = h.behind ? inCallback(d.gate) : h.reply && d.gate.blocks > 0 && !(h.w > 0 && h.turns > 1);
+      if (Math.max(h.w, h.txn?.commitId ?? 0) <= d.writes.confirmed && !blocked && (!h.untilQuiet || this.leaves(d, h, state)) && !waiting.has(h.m.conn)) t.out.push(h.m);
+      else {
+        d.held.push(h);
+        waiting.add(h.m.conn);
+      }
+    }
+    return d.held.length < held.length;
+  }
+
+  /**
+   * Whether a held message leaves, as measured on workerd: when the object's code is `quiet`, when
+   * the object `failed` (not if it aborted), or for what let it out. `h.w > 0`: it waited for a write.
+   */
+  private leaves(d: DoNode, h: DoNode["held"][number], state?: LetOut | "failed" | "quiet"): boolean {
+    if (state === "quiet") return true;
+    const socket = h.m.kind === "ws-message" || h.m.kind === "ws-close";
+    const answer = (h.failed || (h.rpc && d.store.foreignKeys)) && h.w === 0;
+    if (state === "failed" || state === "transaction") return socket;
+    if (h.turns === 0) return false;
+    if (socket || answer) return true;
+    // An abort right after a `sync()` still catches the reply to a `fetch`.
+    if (h.reply && h.m.kind === "response") return h.w > 0 && (h.turns > 1 || state === "broken");
+    if (h.m.kind === "ws-accept") return state === "broken" || (state === "sync" && h.w > 0);
+    return state === "read" ? h.w === 0 : state !== undefined;
   }
 
   /** The node whose code is running. What a file sets up as it loads has none of its own: it runs for the node whose turn it is. */
@@ -1366,7 +1452,7 @@ export class CloudflarePlatform implements PlatformAdapter {
             self.kickWorker(t);
           } else {
             const gen = d.generation;
-            d.io.push({ id: d.nextEvent++, label: `io do:${d.className}/*: ${label}`, run: () => (gen === d.generation ? run() : undefined) });
+            d.io.push({ id: d.nextEvent++, label: `io do:${d.className}/*: ${label}`, run: () => (gen === d.generation ? runningNode.run(d.name, run) : undefined) });
             d.kick();
           }
         });
@@ -1516,14 +1602,20 @@ export class CloudflarePlatform implements PlatformAdapter {
       ops: [],
       io: [],
       tx: { owner: null, waiters: [], alarmChanged: false },
+      turn: newTurn(),
       writes: { issued: 0, confirmed: 0 },
       lost: [],
       held: [],
+      calls: new Set(),
       kick: () => {},
       unqueueAlarm: () => {},
+      stored: () => {},
+      letOut: () => {},
       alarmQueued: () => false,
       hasAlarm: () => true,
       kickScheduled: false,
+      timers: [],
+      nextTimer: null,
       generation: 0,
       purge: false,
       failed: null,
@@ -1541,6 +1633,10 @@ export class CloudflarePlatform implements PlatformAdapter {
     };
     d.kick = () => this.kick(t, d);
     d.alarmQueued = () => d.inbox.some((e) => e.kind === "alarm");
+    d.stored = () => {
+      for (const h of d.held) h.turns += 1;
+    };
+    d.letOut = (what) => void this.releaseHeld(t, d, what);
     d.unqueueAlarm = () => {
       const stored = d.store.alarm()?.alarmNs;
       d.inbox = d.inbox.filter((e) => e.kind !== "alarm" || e.alarmNs === stored);
@@ -1567,18 +1663,108 @@ export class CloudflarePlatform implements PlatformAdapter {
     this.releaseHeld(t, d);
     if (this.opts.coalesce === false || d.kickScheduled || d.inbox.length > 0) return;
     d.kickScheduled = true;
-    raw.queueMicrotask(() => {
+    const free = () => d.failed === null && d.inbox.length === 0;
+    const complete = () => {
       d.kickScheduled = false;
-      while (d.failed === null && d.inbox.length === 0 && (d.ops.length > 0 || d.io.length > 0)) {
+      // Binding I/O comes after the turn and what it sent, which wait until the object is quiet.
+      while (free() && (d.ops.length > 0 || (d.io.length > 0 && !d.turn.open && d.held.length === 0))) {
+        if (d.ops.length > 0 && d.ops.every((op) => op.ends)) {
+          // Only the end of the turn is left, if one is open: it waits for the code that still runs, but not for a timer.
+          d.kickScheduled = true;
+          process.nextTick(() => {
+            d.kickScheduled = false;
+            // That code waits for local work (a digest), so the turn ends once the object is quiet.
+            if ((t.runtime.pendingLocalIo?.(d.name) ?? 0) > 0) return;
+            if (free() && d.ops.length > 0) this.runOp(t, d);
+            d.kickScheduled = true;
+            raw.queueMicrotask(complete);
+          });
+          return;
+        }
         if (d.ops.length > 0) this.runOp(t, d);
         else d.io.shift()!.run();
       }
-    });
+    };
+    raw.queueMicrotask(complete);
   }
 
   private runOp(t: Trial, d: DoNode): void {
-    d.ops.shift()!();
+    (takeOp(d) ?? d.ops.shift()!)();
     this.releaseHeld(t, d);
+  }
+
+  /**
+   * Ends the turns of objects that carried on during `node`'s run (they waited for a promise it
+   * settled), and lets out what they sent. Returns whether there was one.
+   */
+  private endOthers(t: Trial, node: string): boolean {
+    let any = false;
+    for (const d of t.dos.values()) {
+      if (d.name === node || (d.failed === null && d.ops.length > 0)) continue;
+      if (d.failed === null) {
+        const ended = d.turn.open;
+        if (ended) endTurn(d);
+        const released = d.failed === null && this.releaseHeld(t, d, "quiet");
+        if (!ended && !released) continue;
+      }
+      any = true;
+      if (d.failed !== null) this.resetFailed(t, d, d.failed.err);
+      else this.kick(t, d);
+    }
+    return any;
+  }
+
+  /** Ends the turn before a timer of the object fires. If it fails, the timer doesn't. */
+  private beforeTimer(t: Trial, node: string): boolean {
+    const d = t.dos.get(node);
+    if (d === undefined || !d.turn.open) return true;
+    if (d.failed === null) endTurn(d);
+    return d.failed === null;
+  }
+
+  /**
+   * Fires a timer. Those due together can fire in one go, where workerd runs the code after one
+   * before it fires the next, so with foreign keys each waits its turn. So does one due while a
+   * blockConcurrencyWhile() callback is about to start. Replies that are ready
+   * leave first: the timer can't hold or fail them.
+   */
+  private fireTimer(t: Trial, node: string, fire: () => void, failed: (err: unknown) => void): void {
+    const d = t.dos.get(node);
+    if (d === undefined || (!d.store.foreignKeys && d.held.length === 0 && d.ops.length === 0)) return fire();
+    const gen = d.generation;
+    d.timers.push(() => {
+      if (d.generation !== gen || !this.beforeTimer(t, node)) return;
+      this.releaseHeld(t, d, d.tx.owner === null ? "quiet" : undefined);
+      try {
+        fire();
+      } catch (err) {
+        failed(err);
+      }
+    });
+    if (d.timers.length > 1) return;
+    const later = (f: () => void) => raw.queueMicrotask(() => process.nextTick(f));
+    const next = () => {
+      // A call that ends the turn goes first, and the code after it, such as a blockConcurrencyWhile() callback.
+      const ends = d.ops.some((op) => op.ends);
+      // Code that waits for local work (a digest) does too: `goOnWithTimers` goes on once it's done.
+      if ((t.runtime.pendingLocalIo?.(d.name) ?? 0) > 0 || (ends && !d.kickScheduled)) return void (d.nextTimer = next);
+      if (ends) return later(() => later(next));
+      later(() => {
+        d.timers.shift();
+        if (d.timers.length > 0) next();
+      });
+      d.timers[0]!();
+    };
+    next();
+  }
+
+  /** Goes on with the timers that waited for local work, if any. */
+  private async goOnWithTimers(t: Trial, d: DoNode): Promise<boolean> {
+    const next = d.nextTimer;
+    if (next === null || d.ops.length > 0) return false;
+    d.nextTimer = null;
+    await t.runtime.run(d.name, next, t.clock.nowNs());
+    return true;
   }
 
   /**
@@ -1958,6 +2144,12 @@ export class CloudflarePlatform implements PlatformAdapter {
         await Promise.allSettled([...d.pendingCalls]);
         continue;
       }
+      if (d !== null) this.releaseHeld(t, d, d.ops.length === 0 && !d.turn.open ? "quiet" : undefined);
+      if (d !== null && (await this.goOnWithTimers(t, d))) continue;
+      if (d !== null && d.turn.open && d.ops.length === 0) {
+        endTurn(d);
+        continue;
+      }
       if (d !== null) {
         // The gate, not this order, keeps queued events out while a storage operation is in flight.
         if (gateOpen(d.gate) && d.inbox.length > 0) {
@@ -1979,6 +2171,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         continue;
       }
       if (!wire.busy && t.runtime.quiet(node).idle && (d === null || this.doQuiet(d))) {
+        if (this.endOthers(t, node)) continue;
         if (d === null && this.maybeCut(t)) continue;
         return;
       }
@@ -1998,6 +2191,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       // Before the next operation: what the object wrote just before it failed is dropped.
       if (d.failed !== null) return undefined;
       if (d.ops.length > 0) this.runOp(t, d);
+      else if (await this.goOnWithTimers(t, d)) continue;
+      else if (d.turn.open) endTurn(d);
       else if (d.io.length > 0) d.io.shift()!.run();
       await t.runtime.run(d.name, () => undefined, t.clock.nowNs());
       await d.wire.settleLocal();
@@ -2094,12 +2289,30 @@ export class CloudflarePlatform implements PlatformAdapter {
       const conn = ev.msg.conn;
       const signal = d.wire.accept(conn, ev.msg.from);
       if (ev.msg.kind === "ws-open") d.pendingWsUrls.set(conn, ev.msg.url);
-      const request = toRequest(ev.msg, signal, ev.msg.cf === true);
+      const request = toRequest(ev.msg, signal, ev.msg.cf === true, d.wire);
       if (ev.msg.cf === true) d.wire.markInbound(request);
       // T71: Workers RPC dispatch when called via stub.<method>(...args).
       const rpcMatch = ev.msg.kind === "request" ? /^http:\/\/do\.internal\/__tear_rpc\/(.+)$/.exec(ev.msg.url) : null;
+      const respond = (res: Response): void => {
+        if (gen === d.generation) d.wire.respond(conn, res);
+      };
+      const respondError = (err: unknown): void => {
+        if (gen === d.generation) d.wire.respondError(conn, err);
+      };
+      /** Answers as the handler ends, so a timer that's due can't hold or fail the reply. */
+      const answering = async (handler: () => Promise<Response>): Promise<Response> => {
+        try {
+          const res = await handler();
+          respond(res);
+          return res;
+        } catch (err) {
+          respondError(err);
+          throw err;
+        }
+      };
       const ran = await this.invoke<Response>(() => {
         if (rpcMatch !== null) {
+          d.calls.add(conn);
           const method = decodeURIComponent(rpcMatch[1]!);
           if (inst.kind === "effect") {
             return Promise.resolve({ done: false, result: Promise.reject(new TypeError(`Workers RPC is not supported on Effect-wired Durable Object '${d.className}'`)) });
@@ -2109,29 +2322,28 @@ export class CloudflarePlatform implements PlatformAdapter {
           }
           return t.runtime.run(
             d.name,
-            async () => {
+            () => answering(async () => {
               const fn = inst.object[method];
               if (typeof fn !== "function") throw new TypeError(`${d.className} has no RPC method '${method}'`);
               const rawArgs = await request.text();
               const args = deserializeStructured(rawArgs) as unknown[];
               const value = await (fn as (...a: unknown[]) => unknown).apply(inst.object, args);
               return new Response(serializeStructured(value), { status: 200, headers: { "content-type": "application/json" } });
-            },
+            }),
             now,
           );
         }
         return inst.kind === "effect"
-          ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, inst.wiring.fetch(request).pipe(Effect.provideContext(inst.context)), now)
-          : t.runtime.run(d.name, () => {
+          ? (t.runtime as EffectRuntimeAdapter).runEffect(d.name, inst.wiring.fetch(request).pipe(Effect.tap((res) => Effect.sync(() => respond(res))), Effect.provideContext(inst.context)), now)
+          : t.runtime.run(d.name, () => answering(async () => {
               if (typeof inst.object.fetch !== "function") throw new Error(`${d.className} has no fetch handler`);
-              return inst.object.fetch(request) as Response | Promise<Response>;
-            }, now);
+              return (await inst.object.fetch(request)) as Response;
+            }), now);
       });
       follow(
         ran,
-        // A response made in the turn a blockConcurrencyWhile callback threw never leaves.
-        (res) => gen === d.generation && d.failed === null && d.wire.respond(conn, res),
-        (err) => gen === d.generation && d.wire.respondError(conn, err),
+        respond,
+        respondError,
       );
       return;
     }
@@ -2560,38 +2772,101 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 }
 
-/** Wraps `EffectRuntimeAdapter` so `run` and `runEffect` swap `TEAR_SHM`'s active node slot and sync the clock (#3). */
-function wrapEffectShm(
+type FireTimer = (node: string, fire: () => void, failed: (err: unknown) => void) => void;
+
+/**
+ * Has `fireTimer` fire each timer set on `h`. A node can wait for a promise of another's, and carry
+ * on during that one's turn: a timer it sets then is still its own.
+ */
+function wrapTimers(h: NonNullable<ReturnType<typeof currentTimeHandler>>, node: string, fireTimer: FireTimer): void {
+  const timer = h.timer.bind(h);
+  const clear = h.clear.bind(h);
+  /** Timers that are due and wait for the code of the one before, by id. They can still be cleared. */
+  const due = new Map<unknown, ReturnType<typeof timer>>();
+  h.timer = (kind, fn, delayMs, repeat, queue) => {
+    const owner = runningNode.getStore() ?? node;
+    let cleared = false;
+    const fire = () => {
+      due.delete(Number(handle));
+      if (cleared) return;
+      if (owner === node) fn();
+      else runningNode.run(owner, fn);
+    };
+    const handle = timer(
+      kind,
+      () => {
+        // As in workerd, a `MessageChannel` message is no timer: the code that waits for it is still running.
+        if (kind === "macrotask") return fire();
+        due.set(Number(handle), handle);
+        fireTimer(owner, fire, (err) => h.onMicrotaskError?.(err));
+      },
+      delayMs,
+      repeat,
+      queue,
+    );
+    const close = handle.close.bind(handle);
+    handle.close = () => {
+      cleared = true;
+      return close();
+    };
+    return handle;
+  };
+  h.clear = (id) => {
+    if (clear(id)) return true;
+    const handle = due.get(id);
+    handle?.close();
+    return handle !== undefined;
+  };
+}
+
+/**
+ * Wraps `EffectRuntimeAdapter` so `run` and `runEffect` swap `TEAR_SHM`'s active node slot and sync
+ * the clock (#3), and `fireTimer` fires each of an object's timers.
+ */
+function wrapEffect(
   runtime: EffectRuntimeAdapter,
   shm: ShmSlots | null,
   slotOf: (node: string) => { key: string; seed: bigint },
   nowNsFn: () => bigint,
+  fireTimer: FireTimer,
 ): EffectRuntimeAdapter {
-  if (shm === null) return runtime;
+  const bound = new WeakSet<object>();
+  const bind = (node: string) => {
+    const h = currentTimeHandler();
+    if (h === null || h.mode !== "patch" || bound.has(h)) return;
+    bound.add(h);
+    wrapTimers(h, node, fireTimer);
+  };
   return new Proxy(runtime, {
     get(target, key) {
       if (key === "run") {
         return async <A>(node: string, invoke: () => A | Promise<A>, nowNs: bigint) => {
           const slot = slotOf(node);
-          shm.enter(slot.key, slot.seed, nowNs);
+          shm?.enter(slot.key, slot.seed, nowNs);
           try {
-            return await target.run(node, invoke, nowNs);
+            return await target.run(
+              node,
+              () => {
+                bind(node);
+                return invoke();
+              },
+              nowNs,
+            );
           } finally {
-            shm.syncClock(nowNsFn());
-            shm.leave();
+            shm?.syncClock(nowNsFn());
+            shm?.leave();
           }
         };
       }
       if (key === "runEffect") {
-        return async (...args: Parameters<EffectRuntimeAdapter["runEffect"]>) => {
-          const [node, , nowNs] = args;
+        return async (...[node, eff, nowNs, opts]: Parameters<EffectRuntimeAdapter["runEffect"]>) => {
           const slot = slotOf(node);
-          shm.enter(slot.key, slot.seed, nowNs);
+          shm?.enter(slot.key, slot.seed, nowNs);
           try {
-            return await target.runEffect(...args);
+            return await target.runEffect(node, Effect.suspend(() => (bind(node), eff)), nowNs, opts);
           } finally {
-            shm.syncClock(nowNsFn());
-            shm.leave();
+            shm?.syncClock(nowNsFn());
+            shm?.leave();
           }
         };
       }
@@ -2620,6 +2895,7 @@ function routeToWires(
   shm: ShmSlots | null,
   slotOf: (node: string) => { key: string; seed: bigint },
   nowNsFn: () => bigint,
+  fireTimer: FireTimer,
 ): RuntimeAdapter & WireRouting {
   type Handler = NonNullable<ReturnType<typeof currentTimeHandler>> & { fetch?: typeof globalThis.fetch };
   const bound = new WeakSet<object>();
@@ -2631,13 +2907,7 @@ function routeToWires(
       const wire = wires.get(node);
       return wire === undefined ? Promise.reject(new SystemFailure("unhooked-traffic", `${node} has no connections to send on`)) : wire.fetch(input, init);
     }) as typeof globalThis.fetch;
-    // A node can wait for a promise of another's, and carry on during that one's turn. A timer it sets
-    // then is still its own.
-    const timer = h.timer.bind(h);
-    h.timer = (kind, fn, delayMs, repeat, queue) => {
-      const owner = runningNode.getStore();
-      return timer(kind, owner === undefined || owner === node ? fn : () => runningNode.run(owner, fn), delayMs, repeat, queue);
-    };
+    wrapTimers(h, node, fireTimer);
     h.escape = (e) => {
       wires.get(node)?.failures.push(new SystemFailure(e.kind, `${node}: ${e.api} ${e.site}: it escapes tear's network (only fetch reaches the system's nodes and fake services)`));
     };
