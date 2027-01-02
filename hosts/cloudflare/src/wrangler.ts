@@ -303,6 +303,8 @@ export interface WranglerConfig {
   /** The Worker's entry module, absolute. */
   readonly main: string;
   readonly durableObjects: readonly DurableObjectBinding[];
+  /** The Durable Object classes that `migrations` declares without SQLite storage (`new_classes`). */
+  readonly legacyClasses: readonly string[];
   readonly vars: Readonly<Record<string, JsonValue>>;
   readonly kvNamespaces: readonly KvBinding[];
   readonly d1Databases: readonly D1Binding[];
@@ -436,6 +438,14 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     declared.push({ binding, loc: locOf(b, "name") });
     return { name: binding, className };
   });
+  const legacyClasses = new Set<JsonValue | undefined>();
+  for (const m of tables(toml, "migrations")) {
+    const classes = (key: string) => (Array.isArray(m[key]) ? m[key] : []);
+    for (const c of classes("deleted_classes")) legacyClasses.delete(c);
+    for (const { from, to } of tables(m, "renamed_classes", "migrations renamed_classes")) if (legacyClasses.delete(from)) legacyClasses.add(to);
+    for (const c of classes("new_classes")) legacyClasses.add(c);
+    for (const c of classes("new_sqlite_classes")) legacyClasses.delete(c);
+  }
   const vars: Record<string, JsonValue> = {};
   const v = notNull(toml, "vars");
   if (isTable(v)) {
@@ -497,6 +507,7 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     name: typeof name === "string" ? name : null,
     main: resolve(dir, main),
     durableObjects,
+    legacyClasses: [...legacyClasses].filter((c) => typeof c === "string"),
     vars,
     kvNamespaces,
     d1Databases,

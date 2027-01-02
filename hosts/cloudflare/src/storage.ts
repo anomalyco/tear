@@ -194,6 +194,8 @@ export class DoStore {
   readonly path: string;
   /** Slot context for the object's own SQL (`sql.exec`). */
   readonly sqlEnv: SqlEnv;
+  /** Lists started so far: each invalidates the iterators `kv.list()` gave before it. */
+  listings = 0;
 
   constructor(
     path: string,
@@ -318,6 +320,7 @@ export class DoStore {
   }
 
   list(opts: ListOptions = {}): Map<string, unknown> {
+    this.listings += 1;
     return listKv(this.db, opts);
   }
 
@@ -391,7 +394,7 @@ function readAlarm(db: Database): AlarmRow | null {
   return row === null ? null : { alarmNs: BigInt(row.alarm_ns), running: row.running !== 0, retries: row.retries };
 }
 
-function listKv(db: Database, opts: ListOptions): Map<string, unknown> {
+export function listKv(db: Database, opts: ListOptions): Map<string, unknown> {
   const where: string[] = [];
   const args: string[] = [];
   if (opts.prefix !== undefined) {

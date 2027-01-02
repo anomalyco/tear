@@ -7,12 +7,13 @@
  * `getAlarm`, `setAlarm`, `deleteAlarm`, `transaction`, `sync`) suspends the invocation (the
  * platform completes it on a later settle round, never synchronously) and closes the object's input
  * gate while it's in flight; `blockConcurrencyWhile` and `transaction` keep it closed until their
- * callback settles, even across an outbound `fetch`. `sql.exec` and `transactionSync` are
+ * callback settles, even across an outbound `fetch`. `sql.exec`, `kv` and `transactionSync` are
  * synchronous: they finish before anything else can run.
  */
 import type { SQLQueryBindings } from "bun:sqlite";
 import { packageStorage } from "@tear/host/builtins";
-import { copyListOptions, type DoStore, type ListOptions, encodeValue } from "./storage.ts";
+import { serializeStructured } from "./codec.ts";
+import { copyListOptions, type DoStore, type ListOptions, encodeValue, listKv } from "./storage.ts";
 import type { WebSocketRequestResponsePair } from "./websocket.ts";
 
 const activeTxn = packageStorage<GatedStorage>("@anomaly/tear-cloudflare", "transaction");
@@ -62,6 +63,17 @@ export interface SqlStorage {
   readonly databaseSize: number;
 }
 
+export type SyncKvListOptions = Omit<ListOptions, "startKey" | "endKey">;
+
+/** The synchronous key-value API, over the same keys as the asynchronous one. */
+export interface SyncKvStorage {
+  get<T = unknown>(key: string): T | undefined;
+  put<T>(key: string, value: T): void;
+  delete(key: string): boolean;
+  /** Reads the first entry now, and each other when it's asked for. A new list, of either API, invalidates the iterator. */
+  list<T = unknown>(options?: SyncKvListOptions): IterableIterator<[string, T]>;
+}
+
 export interface DurableObjectStorage {
   get<T = unknown>(key: string): Promise<T | undefined>;
   get<T = unknown>(keys: string[]): Promise<Map<string, T>>;
@@ -78,9 +90,10 @@ export interface DurableObjectStorage {
   setAlarm(scheduledTime: number | Date): Promise<void>;
   deleteAlarm(): Promise<void>;
   readonly sql: SqlStorage;
+  readonly kv: SyncKvStorage;
 }
 
-export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "transaction" | "transactionSync" | "sql"> {
+export interface DurableObjectTransaction extends Omit<DurableObjectStorage, "transaction" | "transactionSync" | "sql" | "kv"> {
   rollback(): void;
 }
 
@@ -149,16 +162,25 @@ export interface WriteLog {
   confirmed: number;
 }
 
+/** Completes a queued storage operation. */
+export interface StorageOp {
+  (): void;
+  /** Runs it ahead of its turn, for a `kv` operation issued after it; it still completes in its turn. */
+  readonly runEarly?: () => void;
+}
+
 /** The parts of a platform-side object the state reads. */
 export interface GatedObject {
   readonly store: DoStore;
+  /** Its class is declared without SQLite storage (`new_classes`), so it has no `kv`. */
+  readonly legacyStorage: boolean;
   readonly gate: InputGate;
   readonly writes: WriteLog;
   readonly kick: () => void;
   readonly unqueueAlarm: () => void;
   readonly alarmQueued: () => boolean;
   readonly hasAlarm: () => boolean;
-  readonly ops: Array<() => void>;
+  readonly ops: StorageOp[];
   /** `alarmChanged`: the open transaction changed the alarm, which it may still undo. */
   readonly tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
   readonly generation: number;
@@ -175,6 +197,58 @@ function msOf(t: number | Date): number {
   return typeof t === "number" ? t : t.getTime();
 }
 
+const NO_KV =
+  "The storage.kv (synchronous KV) API is only available for SQLite-backed Durable Objects, but this object's namespace is not declared to use SQLite. You can use the older, asyncronous interface via methods of `storage` itself (e.g. `storage.get()`). Alternatively, to enable SQLite, change `new_classes` to `new_sqlite_classes` within the 'migrations' field in your wrangler.jsonc or wrangler.toml file. If using workerd directly, set `enableSql = true` in your workerd config for the class. Note that this change cannot be made after the class is already deployed to production.";
+
+/** `ctx.storage.kv`. `run` is the storage's `#sync`. Keys become strings, as on workerd. */
+class SyncKv implements SyncKvStorage {
+  readonly #run: <T>(f: (store: DoStore) => T, write?: boolean) => T;
+
+  constructor(run: <T>(f: (store: DoStore) => T, write?: boolean) => T) {
+    this.#run = run;
+  }
+
+  get<T = unknown>(key: string): T | undefined {
+    return this.#run((store) => store.get(`${key}`)) as T | undefined;
+  }
+
+  put<T>(key: string, value: T): void {
+    // An object of entries, which only the asynchronous `put` takes.
+    if (arguments.length < 2) throw new TypeError("Failed to execute 'put' on 'SyncKvStorage': parameter 2 is not of type 'Value'.");
+    const encoded = serializeStructured(value);
+    this.#run((store) => store.putEncoded(`${key}`, encoded), true);
+  }
+
+  delete(key: string): boolean {
+    return this.#run((store) => store.delete(`${key}`), true);
+  }
+
+  list<T = unknown>(options?: SyncKvListOptions): IterableIterator<[string, T]> {
+    const { limit, ...range } = copyListOptions(options ?? {});
+    // workerd reads it as a 32-bit integer: NaN, Infinity and 0.5 are 0.
+    if (limit !== undefined && (limit | 0) <= 0) throw new TypeError("List limit must be positive.");
+    if (range.start !== undefined && range.startAfter !== undefined) throw new TypeError("list() cannot be called with both start and startAfter values.");
+    const run = this.#run;
+    const listing = run((store) => ++store.listings);
+    const read = (rest: ListOptions) => run((store) => [...listKv(store.db, { ...range, ...rest, limit: 1 })][0]) as [string, T] | undefined;
+    const first = read({});
+    const entries = (function* () {
+      let entry = first;
+      for (let left = limit === undefined ? Infinity : limit | 0; ; left--) {
+        run((store) => {
+          if (store.listings !== listing) throw new Error("kv.list() iterator was invalidated because a new call to kv.list() was started. Only one kv.list() iterator can exist at a time.");
+        });
+        if (entry === undefined || left === 0) return;
+        yield entry;
+        // Without `start`, which SQLite would scan from each time.
+        entry = read(range.reverse === true ? { end: entry[0] } : { start: undefined, startAfter: entry[0] });
+      }
+    })();
+    // workerd's has no `return`: a loop that breaks leaves the rest to be read.
+    return Object.assign(entries, { return: undefined });
+  }
+}
+
 /** The asynchronous storage API over the object's file, gated. */
 export class GatedStorage implements DurableObjectStorage {
   #rolledBack = false;
@@ -188,6 +262,8 @@ export class GatedStorage implements DurableObjectStorage {
   readonly #inTransaction: boolean;
   /** An own property, as on workerd: a `Proxy` of the storage reads it too. */
   readonly sql: SqlStorage;
+  /** An own property too. A transaction has none. */
+  declare readonly kv: SyncKvStorage;
 
   constructor(
     o: GatedObject,
@@ -198,6 +274,7 @@ export class GatedStorage implements DurableObjectStorage {
     this.#gen = gen;
     this.#inTransaction = inTransaction;
     this.sql = this.#sqlStorage();
+    if (!inTransaction) this.kv = new SyncKv((f, write) => this.#sync(f, write));
   }
 
   #live(): void {
@@ -228,20 +305,78 @@ export class GatedStorage implements DurableObjectStorage {
     if (write && this.#inTransaction) this.#wrote = true;
     const id = write && !this.#inTransaction ? ++o.writes.issued : 0;
     const out = new Promise<T>((resolve, reject) => {
-      o.ops.push(() => {
+      const run = () => {
+        try {
+          const value = f();
+          return () => resolve(value);
+        } catch (err) {
+          return () => reject(err);
+        }
+      };
+      let settle: (() => void) | undefined;
+      const complete = () => {
         if (o.generation !== gen) return;
         o.gate.storage -= 1;
-        try {
-          resolve(f());
-        } catch (err) {
-          reject(err);
-        } finally {
-          if (id > 0) o.writes.confirmed = id;
-        }
-      });
+        (settle ?? run())();
+        // A commit ahead of it may have confirmed later ones too.
+        if (id > o.writes.confirmed) o.writes.confirmed = id;
+      };
+      const runEarly = () => {
+        if (settle !== undefined) return;
+        if (write) this.#begin();
+        settle = run();
+      };
+      o.ops.push(Object.assign(complete, { runEarly }));
     });
     o.kick();
     return out;
+  }
+
+  /**
+   * One `kv` operation: runs `f` now, after the operations already issued, which complete in their
+   * turn all the same. What any of them writes is confirmed later, as `put`'s is ({@link #begin}).
+   */
+  #sync<T>(f: (store: DoStore) => T, write = false): T {
+    this.#live();
+    const o = this.#o;
+    if (o.legacyStorage) throw new Error(NO_KV);
+    for (const op of o.ops) op.runEarly?.();
+    if (write) this.#begin();
+    return f(o.store);
+  }
+
+  /**
+   * Before a write that runs ahead of its turn: opens a SQLite transaction that the next operation
+   * to complete commits, so a reset before that undoes the write, and no operation that ran early
+   * completes before its write is confirmed. A transaction that's already open decides instead.
+   */
+  #begin(): void {
+    const o = this.#o;
+    if (o.store.db.inTransaction || o.tx.owner !== null) return;
+    o.tx.alarmChanged = false;
+    o.store.db.run("begin");
+    o.ops.unshift(this.#commit());
+    o.kick();
+  }
+
+  /** An operation to queue: commits the open SQLite transaction, which confirms every write issued so far. */
+  #commit(): StorageOp {
+    const o = this.#o;
+    const { db } = o.store;
+    const gen = this.#gen;
+    const id = ++o.writes.issued;
+    o.gate.storage += 1;
+    return () => {
+      if (o.generation !== gen) return;
+      o.gate.storage -= 1;
+      try {
+        db.run("commit");
+        this.#dropStaleAlarm();
+      } catch {
+        if (db.inTransaction) db.run("rollback");
+      }
+      o.writes.confirmed = id;
+    };
   }
 
   /** Resolves once every operation queued before it has completed (they complete in order). */
@@ -411,6 +546,8 @@ export class GatedStorage implements DurableObjectStorage {
       if (o.generation === this.#gen) o.gate.transactions -= 1;
       throw err;
     }
+    // `kv` may have written since the barrier.
+    if (db.inTransaction) this.#flushOps();
     o.tx.owner = txn;
     const stamp = () => {
       const { n } = db.query<{ n: number }, []>("select total_changes() as n").get()!;
@@ -448,21 +585,8 @@ export class GatedStorage implements DurableObjectStorage {
       release();
       return out;
     }
-    const gen = this.#gen;
-    const commitId = ++o.writes.issued;
-    o.gate.storage += 1;
+    o.ops.push(this.#commit());
     o.gate.transactions -= 1;
-    o.ops.push(() => {
-      if (o.generation !== gen) return;
-      o.gate.storage -= 1;
-      try {
-        db.run("commit");
-        this.#dropStaleAlarm();
-      } catch {
-        if (db.inTransaction) db.run("rollback");
-      }
-      o.writes.confirmed = commitId;
-    });
     // Operations complete in order, so those from here on queue behind the commit.
     o.tx.owner = null;
     for (const wake of o.tx.waiters.splice(0)) wake();

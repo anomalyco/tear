@@ -87,7 +87,7 @@ describe("storage files", () => {
 test("ctx.storage has only its public members, so no property an app sets on it can replace tear's own", () => {
   const storage = new GatedStorage({} as never, 0);
   expect([storage, GatedStorage.prototype].flatMap((o) => Reflect.ownKeys(o)).sort()).toEqual([
-    "constructor", "delete", "deleteAlarm", "deleteAll", "get", "getAlarm", "list", "put", "rollback",
+    "constructor", "delete", "deleteAlarm", "deleteAll", "get", "getAlarm", "kv", "list", "put", "rollback",
     "setAlarm", "sql", "sync", "transaction", "transactionSync",
   ]);
 });

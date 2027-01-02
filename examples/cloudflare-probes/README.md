@@ -28,7 +28,7 @@ left for the object. Hibernation is workerd's ten idle seconds on the real side 
 `hibernating-websockets` probe waits them out) and an eviction on the emulated side.
 
 **The platform model** (`src/platform-model.ts`) generates traces from a seed over Durable Object
-storage (`get`, `put`, `delete` and their batch forms, `list`, `deleteAll`), transactions that
+storage (`get`, `put`, `delete` and their batch forms, `list`, `deleteAll`, and `kv`), transactions that
 commit or throw (`transaction` and `transactionSync`), `sql.exec`, alarms (set, get, delete, fire),
 eviction (a restart, `ctx.abort`), D1 and KV, and runs each one serially on both targets.
 Building it caught four places where the emulator differed from workerd, all fixed in `@anomaly/tear-cloudflare`: `sql.exec` errors carry the

@@ -92,6 +92,7 @@ import {
   type DurableObjectStub,
   type HibernatableWebSocket,
   type InputGate,
+  type StorageOp,
   type WriteLog,
   gateOpen,
   makeState,
@@ -289,8 +290,9 @@ interface DoNode extends SocketOwner {
   readonly objectName: string;
   readonly id: DurableObjectId;
   readonly store: DoStore;
+  readonly legacyStorage: boolean;
   readonly gate: InputGate;
-  ops: Array<() => void>;
+  ops: StorageOp[];
   io: IoItem[];
   tx: { owner: object | null; waiters: Array<() => void>; alarmChanged: boolean };
   readonly writes: WriteLog;
@@ -550,6 +552,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       name: fromFile?.name ?? null,
       main: resolvedMain,
       durableObjects,
+      legacyClasses: fromFile?.legacyClasses ?? [],
       vars: fromFile?.vars ?? {},
       kvNamespaces: fromFile?.kvNamespaces ?? [],
       d1Databases: fromFile?.d1Databases ?? [],
@@ -1583,6 +1586,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       objectName,
       id: known,
       store,
+      legacyStorage: this.wrangler.legacyClasses.includes(className),
       gate: { storage: 0, blocks: 0, transactions: 0 },
       ops: [],
       io: [],

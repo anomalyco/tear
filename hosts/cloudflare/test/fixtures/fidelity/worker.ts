@@ -131,6 +131,110 @@ async function txnSync(storage: DurableObjectState["storage"], name: string): Pr
   return { result, rows: rows.map((r) => r.k).join(""), k: (await storage.get("k")) ?? null };
 }
 
+/** One `ctx.storage.kv` case: what it gives, or the error it throws. */
+async function kvCase(storage: DurableObjectStorage, name: string): Promise<unknown> {
+  const { kv } = storage;
+  const keys = (entries: Iterable<[string, unknown]>) => [...entries].map(([k]) => k).join("");
+  const cases: Record<string, () => unknown> = {
+    property: () => ({ ...Object.getOwnPropertyDescriptor(storage, "kv"), value: storage.kv === kv }),
+    values: () => {
+      const value = { at: new Date(5), map: new Map([[1, 2]]) };
+      kv.put("v", value);
+      value.map.clear();
+      const stored = kv.get<typeof value>("v")!;
+      return [stored.at.getTime(), stored.map.get(1), kv.get("none") === undefined, kv.delete("v"), kv.delete("v")];
+    },
+    "put undefined": () => (kv.put("u", undefined), [keys(kv.list({ prefix: "u" })), kv.get("u") === undefined]),
+    "undefined key": () => (kv.put(undefined as never, "u"), [kv.get("undefined"), kv.get(undefined as never)]),
+    "put an object": () => (kv as unknown as { put(entries: object): void }).put({ a: 1 }),
+    "detached method": () => {
+      const { get } = kv;
+      return get("a");
+    },
+    list: () =>
+      [{}, { prefix: "b" }, { start: "b", end: "d" }, { startAfter: "b" }, { limit: 2 }, { reverse: true, limit: 2 }, { reverse: true, start: "b", end: "d" }, { prefix: "b", startAfter: "b" }].map((o) => keys(kv.list(o))),
+    "list limit 0": () => kv.list({ limit: 0 }),
+    "list limit Infinity": () => kv.list({ limit: Infinity }),
+    "list start and startAfter": () => kv.list({ start: "a", startAfter: "b" }),
+    "write while listing": () => {
+      const seen = [];
+      for (const [k, v] of kv.list()) {
+        seen.push(`${k}${v}`);
+        if (k !== "a") continue;
+        kv.put("b", "new");
+        kv.delete("c");
+        void storage.put("e", "new");
+      }
+      return seen.join();
+    },
+    "write after list": () => {
+      const none = kv.list({ prefix: "e" });
+      kv.put("e", "new");
+      const seen = [...none];
+      const entries = kv.list({ start: "a", limit: 2 });
+      kv.delete("a");
+      return [...seen, ...entries];
+    },
+    "break, then the rest": () => {
+      const entries = kv.list();
+      for (const _ of entries) break;
+      return keys(entries);
+    },
+    "list while listing": () => {
+      for (const _ of kv.list()) keys(kv.list({ prefix: "b" }));
+    },
+    "storage.list while listing": async () => {
+      const entries = kv.list();
+      await storage.list();
+      keys(entries);
+    },
+    // Each sees what the other API issued before it, awaited or not.
+    order: async () => {
+      void storage.put("a", "put");
+      const seen = [kv.get("a")];
+      const got = storage.get("a");
+      kv.put("a", "kv");
+      const put = storage.put("a", "last");
+      seen.push(await got, kv.get("a"));
+      await put;
+      const deleted = storage.delete("a");
+      seen.push(kv.get("a") ?? null, kv.get("a") ?? null, await deleted);
+      return seen;
+    },
+    transactionSync: () => {
+      try {
+        storage.transactionSync(() => {
+          kv.put("a", "undone");
+          kv.delete("b");
+          throw new Error("undo");
+        });
+      } catch {
+        return [kv.get("a"), kv.get("b")];
+      }
+    },
+    transaction: async () => {
+      const undone = storage
+        .transaction(async (txn) => {
+          kv.put("a", "undone");
+          await txn.put("b", "undone");
+          throw new Error(`undo ${kv.get("b")} ${(txn as { kv?: unknown }).kv}`);
+        })
+        .catch((err: Error) => kv.put("error", err.message));
+      // It completes together with what the transaction waits for before it begins.
+      await storage.get("c").then(() => kv.put("c", "before"));
+      await undone;
+      return [kv.get("a"), kv.get("b"), kv.get("c"), kv.get("error")];
+    },
+  };
+  for (const k of ["a", "b", "c", "d"]) kv.put(k, k);
+  await storage.sync();
+  try {
+    return (await cases[name]!()) ?? null;
+  } catch (err) {
+    return `${(err as Error).name}: ${(err as Error).message}`;
+  }
+}
+
 export class Fid {
   readonly state: DurableObjectState;
   readonly env: Env;
@@ -326,6 +430,36 @@ export class Fid {
         return new Response("ok");
       case "/txn-sync":
         return Response.json(await txnSync(storage, q.get("case")!));
+      case "/kv":
+        return Response.json(await kvCase(storage, q.get("case")!));
+      case "/kv-among-others": {
+        // Operations of both APIs, none awaited, and output after them; then a crash.
+        const { kv } = storage;
+        const op = q.get("op");
+        if (op === "await put" || op === "await sync") {
+          const put = storage.put("a", 1);
+          const sync = storage.sync();
+          void notify("saved").catch(() => {});
+          kv.put("b", 1);
+          await (op === "await put" ? put : sync);
+          this.state.abort("crash");
+        }
+        if (op !== "none") kv.put("a", 1);
+        void (op === "get" ? storage.get("a") : op === "setAlarm" ? storage.setAlarm(4e12) : storage.put("b", 1));
+        if (op === "none") kv.get("z");
+        else kv.put("c", 1);
+        void notify("saved").catch(() => {});
+        this.state.abort("crash");
+        return new Response("ok");
+      }
+      case "/kv-then-notify":
+        // Output that claims a write through `kv`, not confirmed yet; a crash first loses both.
+        storage.kv.put("saved", storage.kv.get("saved") ?? 1);
+        storage.kv.put("saved", storage.kv.get<number>("saved")! + 1);
+        void notify("saved").catch(() => {});
+        if (q.get("crash") === "synced") await storage.sync();
+        if (q.get("crash") !== null) this.state.abort("crash");
+        return new Response("ok");
       case "/txn-sync-abort":
         storage.sql.exec("create table s (k text)");
         storage.transactionSync(() => {

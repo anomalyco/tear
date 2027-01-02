@@ -30,7 +30,7 @@ for (const seed of SEEDS) {
 
 test("the traces cover every kind of step", () => {
   const kinds = new Set(SEEDS.flatMap((s) => generateTrace(s).map((x) => (x.kind === "object" || x.kind === "worker" ? `${x.kind}:${x.op.op}` : x.kind))))
-  for (const k of ["object:txn", "object:txnSync", "object:sql", "object:setAlarm", "object:deleteAll", "abort", "restart", "fire-alarm", "worker:d1.batch", "worker:kv.put", "worker:kv.list"]) {
+  for (const k of ["object:txn", "object:txnSync", "object:syncKv", "object:sql", "object:setAlarm", "object:deleteAll", "abort", "restart", "fire-alarm", "worker:d1.batch", "worker:kv.put", "worker:kv.list"]) {
     expect(kinds).toContain(k)
   }
 })
