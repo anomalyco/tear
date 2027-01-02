@@ -537,9 +537,26 @@ fn build_windows(c_dir: &Path, out_dir: &Path) {
         .arg(&cmdline_ffi_obj);
     run_cc(&mut clib, "tear_launch_cmdline.lib");
 
+    // 7. Build tear_dll_path.lib (/Zl: CRT-neutral static library exposing the
+    //    tear_dll_path.h helpers directly to Windows Rust tests without needing cl.exe at test time)
+    let dll_path_obj = out_dir.join("tear_dll_path_ffi.obj");
+    let dll_path_lib = out_dir.join("tear_dll_path.lib");
+    let mut pcmd = Command::new("cl.exe");
+    pcmd.args(["/nologo", "/O2", "/W3", "/WX", "/Zl", "/GS-", "/c"])
+        .arg(format!("/I{}", win_dir.display()))
+        .arg(format!("/Fo{}", dll_path_obj.display()))
+        .arg(win_dir.join("tear_dll_path_ffi.c"));
+    run_cc(&mut pcmd, "tear_dll_path_ffi.obj");
+
+    let mut plib = Command::new("lib.exe");
+    plib.arg("/nologo")
+        .arg(format!("/machine:{machine}"))
+        .arg(format!("/out:{}", dll_path_lib.display()))
+        .arg(&dll_path_obj);
+    run_cc(&mut plib, "tear_dll_path.lib");
+
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=tear_launch_cmdline");
-
     println!("cargo:rustc-env=TEAR_DET_LIB_PATH={}", det_dll.display());
     println!("cargo:rustc-env=TEAR_LAUNCH_PATH={}", launch_exe.display());
     println!("cargo:rustc-env=TEAR_AUDIT_LIB_PATH=");

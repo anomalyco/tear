@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <wchar.h>
 #include "detours.h"
+#include "tear_dll_path.h"
 #include "../tear_shm.h"
 #include "tear_launch_cmdline.h"
 
@@ -63,6 +64,39 @@ static double now_ms(void) {
     QueryPerformanceCounter(&c);
     QueryPerformanceFrequency(&f);
     return (double)c.QuadPart * 1000.0 / (double)f.QuadPart;
+}
+
+static BOOL convert_dll_path_acp(const wchar_t *dll, char **out_ansi) {
+    UINT acp = GetACP();
+    int bytes = 0;
+    DWORD win_err = 0;
+    tear_dll_path_status_t st = tear_convert_dll_path_for_cp(acp, dll, TRUE, out_ansi, &bytes, &win_err);
+    switch (st) {
+        case TEAR_DLL_PATH_OK:
+            return TRUE;
+        case TEAR_DLL_PATH_ERR_EMPTY:
+            fwprintf(stderr, L"tear_launch: --dll path is empty\n");
+            return FALSE;
+        case TEAR_DLL_PATH_ERR_ENCODING:
+            fwprintf(stderr,
+                     L"tear_launch: --dll path cannot be represented losslessly in active ANSI code page %u (err=%lu): %ls\n",
+                     acp, win_err, dll);
+            return FALSE;
+        case TEAR_DLL_PATH_ERR_TOO_LONG:
+            fwprintf(stderr,
+                     L"tear_launch: --dll path exceeds maximum supported ANSI length (%d bytes): %ls\n",
+                     TEAR_MAX_DLL_ANSI_BYTES - 1, dll);
+            return FALSE;
+        case TEAR_DLL_PATH_ERR_NOT_FOUND:
+            fwprintf(stderr,
+                     L"tear_launch: --dll path does not exist or is not a file (err=%lu): %ls\n",
+                     win_err, dll);
+            return FALSE;
+        case TEAR_DLL_PATH_ERR_OOM:
+            fwprintf(stderr, L"tear_launch: out of memory converting --dll path\n");
+            return FALSE;
+    }
+    return FALSE;
 }
 
 int wmain(int argc, wchar_t **argv) {
@@ -182,13 +216,24 @@ int wmain(int argc, wchar_t **argv) {
     }
     SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
 
+    char *dllA = NULL;
+    if (dll) {
+        if (!convert_dll_path_acp(dll, &dllA)) {
+            if (attrs) {
+                DeleteProcThreadAttributeList(attrs);
+                HeapFree(GetProcessHeap(), 0, attrs);
+            }
+            if (job) CloseHandle(job);
+            free(cmd);
+            return 2;
+        }
+    }
+
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof pi);
     double t0 = now_ms();
     BOOL ok;
-    char dllA[MAX_PATH];
-    if (dll) {
-        WideCharToMultiByte(CP_ACP, 0, dll, -1, dllA, MAX_PATH, NULL, NULL);
+    if (dllA) {
         ok = DetourCreateProcessWithDllExW(NULL, cmd, NULL, NULL, TRUE, flags, NULL, NULL, &si.StartupInfo, &pi, dllA, NULL);
     } else {
         ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, flags, NULL, NULL, &si.StartupInfo, &pi);
@@ -198,13 +243,28 @@ int wmain(int argc, wchar_t **argv) {
         si.StartupInfo.cb = sizeof(si.StartupInfo);
         si.lpAttributeList = NULL;
         ZeroMemory(&pi, sizeof pi);
-        if (dll) {
+        if (dllA) {
             ok = DetourCreateProcessWithDllExW(NULL, cmd, NULL, NULL, TRUE, flags, NULL, NULL, &si.StartupInfo, &pi, dllA, NULL);
         } else {
             ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, flags, NULL, NULL, &si.StartupInfo, &pi);
         }
     }
-    if (!ok) { fwprintf(stderr, L"tear_launch: create process failed (%lu): %ls\n", GetLastError(), cmd); return 3; }
+    DWORD launch_err = ok ? 0 : GetLastError();
+    if (dllA) {
+        HeapFree(GetProcessHeap(), 0, dllA);
+        dllA = NULL;
+    }
+    if (attrs) {
+        DeleteProcThreadAttributeList(attrs);
+        HeapFree(GetProcessHeap(), 0, attrs);
+        attrs = NULL;
+    }
+    if (!ok) {
+        fwprintf(stderr, L"tear_launch: create process failed (%lu): %ls\n", launch_err, cmd);
+        if (job) CloseHandle(job);
+        free(cmd);
+        return 3;
+    }
     if (!AssignProcessToJobObject(job, pi.hProcess))
         fwprintf(stderr, L"tear_launch: AssignProcessToJobObject failed (%lu)\n", GetLastError());
     ResumeThread(pi.hThread);
@@ -212,6 +272,10 @@ int wmain(int argc, wchar_t **argv) {
     double t1 = now_ms();
     DWORD code = 0;
     GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job);
+    free(cmd);
     if (timeit) {
         fprintf(stderr, "TEAR_WALL_MS=%.2f\n", t1 - t0);
         if (code != 0) fprintf(stderr, "tear_launch: exit code 0x%08lx\n", code);
