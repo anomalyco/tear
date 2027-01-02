@@ -397,7 +397,7 @@ export class TearWebSocket extends EventTarget {
   }
 
   deserializeAttachment(): unknown {
-    return this.sink?.attachment !== undefined ? this.sink.attachment.get() : this.localAttachment;
+    return this.sink?.attachment !== undefined ? this.sink.attachment.get() : structuredClone(this.localAttachment);
   }
 
   /**

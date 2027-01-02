@@ -72,7 +72,7 @@ writeFileSync(
       if (path === "/object/log") return Response.json(log);
       if (path === "/object" || path === "/relay") return serve(half(request), this.ctx);
       const [client, server] = Object.values(new WebSocketPair());
-      if (path === "/hibernatable") (this.ctx.acceptWebSocket(server), server.serializeAttachment("kept"));
+      if (path === "/hibernatable") (this.ctx.acceptWebSocket(server), server.serializeAttachment(["kept"]));
       else if (path === "/overridden") {
         // PartyServer puts its own attachment methods on the socket; \`closedByPeer\` is the platform's name.
         this.ctx.acceptWebSocket(server);
@@ -96,7 +96,8 @@ writeFileSync(
       if (reason === "overridden") log.push(WebSocket.prototype.deserializeAttachment.call(ws));
       const listed = () => this.ctx.getWebSockets().includes(ws);
       log.push(reason + ":" + code + ":" + ws.readyState + ":" + listed());
-      if (code === 1006) log.push(ws.deserializeAttachment());
+      // Each call gives a new copy.
+      if (code === 1006) (ws.deserializeAttachment().push("changed"), log.push(...ws.deserializeAttachment()));
       if (reason === "throw") throw new Error("planned");
       if (reason === "answer") (ws.send("late"), ws.close(4100, "mine"), log.push("answered:" + ws.readyState));
       if (!reason.startsWith("later")) return;
