@@ -6,6 +6,7 @@
  * Miniflare's (`D1_ERROR: <message>: SQLITE_<CODE>`).
  */
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { copyBufferBytes } from "./buffers.ts";
 import { configureJournal, openDatabase } from "./sqlite.ts";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -54,6 +55,7 @@ export interface D1Database {
 
 /** A bound statement's text and values. */
 const STATEMENT = Symbol("tear-d1-statement");
+const STATEMENT_ERROR = Symbol("tear-d1-statement-error");
 interface Bound {
   readonly sql: string;
   readonly params: SQLQueryBindings[];
@@ -70,13 +72,34 @@ function formatBadValue(v: unknown): string {
   return String(v);
 }
 
+function copyByteArray(v: readonly unknown[]): Uint8Array | null {
+  const vals: number[] = [];
+  for (let i = 0; i < v.length; i++) {
+    if (!Object.hasOwn(v, i)) return null;
+    const b = v[i];
+    if (typeof b !== "number" || !Number.isInteger(b) || b < 0 || b >= 256) return null;
+    vals.push(b);
+  }
+  return new Uint8Array(vals);
+}
+
 function param(v: unknown): SQLQueryBindings {
   if (v === null) return null;
   if (typeof v === "boolean") return v ? 1 : 0;
-  if (typeof v === "number" || typeof v === "string" || typeof v === "bigint") return v;
-  if (v instanceof ArrayBuffer) return new Uint8Array(v);
-  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (typeof v === "number" || typeof v === "string") return v;
+  if (Array.isArray(v)) {
+    const bytes = copyByteArray(v);
+    if (bytes !== null) return bytes;
+  }
+  const bytes = copyBufferBytes(v);
+  if (bytes !== null) return bytes;
   throw new Error(`D1_TYPE_ERROR: Type '${typeof v === "object" ? "object" : typeof v}' not supported for value '${formatBadValue(v)}'`);
+}
+
+function normalizeCell(cell: unknown): unknown {
+  if (cell instanceof Uint8Array) return Array.from(cell);
+  if (cell instanceof ArrayBuffer) return Array.from(new Uint8Array(cell));
+  return cell;
 }
 
 /** One database's file, shared by every node of the host. */
@@ -136,9 +159,19 @@ export class D1Store {
       throw d1Error(err);
     }
     if (run.rowsWritten > 0) this.bookmarkSeq += 1;
+    const rawRows = run.rawRows.map((row) => row.map(normalizeCell));
+    const rows = rawRows.map((rowVals) => {
+      const obj: Record<string, unknown> = {};
+      for (let c = 0; c < run.columnNames.length; c++) {
+        const col = run.columnNames[c]!;
+        if (col === "__proto__") Object.defineProperty(obj, col, { value: rowVals[c], writable: true, enumerable: true, configurable: true });
+        else obj[col] = rowVals[c];
+      }
+      return obj as T;
+    });
     return {
-      result: { success: true, meta: this.meta(run.rowsRead, run.rowsWritten, run.lastRowId), results: run.rows },
-      rawRows: run.rawRows,
+      result: { success: true, meta: this.meta(run.rowsRead, run.rowsWritten, run.lastRowId), results: rows },
+      rawRows,
       columnNames: run.columnNames,
     };
   }
@@ -147,18 +180,19 @@ export class D1Store {
   database(ctx: BindingContext): D1Database {
     const store = this;
     const label = (op: string) => `d1 ${this.binding}: ${op}`;
+    const bindValues = (sql: string, values: unknown[], onRun?: () => void): D1PreparedStatement => {
+      let params: SQLQueryBindings[];
+      try {
+        params = values.map(param);
+      } catch (err) {
+        // workerd reports bad bindings when the statement runs, not at bind.
+        return failing(sql, err, onRun);
+      }
+      return statement({ sql, params }, onRun);
+    };
     const statement = (bound: Bound, onRun?: () => void): D1PreparedStatement & { [STATEMENT]: Bound } => ({
       [STATEMENT]: bound,
-      bind: (...values) => {
-        let params: SQLQueryBindings[];
-        try {
-          params = values.map(param);
-        } catch (err) {
-          // workerd reports bad bindings when the statement runs, not at bind.
-          return failing(err);
-        }
-        return statement({ sql: bound.sql, params }, onRun);
-      },
+      bind: (...values) => bindValues(bound.sql, values, onRun),
       first: (column) =>
         ctx.io(label("first"), () => {
           const { result } = store.execOne<Record<string, unknown>>(bound);
@@ -188,14 +222,24 @@ export class D1Store {
           return (options?.columnNames === true ? [columnNames, ...rawRows] : rawRows) as T[];
         }),
     });
-    const failing = (err: unknown): D1PreparedStatement => {
+    const failing = (sql: string, err: unknown, onRun?: () => void): D1PreparedStatement & { [STATEMENT_ERROR]: unknown } => {
       const reject = () => ctx.io(label("bind"), () => Promise.reject(err));
-      return { bind: () => failing(err), first: reject as never, all: reject as never, run: reject as never, raw: reject as never };
+      return {
+        [STATEMENT_ERROR]: err,
+        bind: (...values) => bindValues(sql, values, onRun),
+        first: reject as never,
+        all: reject as never,
+        run: reject as never,
+        raw: reject as never,
+      };
     };
     const runBatch = <T>(statements: D1PreparedStatement[], onRun?: () => void): Promise<D1Result<T>[]> =>
       ctx.io(label("batch"), () => {
         const bounds = statements.map((s) => {
-          const b = (s as { [STATEMENT]?: Bound })[STATEMENT];
+          if (typeof s === "object" && s !== null && STATEMENT_ERROR in s) {
+            throw (s as { [STATEMENT_ERROR]: unknown })[STATEMENT_ERROR];
+          }
+          const b = typeof s === "object" && s !== null ? (s as { [STATEMENT]?: Bound })[STATEMENT] : undefined;
           if (b === undefined) throw new TypeError("D1 batch() takes statements made by this database's prepare()");
           return b;
         });
