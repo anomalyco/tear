@@ -186,6 +186,8 @@ export class GatedStorage implements DurableObjectStorage {
   readonly #o: GatedObject;
   readonly #gen: number;
   readonly #inTransaction: boolean;
+  /** An own property, as on workerd: a `Proxy` of the storage reads it too. */
+  readonly sql: SqlStorage;
 
   constructor(
     o: GatedObject,
@@ -195,6 +197,7 @@ export class GatedStorage implements DurableObjectStorage {
     this.#o = o;
     this.#gen = gen;
     this.#inTransaction = inTransaction;
+    this.sql = this.#sqlStorage();
   }
 
   #live(): void {
@@ -562,19 +565,19 @@ export class GatedStorage implements DurableObjectStorage {
     }, true);
   }
 
-  get sql(): SqlStorage {
-    const store = this.#o.store;
+  #sqlStorage(): SqlStorage {
+    const store = () => this.#o.store;
     const live = () => this.#live();
     const flushOps = () => this.#flushOps();
     return {
       get databaseSize(): number {
         live();
-        return store.databaseSize();
+        return store().databaseSize();
       },
       exec<Row>(query: string, ...bindings: SQLQueryBindings[]): SqlCursor<Row> {
         live();
         flushOps();
-        const run = store.exec<Row>(query, bindings);
+        const run = store().exec<Row>(query, bindings);
         return cursor(run.rows, run.rawRows, run.columnNames, run.rowsRead, run.rowsWritten);
       },
     };
