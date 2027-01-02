@@ -1,7 +1,6 @@
 //! Windows `.bat` / `.cmd` script quoting and `cmd.exe` wrapping helpers shared between
 //! [`crate::DetEnv`] and `tear det exec`.
 
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 pub const BATCH_PATH_UNSUPPORTED: &str =
@@ -10,11 +9,43 @@ pub const BATCH_PATH_UNSUPPORTED: &str =
 pub const BATCH_ARGS_UNSUPPORTED: &str =
     "batch script arguments cannot contain double quotes, line breaks, or '%'";
 
-/// Returns `true` when `path` has a `.bat` or `.cmd` extension (ASCII case-insensitive).
+pub const ESCAPED_BATCH_PATH_UNSUPPORTED: &str =
+    "batch script path cannot contain double quotes, line breaks, or end with '\\'";
+
+pub const ESCAPED_BATCH_ARGS_UNSUPPORTED: &str =
+    "batch script arguments cannot contain line breaks";
+
+/// Returns `true` when `path` names a Windows `.bat` or `.cmd` script (ASCII case-insensitive).
+///
+/// For non-verbatim paths (not prefixed with `\\?\` or `\\.\`), strips trailing `.` and ASCII
+/// space characters from the final path segment before checking the extension, matching Windows
+/// path normalization (`GetFullPathNameW` / `CreateProcessW`). Verbatim and device paths
+/// (`\\?\...`, `\\.\...`) are not stripped because Windows does not trim trailing dots or spaces
+/// on those paths.
 pub fn is_windows_batch_script(path: &Path) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    let raw = path.to_string_lossy();
+    let is_verbatim_or_device = raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\");
+    if raw.ends_with(['\\', '/']) {
+        return false;
+    }
+    let last_segment = raw.rsplit(['\\', '/']).next().unwrap_or("");
+    let file_name = if last_segment.len() >= 2
+        && last_segment.as_bytes()[0].is_ascii_alphabetic()
+        && last_segment.as_bytes()[1] == b':'
+    {
+        &last_segment[2..]
+    } else {
+        last_segment
+    };
+    let effective = if is_verbatim_or_device {
+        file_name
+    } else {
+        file_name.trim_end_matches(['.', ' '])
+    };
+    let Some((stem, ext)) = effective.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty() && (ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
 }
 
 /// Returns `true` when `text` can be passed to `cmd.exe /D /V:OFF /S /C` without quote injection,
@@ -176,13 +207,24 @@ fn append_bat_arg(out: &mut String, arg: &str) {
 /// `InvalidInput` instead of spawning `cmd.exe`.
 pub fn build_escaped_batch_payload(script: &Path, args: &[String]) -> Result<String, &'static str> {
     let normalized = strip_verbatim_if_equivalent(script);
-    let script_str = normalized.to_string_lossy();
-    if script_str.ends_with('\\') || script_str.chars().any(|ch| matches!(ch, '"' | '\r' | '\n')) {
-        return Err(BATCH_PATH_UNSUPPORTED);
+    let raw_script_str = normalized.to_string_lossy();
+    let is_verbatim_or_device =
+        raw_script_str.starts_with(r"\\?\") || raw_script_str.starts_with(r"\\.\");
+    let script_str = if is_verbatim_or_device {
+        raw_script_str.as_ref()
+    } else {
+        raw_script_str.trim_end_matches(['.', ' '])
+    };
+    if script_str.is_empty()
+        || raw_script_str.ends_with('\\')
+        || script_str.ends_with('\\')
+        || script_str.chars().any(|ch| matches!(ch, '"' | '\r' | '\n'))
+    {
+        return Err(ESCAPED_BATCH_PATH_UNSUPPORTED);
     }
     for arg in args {
         if arg.chars().any(|ch| matches!(ch, '\r' | '\n')) {
-            return Err(BATCH_ARGS_UNSUPPORTED);
+            return Err(ESCAPED_BATCH_ARGS_UNSUPPORTED);
         }
     }
     let mut payload = String::with_capacity(script_str.len() + 2);
@@ -273,13 +315,77 @@ mod tests {
                 .expect("env-like percent path escaped"),
             r#""C:\%%cd:~,%TEMP%%cd:~,%\tool.cmd""#
         );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(r"C:\dir\tool.cmd."), &["one,two".to_owned()])
+                .expect("trailing dot trimmed on non-verbatim batch path"),
+            r#""C:\dir\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(r"C:\dir\tool.cmd "), &["one,two".to_owned()])
+                .expect("trailing space trimmed on non-verbatim batch path"),
+            r#""C:\dir\tool.cmd" "one,two""#
+        );
 
-        assert!(build_escaped_batch_payload(script, &["bad\narg".to_owned()]).is_err());
-        assert!(build_escaped_batch_payload(script, &["bad\rarg".to_owned()]).is_err());
-        assert!(build_escaped_batch_payload(Path::new(r#"C:\bad"dir\tool.cmd"#), &[]).is_err());
-        assert!(build_escaped_batch_payload(Path::new("C:\\bad\ndir\\tool.cmd"), &[]).is_err());
-        assert!(build_escaped_batch_payload(Path::new("C:\\bad\rdir\\tool.cmd"), &[]).is_err());
-        assert!(build_escaped_batch_payload(Path::new(r"C:\dir\"), &[]).is_err());
+        assert_eq!(
+            build_escaped_batch_payload(script, &["bad\narg".to_owned()]),
+            Err(ESCAPED_BATCH_ARGS_UNSUPPORTED)
+        );
+        assert_eq!(
+            build_escaped_batch_payload(script, &["bad\rarg".to_owned()]),
+            Err(ESCAPED_BATCH_ARGS_UNSUPPORTED)
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(r#"C:\bad"dir\tool.cmd"#), &[]),
+            Err(ESCAPED_BATCH_PATH_UNSUPPORTED)
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new("C:\\bad\ndir\\tool.cmd"), &[]),
+            Err(ESCAPED_BATCH_PATH_UNSUPPORTED)
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new("C:\\bad\rdir\\tool.cmd"), &[]),
+            Err(ESCAPED_BATCH_PATH_UNSUPPORTED)
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(r"C:\dir\"), &[]),
+            Err(ESCAPED_BATCH_PATH_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn is_windows_batch_script_handles_trailing_dots_spaces_and_verbatim_paths() {
+        for batch in [
+            r"tool.cmd",
+            r"TOOL.BAT",
+            r"tool.cmd.",
+            r"tool.cmd ",
+            r"tool.bat. . ",
+            r"C:\dir\tool.cmd.",
+            r"C:tool.cmd.",
+            r"\\?\C:\dir\tool.cmd",
+            r"\\?\C:\dir\tool.BAT",
+        ] {
+            assert!(
+                is_windows_batch_script(Path::new(batch)),
+                "{batch:?} must be recognized as a Windows batch script"
+            );
+        }
+
+        for non_batch in [
+            r"tool.exe",
+            r".cmd",
+            r".bat",
+            r".cmd.",
+            r"C:\dir\tool.cmd\",
+            r"\\?\C:\dir\tool.cmd.",
+            r"\\?\C:\dir\tool.cmd ",
+            r"\\.\C:\dir\tool.cmd.",
+        ] {
+            assert!(
+                !is_windows_batch_script(Path::new(non_batch)),
+                "{non_batch:?} must not be treated as a Windows batch script"
+            );
+        }
     }
 
     #[test]

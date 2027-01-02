@@ -499,3 +499,79 @@ fn windows_det_env_fails_closed_for_unencodable_batch_paths_and_args() {
         }
     }
 }
+
+#[test]
+fn windows_det_env_wraps_trailing_dot_and_space_batch_scripts_and_fails_closed_on_newline() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir in target");
+    let launcher = tear_det::tear_launch_path().expect("tear_launch.exe must be available");
+    let script = dir.path().join("tool.cmd");
+    std::fs::write(
+        &script,
+        "@echo off\r\necho A1=[%~1]\r\necho A2=[%~2]\r\nexit /b 42\r\n",
+    )
+    .expect("write tool.cmd");
+
+    let dot_spelling = PathBuf::from(format!("{}.", script.to_string_lossy()));
+    let space_spelling = PathBuf::from(format!("{} ", script.to_string_lossy()));
+
+    let mut no_aslr_only = DetConfig::for_engine(EngineKind::Generic, 7);
+    no_aslr_only.enable_preload = false;
+    no_aslr_only.disable_aslr = true;
+
+    let mut preload_no_aslr = DetConfig::for_engine(EngineKind::Generic, 7);
+    preload_no_aslr.enable_preload = true;
+    preload_no_aslr.disable_aslr = true;
+
+    let ok_args = vec!["one,two".to_owned(), "50%".to_owned()];
+    let bad_args = vec!["one,two".to_owned(), "bad\narg".to_owned()];
+
+    for (label, target) in [
+        ("trailing-dot", &dot_spelling),
+        ("trailing-space", &space_spelling),
+    ] {
+        for (mode_name, cfg) in [
+            ("no-aslr-only", &no_aslr_only),
+            ("preload+no-aslr", &preload_no_aslr),
+        ] {
+            let det = DetEnv::build(cfg, None);
+            let preview = det.new_command(target, &ok_args);
+            assert_eq!(
+                preview.get_program(),
+                launcher.as_os_str(),
+                "{label} under {mode_name} must wrap through tear_launch.exe"
+            );
+            assert!(
+                preview.get_args().any(|a| a == "--no-aslr"),
+                "{label} under {mode_name} must pass --no-aslr"
+            );
+
+            let out = det
+                .build_command(target, &ok_args)
+                .output()
+                .unwrap_or_else(|e| panic!("run {label} under {mode_name}: {e}"));
+            let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(42),
+                "{label} under {mode_name} exit code mismatch: stdout={stdout:?} stderr={stderr:?}"
+            );
+            assert_eq!(
+                stdout, "A1=[one,two]\nA2=[50%]\n",
+                "{label} under {mode_name} args mismatch: stderr={stderr:?}"
+            );
+
+            let err = det
+                .build_command(target, &bad_args)
+                .output()
+                .expect_err(&format!(
+                    "{label} with newline arg under {mode_name} must fail closed"
+                ));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{label} with newline arg under {mode_name} must fail with InvalidInput, got {err:?}"
+            );
+        }
+    }
+}
