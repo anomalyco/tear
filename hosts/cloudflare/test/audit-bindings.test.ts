@@ -520,7 +520,7 @@ service = "payments"
 });
 
 describe("T74 & T75: WebSocket hibernation auto-response, error propagation, close code validation & alarm truncation", () => {
-  test("auto-response replies without waking hibernated DO; webSocketError receives webSocketMessage throws; invalid close code throws; alarm truncates fractional ms", async () => {
+  test("auto-response replies without waking hibernated DO; webSocketError isn't given webSocketMessage throws; invalid close code throws; alarm truncates fractional ms", async () => {
     const { dir, tomlPath } = makeTempWorker(
       `const errors: string[] = [];
       export class Room {
@@ -577,7 +577,7 @@ describe("T74 & T75: WebSocket hibernation auto-response, error propagation, clo
       expect(rig.frames(ws).at(-1)).toBe("pong");
       expect(rig.platform.inspect("do:Room/r")!.instantiated).toBe(false);
 
-      // Sending "boom" wakes the DO, throws in webSocketMessage, and propagates to webSocketError!
+      // Sending "boom" wakes the DO and throws in webSocketMessage: webSocketError doesn't hear of it.
       rig.wsSend(ws, "boom");
       await rig.run();
       expect(rig.platform.inspect("do:Room/r")!.instantiated).toBe(true);
@@ -589,7 +589,7 @@ describe("T74 & T75: WebSocket hibernation auto-response, error propagation, clo
       expect(parsed.tags).toEqual(["chat"]);
       expect(parsed.auto).toEqual(["ping", "pong"]);
       expect(parsed.badClose).toContain("Invalid WebSocket close code: 1006");
-      expect(parsed.errors).toEqual(["ws-boom"]);
+      expect(parsed.errors).toEqual([]);
 
       // T75: setAlarm truncates fractional ms (T0_MS + 1000.9 -> T0_MS + 1000, not +1001).
       const af = rig.send(`/alarm-frac?at=${T0_MS + 1000.9}`);
@@ -630,7 +630,7 @@ describe("Carbon review regressions (#2, #4, #5, #6, #9)", () => {
     expect(() => serializeStructured(Promise.resolve(1))).toThrow(/cannot be cloned/);
   });
 
-  test("regression #4: ctx.abort() followed by late peer ws-close does not fail; ws.protocol persists across hibernation; missing webSocketError closes with 1011", async () => {
+  test("regression #4: ctx.abort() followed by late peer ws-close does not fail; ws.protocol persists across hibernation; a throw in webSocketMessage leaves the socket open", async () => {
     const { dir, tomlPath } = makeTempWorker(
       `export class Chat {
         state: any;
@@ -651,8 +651,10 @@ describe("Carbon review regressions (#2, #4, #5, #6, #9)", () => {
           }
           return new Response("404", { status: 404 });
         }
-        async webSocketMessage(_ws: any, msg: string) {
+        webSocketMessage(ws: any, msg: string) {
           if (msg === "throw") throw new Error("unhandled-ws");
+          if (msg === "reject") return Promise.reject(new Error("unhandled-ws"));
+          ws.send(msg);
         }
       }
       export default {
@@ -672,10 +674,11 @@ describe("Carbon review regressions (#2, #4, #5, #6, #9)", () => {
       await rig.run();
       expect(JSON.parse(rig.response(p)!.text)).toEqual({ protocol: "chat.v1" });
 
-      // Unhandled throw in webSocketMessage with no webSocketError handler closes with 1011.
-      rig.wsSend(ws, "throw");
-      await rig.run();
-      expect(rig.frames(ws).at(-1)).toBe("close:1011:Internal Error");
+      // A throw or a rejection in webSocketMessage is only recorded: the next message gets through.
+      for (const msg of ["throw", "reject", "hi"]) rig.wsSend(ws, msg);
+      const failed = (await rig.run()).flatMap((r) => r.events).map((e) => [e.name, e.data]);
+      expect(failed).toEqual(Array(2).fill(["webSocketMessage.failed", "Error: unhandled-ws"]));
+      expect(rig.frames(ws)).toEqual(["ws-accept", "hi"]);
 
       // Open a fresh socket, abort the DO, then send a late peer ws-close: must NOT throw protocol error!
       const ws2 = rig.wsOpen("/ws");

@@ -126,6 +126,7 @@ export interface EffectDurableObject<ROut = any, E = unknown, Env = any> {
   readonly alarm?: (info: AlarmInfo) => Effect.Effect<void, unknown, ROut>;
   readonly webSocketMessage?: (ws: HibernatableWebSocket, message: string | ArrayBuffer) => Effect.Effect<void, unknown, ROut>;
   readonly webSocketClose?: (ws: HibernatableWebSocket, code: number, reason: string, wasClean: boolean) => Effect.Effect<void, unknown, ROut>;
+  /** Never called: workerd calls it only for a client's malformed or oversized frame, and tear has neither malformed frames nor a size limit. */
   readonly webSocketError?: (ws: HibernatableWebSocket, error: unknown) => Effect.Effect<void, unknown, ROut>;
 }
 
@@ -243,7 +244,6 @@ interface PlainObject {
   alarm?: (info: AlarmInfo) => unknown;
   webSocketMessage?: (ws: HibernatableWebSocket, msg: string | ArrayBuffer) => unknown;
   webSocketClose?: (ws: HibernatableWebSocket, code: number, reason: string, wasClean: boolean) => unknown;
-  webSocketError?: (ws: HibernatableWebSocket, error: unknown) => unknown;
   [method: string]: unknown;
 }
 
@@ -323,8 +323,6 @@ interface DoNode extends SocketOwner {
   readonly working: Set<Promise<unknown>>;
   /** Hibernatable connections the app closed after the peer: that close may still be on its way. */
   readonly answered: Set<string>;
-  /** In-flight secondary handler calls (e.g. webSocketError) that must settle before quiet (#4). */
-  readonly pendingCalls: Set<Promise<unknown>>;
   /** Times the object was instantiated (for tests and messages). */
   starts: number;
 }
@@ -1610,7 +1608,6 @@ export class CloudflarePlatform implements PlatformAdapter {
       sockets: new Map(store.sockets().map((r) => [r.conn, { conn: r.conn, peer: r.peer, tags: r.tags, url: r.url, protocol: r.protocol }])),
       wrappers: new Map(),
       pendingWsUrls: new Map(),
-      pendingCalls: new Set(),
       working: new Set(),
       answered: new Set(),
       starts: 0,
@@ -1678,7 +1675,7 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   private doQuiet(d: DoNode): boolean {
-    return !d.wire.busy && d.ops.length === 0 && d.io.length === 0 && d.pendingCalls.size === 0 && (d.inbox.length === 0 || !gateOpen(d.gate));
+    return !d.wire.busy && d.ops.length === 0 && d.io.length === 0 && (d.inbox.length === 0 || !gateOpen(d.gate));
   }
 
   /** Instantiates the object if it has no instance (first event, or after eviction). */
@@ -2032,10 +2029,6 @@ export class CloudflarePlatform implements PlatformAdapter {
         this.resetFailed(t, d, d.failed.err);
         continue;
       }
-      if (d !== null && d.pendingCalls.size > 0) {
-        await Promise.allSettled([...d.pendingCalls]);
-        continue;
-      }
       if (d !== null) {
         // The gate, not this order, keeps queued events out while a storage operation is in flight.
         if (gateOpen(d.gate) && d.inbox.length > 0) {
@@ -2160,7 +2153,6 @@ export class CloudflarePlatform implements PlatformAdapter {
               ? inst.wiring.webSocketClose?.(ws.app, ev.code, ev.reason, ev.wasClean)
               : inst.object.webSocketClose?.(ws.app, ev.code, ev.reason, ev.wasClean),
         after,
-        ev.kind === "ws-message" ? ws : undefined,
       );
       // workerd stops listing it after the handler's first turn, even if the handler goes on.
       if (s.unanswered === true) s.unlisted = true;
@@ -2243,10 +2235,11 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   /**
-   * Runs one of the object's other handlers (WebSocket events); a throw is recorded, not fatal.
+   * Runs one of the object's other handlers (WebSocket events). A throw is recorded, and nothing else
+   * comes of it, as on workerd: the socket stays open and `webSocketError` isn't called.
    * `after` runs once the handler is done, whether it returned or threw.
    */
-  private async call(t: Trial, d: DoNode, name: string, run: (inst: DoInstance) => unknown, after?: () => void, wsForError?: SocketEnd): Promise<void> {
+  private async call(t: Trial, d: DoNode, name: string, run: (inst: DoInstance) => unknown, after?: () => void): Promise<void> {
     const inst = d.instance!;
     const gen = d.generation;
     const now = t.clock.nowNs();
@@ -2261,24 +2254,6 @@ export class CloudflarePlatform implements PlatformAdapter {
       () => after?.(),
       (err) => {
         t.events.push({ node: d.name, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) });
-        if (wsForError !== undefined && d.instance !== null) {
-          const cur = d.instance;
-          const hasErr = cur.kind === "effect" ? cur.wiring.webSocketError !== undefined : typeof cur.object.webSocketError === "function";
-          if (hasErr) {
-            const p = this.call(t, d, "webSocketError", (i) =>
-              i.kind === "effect" ? i.wiring.webSocketError?.(wsForError.app, err) : i.object.webSocketError?.(wsForError.app, err),
-            );
-            d.pendingCalls.add(p);
-            void p.finally(() => d.pendingCalls.delete(p));
-          } else if (wsForError.conn !== null) {
-            const s = d.sockets.get(wsForError.conn);
-            if (s !== undefined && s.closing !== true && s.unanswered !== true) {
-              s.closing = true;
-              wsForError.readyState = 2;
-              this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-close", code: 1011, reason: "Internal Error" });
-            }
-          }
-        }
         after?.();
       },
     );
