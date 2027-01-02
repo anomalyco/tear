@@ -396,7 +396,15 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
             "build_env_with_shm(env, fl, &child_fl, TRUE, &env_failed)",
         ),
         (
+            "DECL(BOOL, CreateProcessA,",
+            "build_env_with_shm(env, fl, &child_fl, TRUE, &env_failed)",
+        ),
+        (
             "DECL(BOOL, CreateProcessAsUserW,",
+            "build_env_with_shm(env, fl, &child_fl, TRUE, &env_failed)",
+        ),
+        (
+            "DECL(BOOL, CreateProcessAsUserA,",
             "build_env_with_shm(env, fl, &child_fl, TRUE, &env_failed)",
         ),
         (
@@ -438,9 +446,14 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
     }
 
     for hook_entry in [
+        r#"H(L"kernelbase.dll", CreateProcessA, G_PROC)"#,
+        r#"H(L"kernel32.dll", CreateProcessA, G_PROC)"#,
         r#"H(L"kernelbase.dll", CreateProcessAsUserW, G_PROC)"#,
         r#"H(L"kernel32.dll", CreateProcessAsUserW, G_PROC)"#,
         r#"H(L"advapi32.dll", CreateProcessAsUserW, G_PROC)"#,
+        r#"H(L"kernelbase.dll", CreateProcessAsUserA, G_PROC)"#,
+        r#"H(L"kernel32.dll", CreateProcessAsUserA, G_PROC)"#,
+        r#"H(L"advapi32.dll", CreateProcessAsUserA, G_PROC)"#,
         r#"H(L"advapi32.dll", CreateProcessWithTokenW, G_PROC)"#,
         r#"H(L"advapi32.dll", CreateProcessWithLogonW, G_PROC)"#,
     ] {
