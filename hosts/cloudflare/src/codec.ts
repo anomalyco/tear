@@ -2,13 +2,12 @@
  * Deterministic structured-clone JSON codec for Durable Object storage (`T70`) and Queue `v8`
  * message bodies (`T69`). Preserves `Date`, `Map`, `Set`, `RegExp`, `BigInt`, `ArrayBuffer`,
  * all TypedArrays, `undefined`, `NaN`, `Infinity`, `-Infinity`, `-0`, shared DAG references,
- * and object/array cycles, while remaining backwards-compatible with plain JSON values.
+ * object/array cycles and views over one `ArrayBuffer`, while remaining backwards-compatible with
+ * plain JSON values. A `RegExp` decodes with `lastIndex` 0, as `structuredClone` gives it.
  *
  * Known gaps, deliberately not encoded here: an `Error` value falls through to a plain object of
- * its enumerable properties, and two views over one buffer decode over separate buffers. Both
- * need the shared-reference scan to traverse non-enumerable Error fields and buffer identity
- * through views, which that scan currently exempts; that is a format change of its own, not a
- * tag addition, so it stays split out rather than half-encoded here.
+ * its enumerable properties, and each Node `Buffer` decodes over a buffer of its own. Small
+ * `Buffer`s lie in one pool with unrelated bytes, which must not reach what is stored.
  */
 
 const TAG = "$tear_sc";
@@ -68,7 +67,12 @@ function isNonCloneableObject(obj: object): boolean {
   return obj instanceof WeakMap || obj instanceof WeakSet || obj instanceof Promise;
 }
 
-/** First pass: collects every object/array/Map/Set visited >= 2 times (DAGs and cycles). */
+/** The `ArrayBuffer` a view decodes over together with the other views of it, if it has one. */
+function sharableBuffer(view: ArrayBufferView): ArrayBuffer | undefined {
+  return !Buffer.isBuffer(view) && view.buffer instanceof ArrayBuffer ? view.buffer : undefined;
+}
+
+/** First pass: collects every object visited >= 2 times (DAGs and cycles), and every buffer under >= 2 views. */
 function findSharedOrCyclic(root: unknown): Set<object> {
   const visited = new Set<object>();
   const shared = new Set<object>();
@@ -76,12 +80,16 @@ function findSharedOrCyclic(root: unknown): Set<object> {
   function scan(v: unknown): void {
     if (v === null || typeof v !== "object") return;
     if (isNonCloneableObject(v)) return;
-    if (v instanceof Date || v instanceof RegExp || v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return;
     if (visited.has(v)) {
       shared.add(v);
       return;
     }
     visited.add(v);
+    if (v instanceof Date || v instanceof RegExp || v instanceof ArrayBuffer) return;
+    if (ArrayBuffer.isView(v)) {
+      scan(sharableBuffer(v));
+      return;
+    }
     if (v instanceof Map) {
       for (const [k, val] of v.entries()) {
         scan(k);
@@ -110,6 +118,14 @@ export function encodeStructured(value: unknown): unknown {
   const seen = new Map<object, number>();
   let nextId = 1;
 
+  /** `encoded`, with an id when `obj` comes again. */
+  function leaf(obj: object, encoded: Record<string, unknown>): Record<string, unknown> {
+    if (!shared.has(obj)) return encoded;
+    const id = nextId++;
+    seen.set(obj, id);
+    return { ...encoded, id };
+  }
+
   function visit(v: unknown): unknown {
     if (v === null || typeof v === "string" || typeof v === "boolean") return v;
     if (v === undefined) return { [TAG]: "undef" };
@@ -133,22 +149,26 @@ export function encodeStructured(value: unknown): unknown {
 
     if (obj instanceof Date) {
       const t = obj.getTime();
-      return { [TAG]: "date", v: Number.isNaN(t) ? "NaN" : t };
+      return leaf(obj, { [TAG]: "date", v: Number.isNaN(t) ? "NaN" : t });
     }
-    if (obj instanceof RegExp) return { [TAG]: "regexp", s: obj.source, f: obj.flags };
-    if (obj instanceof ArrayBuffer) return { [TAG]: "ab", v: toBase64(new Uint8Array(obj)) };
+    if (obj instanceof RegExp) return leaf(obj, { [TAG]: "regexp", s: obj.source, f: obj.flags });
+    if (obj instanceof ArrayBuffer) return leaf(obj, { [TAG]: "ab", v: toBase64(new Uint8Array(obj)) });
     if (Buffer.isBuffer(obj)) {
       const bytes = new Uint8Array(obj.buffer, obj.byteOffset, obj.byteLength);
-      return { [TAG]: "view", t: "Uint8Array", v: toBase64(bytes) };
+      return leaf(obj, { [TAG]: "view", t: "Uint8Array", v: toBase64(bytes) });
     }
     if (ArrayBuffer.isView(obj)) {
       const name = obj.constructor.name;
+      const buffer = sharableBuffer(obj);
+      if (buffer !== undefined && shared.has(buffer)) {
+        return leaf(obj, { [TAG]: "view", t: name, ab: visit(buffer), o: obj.byteOffset, l: obj.byteLength });
+      }
       if (obj.byteOffset === 0 && obj.byteLength === obj.buffer.byteLength) {
         const bytes = new Uint8Array(obj.buffer, obj.byteOffset, obj.byteLength);
-        return { [TAG]: "view", t: name, v: toBase64(bytes) };
+        return leaf(obj, { [TAG]: "view", t: name, v: toBase64(bytes) });
       }
       const full = new Uint8Array(obj.buffer);
-      return { [TAG]: "view", t: name, b: toBase64(full), o: obj.byteOffset, l: obj.byteLength };
+      return leaf(obj, { [TAG]: "view", t: name, b: toBase64(full), o: obj.byteOffset, l: obj.byteLength });
     }
 
     const id = nextId++;
@@ -190,6 +210,11 @@ export function encodeStructured(value: unknown): unknown {
 export function decodeStructured(raw: unknown): unknown {
   const byId = new Map<number, unknown>();
 
+  function leaf<T>(rec: Record<string, unknown>, value: T): T {
+    if (typeof rec["id"] === "number") byId.set(rec["id"], value);
+    return value;
+  }
+
   function visit(v: unknown): unknown {
     if (v === null || typeof v !== "object") return v;
     if (Array.isArray(v)) return v.map((x) => visit(x));
@@ -211,27 +236,26 @@ export function decodeStructured(raw: unknown): unknown {
       case "bigint":
         return BigInt(rec["v"] as string);
       case "date":
-        return new Date(rec["v"] === "NaN" || rec["v"] === null ? NaN : (rec["v"] as number));
+        return leaf(rec, new Date(rec["v"] === "NaN" || rec["v"] === null ? NaN : (rec["v"] as number)));
       case "regexp":
-        return new RegExp(rec["s"] as string, rec["f"] as string);
+        return leaf(rec, new RegExp(rec["s"] as string, rec["f"] as string));
       case "ab":
-        return fromBase64(rec["v"] as string).buffer;
+        return leaf(rec, fromBase64(rec["v"] as string).buffer);
       case "view": {
         const name = rec["t"] as string;
-        if (typeof rec["b"] === "string") {
-          const full = fromBase64(rec["b"] as string);
-          const buf = full.buffer as ArrayBuffer;
+        if (typeof rec["b"] === "string" || rec["ab"] !== undefined) {
+          const buf = (rec["ab"] !== undefined ? visit(rec["ab"]) : fromBase64(rec["b"] as string).buffer) as ArrayBuffer;
           const byteOffset = rec["o"] as number;
           const byteLength = rec["l"] as number;
-          if (name === "DataView") return new DataView(buf, byteOffset, byteLength);
+          if (name === "DataView") return leaf(rec, new DataView(buf, byteOffset, byteLength));
           const Ctor = Object.hasOwn(TYPED_ARRAYS, name) ? TYPED_ARRAYS[name]! : Uint8Array;
-          return new Ctor(buf, byteOffset, byteLength / Ctor.BYTES_PER_ELEMENT);
+          return leaf(rec, new Ctor(buf, byteOffset, byteLength / Ctor.BYTES_PER_ELEMENT));
         }
         const bytes = fromBase64(rec["v"] as string);
         const buf = bytes.buffer as ArrayBuffer;
-        if (name === "DataView") return new DataView(buf);
+        if (name === "DataView") return leaf(rec, new DataView(buf));
         const Ctor = Object.hasOwn(TYPED_ARRAYS, name) ? TYPED_ARRAYS[name]! : Uint8Array;
-        return new Ctor(buf);
+        return leaf(rec, new Ctor(buf));
       }
       case "ref":
         return byId.get(rec["id"] as number);
