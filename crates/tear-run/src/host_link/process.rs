@@ -988,8 +988,9 @@ impl HostLink for ProcessLink {
                 && self.cmd.program != std::ffi::OsStr::new("\0")
             {
                 return format!(
-                    "failed to spawn {:?}: Windows batch script path or arguments contain \
-                     unsupported characters (double quotes, line breaks, or trailing backslash)",
+                    "failed to spawn {:?}: Windows batch script path cannot be empty, end with \
+                     '\\', or contain double quotes or line breaks, and batch script arguments \
+                     cannot contain line breaks",
                     self.cmd.program
                 );
             }

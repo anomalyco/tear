@@ -511,8 +511,15 @@ fn windows_det_env_wraps_trailing_dot_and_space_batch_scripts_and_fails_closed_o
     )
     .expect("write tool.cmd");
 
-    let dot_spelling = PathBuf::from(format!("{}.", script.to_string_lossy()));
-    let space_spelling = PathBuf::from(format!("{} ", script.to_string_lossy()));
+    let canonical_plain = tear_det::win_batch::strip_windows_verbatim_prefix(
+        std::fs::canonicalize(&script).expect("canonicalize tool.cmd"),
+    );
+    let plain_str = canonical_plain.to_string_lossy();
+    let dot_spelling = PathBuf::from(format!("{plain_str}."));
+    let space_spelling = PathBuf::from(format!("{plain_str} "));
+    let device_dot_spelling = PathBuf::from(format!(r"\\.\{plain_str}."));
+    let device_space_spelling = PathBuf::from(format!(r"\\.\{plain_str} "));
+    let dot_segment_spelling = PathBuf::from(format!(r"{plain_str}\."));
 
     let mut no_aslr_only = DetConfig::for_engine(EngineKind::Generic, 7);
     no_aslr_only.enable_preload = false;
@@ -528,6 +535,9 @@ fn windows_det_env_wraps_trailing_dot_and_space_batch_scripts_and_fails_closed_o
     for (label, target) in [
         ("trailing-dot", &dot_spelling),
         ("trailing-space", &space_spelling),
+        ("device-trailing-dot", &device_dot_spelling),
+        ("device-trailing-space", &device_space_spelling),
+        ("dot-segment", &dot_segment_spelling),
     ] {
         for (mode_name, cfg) in [
             ("no-aslr-only", &no_aslr_only),

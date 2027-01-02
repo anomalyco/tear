@@ -4,48 +4,122 @@
 use std::path::{Path, PathBuf};
 
 pub const BATCH_PATH_UNSUPPORTED: &str =
-    "batch script path cannot contain double quotes, line breaks, or '%'";
+    "batch script path cannot be empty, end with '\\', or contain double quotes, line breaks, or '%'";
 
 pub const BATCH_ARGS_UNSUPPORTED: &str =
     "batch script arguments cannot contain double quotes, line breaks, or '%'";
 
 pub const ESCAPED_BATCH_PATH_UNSUPPORTED: &str =
-    "batch script path cannot contain double quotes, line breaks, or end with '\\'";
+    "batch script path cannot be empty, end with '\\', or contain double quotes or line breaks";
 
 pub const ESCAPED_BATCH_ARGS_UNSUPPORTED: &str =
     "batch script arguments cannot contain line breaks";
 
+/// Returns `true` for Windows verbatim path prefixes (`\\?\` and `\??\`), matching Rust `std`'s
+/// `path::is_verbatim`. Note that `\\.\` device paths are NOT verbatim: `GetFullPathNameW` and
+/// `CreateProcessW` still normalize them (including stripping trailing dots and spaces).
+fn is_windows_verbatim_path(raw: &str) -> bool {
+    raw.starts_with(r"\\?\") || raw.starts_with(r"\??\")
+}
+
+fn has_batch_extension_suffix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let Some(tail) = bytes.len().checked_sub(4).and_then(|i| bytes.get(i..)) else {
+        return false;
+    };
+    tail.eq_ignore_ascii_case(b".bat") || tail.eq_ignore_ascii_case(b".cmd")
+}
+
+/// Normalizes trailing `\.` / `/.` current-directory segments and trailing `.` / ASCII space
+/// characters on non-verbatim Windows paths without expanding bare relative names against the
+/// current working directory.
+fn normalize_non_verbatim_batch_suffix(raw: &str) -> &str {
+    if is_windows_verbatim_path(raw) {
+        return raw;
+    }
+    let mut s = raw;
+    loop {
+        let no_spaces = s.trim_end_matches(' ');
+        if let Some(prefix) = no_spaces
+            .strip_suffix(r"\.")
+            .or_else(|| no_spaces.strip_suffix("/."))
+        {
+            if !prefix.is_empty() && !prefix.ends_with(':') {
+                s = prefix;
+                continue;
+            }
+        }
+        let trimmed = s.trim_end_matches(['.', ' ']);
+        if trimmed != s && !trimmed.is_empty() && !trimmed.ends_with(['\\', '/']) {
+            s = trimmed;
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+#[cfg(windows)]
+fn full_path_name_w(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    extern "system" {
+        fn GetFullPathNameW(
+            lp_file_name: *const u16,
+            n_buffer_length: u32,
+            lp_buffer: *mut u16,
+            lp_file_part: *mut *mut u16,
+        ) -> u32;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return None;
+    }
+    let mut input = wide;
+    input.push(0);
+
+    let mut buf = vec![0u16; 260];
+    loop {
+        // SAFETY: `input` is NUL-terminated UTF-16; `buf` has `buf.len()` writable elements.
+        let needed = unsafe {
+            GetFullPathNameW(
+                input.as_ptr(),
+                buf.len() as u32,
+                buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        if needed == 0 {
+            return None;
+        }
+        let needed_usize = needed as usize;
+        if needed_usize < buf.len() {
+            return Some(String::from_utf16_lossy(&buf[..needed_usize]));
+        }
+        buf.resize(needed_usize + 1, 0);
+    }
+}
+
 /// Returns `true` when `path` names a Windows `.bat` or `.cmd` script (ASCII case-insensitive).
 ///
-/// For non-verbatim paths (not prefixed with `\\?\` or `\\.\`), strips trailing `.` and ASCII
-/// space characters from the final path segment before checking the extension, matching Windows
-/// path normalization (`GetFullPathNameW` / `CreateProcessW`). Verbatim and device paths
-/// (`\\?\...`, `\\.\...`) are not stripped because Windows does not trim trailing dots or spaces
-/// on those paths.
+/// Matches Windows `CreateProcessInternalW` / Rust `std`: checks only the final 4 characters
+/// (`.bat` or `.cmd`) after normalizing non-verbatim paths (`GetFullPathNameW` on Windows;
+/// trailing `\.` / `/.` and trailing `.` / `' '` stripping on non-Windows targets). Only `\\?\`
+/// and `\??\` are treated as verbatim and left unnormalized; `\\.\` paths are normalized.
 pub fn is_windows_batch_script(path: &Path) -> bool {
     let raw = path.to_string_lossy();
-    let is_verbatim_or_device = raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\");
-    if raw.ends_with(['\\', '/']) {
+    if raw.is_empty() || raw.contains('\0') {
         return false;
     }
-    let last_segment = raw.rsplit(['\\', '/']).next().unwrap_or("");
-    let file_name = if last_segment.len() >= 2
-        && last_segment.as_bytes()[0].is_ascii_alphabetic()
-        && last_segment.as_bytes()[1] == b':'
-    {
-        &last_segment[2..]
-    } else {
-        last_segment
-    };
-    let effective = if is_verbatim_or_device {
-        file_name
-    } else {
-        file_name.trim_end_matches(['.', ' '])
-    };
-    let Some((stem, ext)) = effective.rsplit_once('.') else {
-        return false;
-    };
-    !stem.is_empty() && (ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    if is_windows_verbatim_path(&raw) {
+        return has_batch_extension_suffix(&raw);
+    }
+    #[cfg(windows)]
+    if let Some(full) = full_path_name_w(path) {
+        return has_batch_extension_suffix(&full);
+    }
+    has_batch_extension_suffix(normalize_non_verbatim_batch_suffix(&raw))
 }
 
 /// Returns `true` when `text` can be passed to `cmd.exe /D /V:OFF /S /C` without quote injection,
@@ -133,19 +207,11 @@ pub fn strip_verbatim_if_equivalent(path: &Path) -> PathBuf {
     }
 }
 
-fn trim_non_verbatim_trailing_dots_and_spaces(raw: &str) -> &str {
-    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
-        raw
-    } else {
-        raw.trim_end_matches(['.', ' '])
-    }
-}
-
 /// Builds the inner `"<script>" <quoted args...>` payload passed to `cmd.exe /D /V:OFF /S /C "<payload>"`.
 pub fn build_batch_payload(script: &Path, args: &[String]) -> Result<String, &'static str> {
     let normalized = strip_verbatim_if_equivalent(script);
     let raw_script_str = normalized.to_string_lossy();
-    let script_str = trim_non_verbatim_trailing_dots_and_spaces(&raw_script_str);
+    let script_str = normalize_non_verbatim_batch_suffix(&raw_script_str);
     if script_str.is_empty()
         || raw_script_str.ends_with('\\')
         || script_str.ends_with('\\')
@@ -221,7 +287,7 @@ fn append_bat_arg(out: &mut String, arg: &str) {
 pub fn build_escaped_batch_payload(script: &Path, args: &[String]) -> Result<String, &'static str> {
     let normalized = strip_verbatim_if_equivalent(script);
     let raw_script_str = normalized.to_string_lossy();
-    let script_str = trim_non_verbatim_trailing_dots_and_spaces(&raw_script_str);
+    let script_str = normalize_non_verbatim_batch_suffix(&raw_script_str);
     if script_str.is_empty()
         || raw_script_str.ends_with('\\')
         || script_str.ends_with('\\')
@@ -342,6 +408,45 @@ mod tests {
                 .expect("strict batch payload trims trailing space on non-verbatim path"),
             r#""C:\dir\tool.cmd" "one,two""#
         );
+        assert_eq!(
+            build_escaped_batch_payload(
+                Path::new(r"\\.\C:\dir\tool.cmd."),
+                &["one,two".to_owned()]
+            )
+            .expect("device path trailing dot trimmed"),
+            r#""\\.\C:\dir\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_escaped_batch_payload(
+                Path::new(r"\\.\C:\dir\tool.cmd "),
+                &["one,two".to_owned()]
+            )
+            .expect("device path trailing space trimmed"),
+            r#""\\.\C:\dir\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(r"C:\dir\tool.cmd\."), &["one,two".to_owned()])
+                .expect("trailing dot segment collapsed"),
+            r#""C:\dir\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_batch_payload(Path::new(r"\\.\C:\dir\tool.cmd."), &["one,two".to_owned()])
+                .expect("strict batch payload trims device path trailing dot"),
+            r#""\\.\C:\dir\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_batch_payload(Path::new(r"C:\dir\tool.cmd\."), &["one,two".to_owned()])
+                .expect("strict batch payload collapses trailing dot segment"),
+            r#""C:\dir\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_batch_payload(Path::new(""), &[]),
+            Err(BATCH_PATH_UNSUPPORTED)
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(""), &[]),
+            Err(ESCAPED_BATCH_PATH_UNSUPPORTED)
+        );
 
         assert_eq!(
             build_escaped_batch_payload(script, &["bad\narg".to_owned()]),
@@ -379,8 +484,18 @@ mod tests {
             r"tool.bat. . ",
             r"C:\dir\tool.cmd.",
             r"C:tool.cmd.",
+            r"C:\dir\tool.cmd\.",
+            r"\\.\C:\dir\tool.cmd.",
+            r"\\.\C:\dir\tool.cmd ",
+            r".cmd",
+            r".bat",
+            r".cmd.",
+            r"dir\.cmd",
+            r"C:.cmd",
+            r"dir\a:.cmd",
             r"\\?\C:\dir\tool.cmd",
             r"\\?\C:\dir\tool.BAT",
+            r"\??\C:\dir\tool.cmd",
         ] {
             assert!(
                 is_windows_batch_script(Path::new(batch)),
@@ -389,14 +504,14 @@ mod tests {
         }
 
         for non_batch in [
+            r"",
             r"tool.exe",
-            r".cmd",
-            r".bat",
-            r".cmd.",
             r"C:\dir\tool.cmd\",
+            r"C:\dir\tool.cmd\..",
             r"\\?\C:\dir\tool.cmd.",
             r"\\?\C:\dir\tool.cmd ",
-            r"\\.\C:\dir\tool.cmd.",
+            r"\??\C:\dir\tool.cmd.",
+            r"\??\C:\dir\tool.cmd ",
         ] {
             assert!(
                 !is_windows_batch_script(Path::new(non_batch)),
