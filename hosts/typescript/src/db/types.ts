@@ -10,6 +10,20 @@
  * connections are waiting, so tear chooses another connection instead of hanging.
  */
 
+/**
+ * The SQL text rules for the database that the gates control. Each method must be a pure function
+ * that never throws: the gates call them while they settle a statement, and a throw there would
+ * leave the statement unsettled.
+ */
+export interface SqlDialect {
+  /** Returns the short SQL summary in a statement's label. */
+  summarizeSql(sql: string): string;
+  /** Returns true if the SQL is eligible for a lock-wait timeout. */
+  canWaitOnLock(sql: string): boolean;
+  /** Returns true if successful completion can release transaction locks and invalidate prior waits. */
+  endsTransaction(sql: string): boolean;
+}
+
 /** Which connections the server has waiting on a lock right now. */
 export interface LockSnapshot {
   /** Server connection ids (as strings) waiting on a row, table or metadata lock. */
@@ -24,10 +38,12 @@ export interface LockProbe {
   snapshot(): Promise<LockSnapshot>;
   /**
    * Ends the statement running on server connection `serverId` the way a lock-wait timeout would:
-   * the statement is rolled back, the transaction and connection stay open. The statement's
-   * submitter then sees `timedOut()` true and reports the driver's lock-wait-timeout error.
+   * the connection stays open. MySQL rolls back the statement and keeps the transaction open.
+   * PostgreSQL aborts the active transaction or subtransaction and releases its locks. The submitter sees
+   * `timedOut()` true and reports the driver's lock-wait-timeout error.
+   * A probe may resolve with whether it sent the cancel. A rejection fails the trial.
    */
-  interrupt(serverId: string): Promise<void>;
+  interrupt(serverId: string): Promise<void | "sent" | "not sent">;
   /** Releases the probe's own resources (its monitor connection). Best effort, never throws. */
   close(): void;
 }
@@ -42,6 +58,8 @@ export interface Submission {
    * not: it is sent as soon as it reaches the head of its connection, still in order.
    */
   readonly gated: boolean;
+  /** Overrides what the dialect says about `sql`, for a command whose text the adapter does not know. */
+  readonly canWaitOnLock?: boolean;
   /** Sends the command to the server now. The adapter calls `handle.done()` when it finished. */
   send(): void;
   /** Fails the command without sending it (teardown, or the connection closing). */

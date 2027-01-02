@@ -1,6 +1,6 @@
 ---
 title: Database races
-description: "Put a MySQL wire proxy between your app and a real server tear owns, so every statement on every connection becomes a choice point: lost updates, lock waits and deadlocks are found, shrunk and replayed exactly."
+description: "Put a MySQL or PostgreSQL wire proxy between your app and a real server tear owns, so database races become choices tear can explore, shrink and replay within the documented limits."
 sidebar:
   order: 15
 ---
@@ -8,6 +8,8 @@ sidebar:
 import { Aside, Steps } from '@astrojs/starlight/components';
 
 Two transactions that read a balance and then debit it can lose money in the gap between the read and the write. The gap is real: each statement travels over its own connection to a server with its own threads, buffers and locks. tear can repeat the two withdrawals' actions exactly and still see a different outcome on the next run, because the order in which their statements reached the server was never tear's to choose.
+
+For PostgreSQL, start with the [PostgreSQL host](#postgresql). The next sections describe MySQL.
 
 A **MySQL proxy host** gives tear that order. The app connects to a URL that tear provides; the host runs a MySQL wire proxy that holds every statement at the head of its connection until tear picks it, then relays it to an unmodified `mysqld` that tear owns. Nothing in the app or its client is patched, so mysql2, drizzle on mysql2, `@effect/sql-mysql2` and any other client that speaks the MySQL protocol work unchanged. Auth is the one place clients differ: the proxy speaks the `caching_sha2_password` fast-auth exchange that `libmysqlclient` clients (the `mysql` CLI, `mysqlclient`, PDO) require, and asks a client that names another plugin to switch to it. InnoDB stays exact: real row locks, real MVCC, real deadlock detection.
 
@@ -225,7 +227,7 @@ The failure is usually a `check` assertion at quiet, after the step's transactio
 - **One statement is the unit.** Rows inside a single `UPDATE` or `DELETE` are ordered by InnoDB, not by tear. Two statements can be scheduled; the rows one of them touches cannot.
 - **App timers still run on wall time.** A query timeout, retry delay or `setTimeout` in the app is not tear's timer, so keep it well above the liveness bound.
 - **A Unix server.** The owned `mysqld` listens on a Unix socket, so this host runs on Linux and macOS, not Windows.
-- **It is a local host.** A process host's dispatcher carries the `db` stream on the wire, but the shipped platform adapters do not gate a database client; use a local host. Only MySQL ships; PostgreSQL would follow the same `LockProbe` contract in `hosts/typescript/src/db/types.ts`.
+- **It is a local host.** A process host's dispatcher carries the `db` stream on the wire, but the shipped platform adapters do not gate a database client; use a local host. MySQL and PostgreSQL ship. Another database needs both a `LockProbe` and a `SqlDialect` in `hosts/typescript/src/db/types.ts`.
 - **A reset discards a trial's data.** Anything the app wrote, and any uncommitted transaction, is gone at the next `open`; only the template's schema and seed rows come back.
 
 ## In-client gates: `gateMysql2`
@@ -251,10 +253,141 @@ To migrate to the proxy:
 
 `examples/db-gates-ts` is the in-client version of the same bank; `examples/mysql-host-ts` is the proxy version.
 
+## PostgreSQL
+
+`postgresServer()` puts the same `db` decision stream in front of an unmodified PostgreSQL server. The app uses its normal client: `pg`, Drizzle on `pg`, or Prisma. The unit of scheduling is a query or an extended-protocol batch, rather than a MySQL command. The bank in `examples/postgres-host-ts` uses `pg` connections and Drizzle transactions.
+
+### What you need
+
+Use PostgreSQL 16 or newer on macOS or Linux. Set `TEAR_POSTGRES` to the `postgres` server binary, with `initdb` beside it. A Homebrew PostgreSQL 16 binary is at `/opt/homebrew/opt/postgresql@16/bin/postgres` on Apple Silicon, or `/usr/local/opt/postgresql@16/bin/postgres` on an Intel Mac. Ubuntu's PostgreSQL 16 package puts it at `/usr/lib/postgresql/16/bin/postgres`; use the installed major version in that path. tear does not download a server. PostgreSQL 16 is the measured server version; newer versions are accepted, not a claim of the same measured results.
+
+### The host and its trial
+
+Make one `postgresServer()` at module level. These lines are from the bank example:
+
+```ts title="examples/postgres-host-ts/bank.tear.ts (excerpt)"
+const database = postgresServer({
+  setup: migrate,
+  gates: { pollMs: 1, ioDeadlineMs: 5_000, deadlockGraceMs: 200 },
+});
+```
+
+Import `postgresServer` from `@anomaly/tear/host/db`. `setup(target)` runs once against an ungated template URL, `target.url`. Run migrations and seed there, then close all template connections. The target also supplies `socketDir`, `port`, `user` and `database`.
+
+The options are `setup`, `database` and `user` (both default to `app`), `binary` (overrides `TEAR_POSTGRES`), `gates`, and `postgresArgs` for extra `-c name=value` settings. Settings that change watched timeouts, the listener, socket, shared memory or configuration files are refused. There is no `templateKey` cache.
+
+`await database.trial()` starts the server lazily, drops the previous trial database and creates it from the template. Rows and sequences start from the template each time. The server stays warm between trials and stops when the host exits. Each host owns its server and serves one trial at a time; the postmaster and its guard count as two extra processes in the `--jobs` budget. The server listens only on a private Unix socket; the proxy listeners use loopback TCP.
+
+`trial.url` is the gated app endpoint:
+
+```text
+postgresql://<user>:<secret>@127.0.0.1:<port>/<database>?sslmode=disable
+```
+
+Use the generated password as given. `trial.adminUrl` reaches the same database as a superuser without gates. `trial.query(sql)` is an ungated simple query that returns text rows, for seeds and observations. Return `trial.gates` from the host's `scheduler`. `trial.close()` ends its sessions; `trial.abort()` ends them without waiting for parked work. Use fresh clients for the next trial.
+
+Resets are not free. On macOS with PostgreSQL 16.16, the session-polling reset measurement gave medians of 87.79 ms for one table and 110.07 ms for 100 tables with three indexes each. These are small, one-row-per-table templates, not a migration benchmark or a latency bound.
+
+### Quiet and choice points
+
+PostgreSQL gates default to `quietWindowMs: 50`. Override it with the host's `gates.quietWindowMs` or a trial's `gates.quietWindowMs`. Quiet requires the turn rule and a full window without gate activity during a driving request. Both `pg` and Prisma can receive a reply and send their next complete unit after the turn rule has already passed: the TCP round trip and the client's work take real time, and the wire has no end-of-actor signal.
+
+Budget about 52 ms per choice in the measured fixture: median reply-to-pick times were 51 to 54 ms, about 0.52 s for ten picks. A gap longer than the window can still change the candidate set and replay. Increase the window when the app or machine needs more time; it is a scheduling control, not a guarantee about future network delays.
+
+A **unit** is one simple `Query`, or one extended-protocol batch up to and including `Sync`. Every nonempty simple query is a choice point, including `SELECT 1` at idle transaction status `I`. A batch with an `Execute` is one choice; a prepare-only batch or an empty simple query passes without a choice. Several statements in one unit cannot be scheduled separately.
+
+Labels use the connection name and SQL summary, such as `c1: SELECT accounts FOR UPDATE`. A batch label joins the summaries of its executed statements in order. Connections get `c1`, `c2`, and so on in startup-completion order. Each unit ends at `ReadyForQuery`; later units on that connection stay queued until then.
+
+`Terminate` (`X`) closes the client connection and discards unsent units. A unit already sent can still finish on the server before the backend exits. Wait for `ReadyForQuery` for every unit you need to complete before sending `X`. A disconnect rolls back an open transaction.
+
+### Locks and timeouts
+
+The probe sees row, table and advisory lock waits. `SKIP LOCKED` and `NOWAIT` remain normal choice points with PostgreSQL's normal results. Exact replay requires **at most one statement at a time waiting for each written row**. With more waiters, PostgreSQL can grant the row to a different statement and change the next choices.
+
+For a simple `Query` with only a plain `SELECT`, the probe can see a table-lock wait. But without a lock clause or a built-in advisory-lock call, the SQL classifier excludes that query from timeout selection. An extended batch with both `Parse` and `Execute` can qualify for a timeout even for a plain `SELECT`. PostgreSQL can lock a table during `Parse`.
+
+A user function called by a plain `SELECT` can also write or lock without the classifier knowing. Call it in a statement the gates see as a write, or accept that a wait inside it can be reported as stuck. Advisory waits are visible; this is not full coverage of session-level advisory locks or `pg_try_advisory_lock` models.
+
+When tear chooses a lock timeout, the app receives SQLSTATE `55P03`, with `canceling statement due to lock timeout`. PostgreSQL aborts the transaction and frees its locks immediately. Later statements get `25P02` until rollback. Unlike MySQL's ordinary statement lock timeout, this loses the transaction's earlier writes. Rethrow an error that leaves the transaction aborted and retry outside that transaction.
+
+In Prisma 6.19.3, catching a raw-query timeout inside an interactive callback and returning can make the transaction promise resolve even though PostgreSQL rolled back its writes. Check persisted state; a resolved promise alone does not prove a commit.
+
+### Deadlocks
+
+PostgreSQL reports a deadlock as `40P01`. The server's `deadlock_timeout` is 20 ms; the gates default to `lockSettleMs: 100` and `deadlockGraceMs: 250`. The host refuses a non-finite settle value or one below 60 ms (the greater of three times the server timeout and 30 ms), and refuses a grace value that is not greater than 20 ms.
+
+While a wait exists, budget 100 ms after each observed change in the wait graph or tracked waiter set before a parked statement is released, plus probe and scheduler time. This gives earlier waiters time to run the server's wall-clock deadlock check before the next statement closes a cycle. The measured two-party raw-socket spike had median total times of 129 ms idle and 197 ms loaded.
+
+The stable victim rule requires the app to send the cycle-closing statement within `lockSettleMs` of the first wait. If it arrives later, tear can time out the first waiter with `55P03` before a deadlock exists. A tear-chosen timeout, or a stuck report with `onStuck: "fail"`, also waits at least the settle interval after the wait is seen.
+
+Prisma 6.19.3 raw-query errors give `P2010` with the SQLSTATE in `meta.code`. In the spike's simple model calls, the SQLSTATE was only in `message`; the deadlock did not give `P2034`. That message format is internal. Use `db.done` for the wire SQLSTATE instead of depending on message parsing.
+
+### App timers
+
+tear sets `lock_timeout`, `statement_timeout`, `idle_in_transaction_session_timeout` and `idle_session_timeout` to zero, and `transaction_timeout` on PostgreSQL 17 or newer. It neutralizes startup, role and database settings, and reasserts the values after recognized `SET`, `RESET`, `DISCARD` and `set_config` triggers before the next unit.
+
+Send timeout-setting commands in their own batch. A simple multi-statement query with a timeout trigger is refused. A batch with a timeout `SET` followed by a lock-waiting statement or a savepoint command is also refused. The assertion uses a simple query, which drops a client's unnamed prepared statement and portal kept across `Sync`.
+
+Timeout changes inside function bodies or a function's own `SET` clause are not detected. Neither are `UPDATE pg_settings SET ...` or SQL `PREPARE`/`EXECUTE` of `set_config`. In aborted transaction status `E`, an idle timeout set before the error can still fire until rollback.
+
+Keep driver query timers, retry timers and Prisma's effective `timeout` and `maxWait` above the longest expected trial. Prisma uses wall time; transaction expiry can send a gated `ROLLBACK` while the callback still runs. Its default 10 s pool timer can expire before a longer `maxWait`, so set `pool_timeout=0`. A queue timeout can change the result without a database choice.
+
+`CancelRequest` works for a unit already at the server and is outside the `db` decision stream. A cancel for an idle connection or a parked unit has no effect. It is not a tear-chosen timeout.
+
+### Unsupported protocol features
+
+Use plaintext and the URL as supplied. TLS and SCRAM are not supported: the listener declines TLS negotiation and uses a generated cleartext password, not SCRAM. Prisma with `sslmode=require` fails with `P1011`: `Error opening a TLS connection: error performing TLS handshake: server does not support TLS`.
+
+The gated listener refuses the following with FATAL SQLSTATE `0A000` and closes the connection. These are the actual messages:
+
+| Feature | Message |
+| --- | --- |
+| `COPY` | `tear: COPY is not supported; use ordinary queries instead` |
+| `LISTEN` | `tear: LISTEN is not supported; use ordinary queries instead` |
+| Replication startup | `tear: replication is not supported` |
+| `FunctionCall` | `tear: FunctionCall is not supported; send Query or a batch ending with Sync instead` |
+| `Flush` before `Sync` | `tear: Flush before Sync is not supported; send Query or a batch ending with Sync instead` |
+
+On the gated connection, tear refuses an asynchronous notification with `tear: NotificationResponse is not supported; use queries to read changes instead`. The trial reports a gated query refusal as `noQuiet` even if the app catches the error. The ungated admin endpoint passes notifications through, but does not support `COPY`.
+
+### Client recipes
+
+For `pg`, take one connection per concurrent actor and open them in a fixed order before the first act. Keep them for the trial. The example uses this pool:
+
+```ts title="examples/postgres-host-ts/bank.tear.ts (excerpt)"
+const pool = new Pool({ connectionString: trial.url, max: 2, idleTimeoutMillis: 0 });
+```
+
+For Drizzle, wrap each actor's checked-out `pg` connection, as the example's `src/bank.ts` does:
+
+```ts title="examples/postgres-host-ts/src/bank.ts (excerpt)"
+const database = drizzle(connection);
+```
+
+Use `drizzle` from `drizzle-orm/node-postgres`. Keep the actor's queries on that connection. The example closes the trial before releasing the connections and ending the pool, so blocked work cannot hold up pool shutdown.
+
+For Prisma's default engine, use this per-trial recipe:
+
+1. After `trial()`, make one fresh `PrismaClient` per actor. Add `connection_limit=1&pool_timeout=0` to `trial.url`.
+2. Await each `$connect()` in actor order before the first act. Inside an interactive transaction use only its `tx` client, including calls to app code.
+3. Set the effective `timeout` and `maxWait`, including per-call overrides, above the longest expected trial. Keep the host's default clock: `clock: "virtual"` refuses the native engine's `process.dlopen`.
+4. Keep replay proof within 10 s of wall time, measured from before the first `$connect()` through the last `$disconnect()`. Leave pool lifetime settings at their defaults and keep each actor on its original connection.
+5. On normal completion, await each `$disconnect()` while the proxy is open, then close the trial. On failure, abort first and discard those clients.
+
+This budget is a conservative proof limit, not a Prisma timeout setting. An idle checkout can add a simple `SELECT 1`, which is a real choice point. Idle replacement changes the connection name and statement cache. Replacement can also occur on a busy client: the spike observed it at 301 s with one query per second. A lost session can give `P1017`, including repeated errors on a reused client. A run outside the budget, with an added health check, replacement or lost session, cannot prove replay. The quiet-window limit still applies inside the budget.
+
+### Other replay limits
+
+Rows and sequences reset, but transaction ids, the database OID and `pg_backend_pid()` can differ between trials if the app asks for them.
+
+Under `REPEATABLE READ`, a prepare-only batch can take the transaction snapshot without a choice point. A later `Execute` can therefore miss a commit that the schedule shows before that execution. `READ COMMITTED` does not have this prepare-time snapshot limit. Serialization errors (`40001`) pass through; there is no special `SERIALIZABLE` scheduling rule.
+
+The gates sort `db.done` events by connection within one batch; their error fields are SQLSTATE strings. A `db.gate` from app code, or another flush between replies, can expose arrival order across batches. Sorting is not a guarantee about that order.
+
 ## Next
 
 - [Concurrency](/tear-docs/mbt/concurrency/): concurrent steps, `--schedule` and how a race shrinks.
 - [Hosts](/tear-docs/mbt/hosts/): `scheduler` and the other host hooks.
-- [Examples](/tear-docs/reference/examples/): `examples/mysql-host-ts`, and the commands that find and fix its bug.
+- [Examples](/tear-docs/reference/examples/): the banks in `examples/mysql-host-ts` and `examples/postgres-host-ts`.
 - [CLI reference](/tear-docs/reference/cli/): `--schedule`, `--replay` and `--twice`.
 - [Host protocol](/tear-docs/reference/host-protocol/): the `db` schedule and its decisions on the wire.
