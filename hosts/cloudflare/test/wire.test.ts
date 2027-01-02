@@ -6,15 +6,17 @@ import { SocketEnd } from "../src/websocket.ts";
 
 test("an outbound WebSocket's close is sent and heard once, and a lost connection isn't answered", () => {
   const closed = { kind: "ws-close", code: 4001, reason: "bye" } as const;
-  for (const [app, peer, seen, kinds] of [
-    [false, [{ kind: "ws-close", code: 1006, reason: "gone" }], ["1006 false 1"], []],
-    [false, [{ kind: "reset", reason: "gone" }], ["1006 false 1"], []],
-    [false, [closed, { kind: "reset", reason: "gone" }], ["4001 true 2"], []],
-    [true, [], [], ["ws-close"]],
-    [true, [{ kind: "reset", reason: "gone" }], ["1006 false 2"], ["ws-close"]],
+  for (const [app, peer, seen, kinds, state, throws] of [
+    [false, [{ kind: "ws-close", code: 1006, reason: "gone" }], ["1006 false 1"], [], 2],
+    [false, [{ kind: "reset", reason: "gone" }], ["1006 false 1"], [], 2],
+    [false, [{ kind: "reset", reason: "gone" }], ["1006 false 1"], [], 1, true],
+    [false, [closed, { kind: "reset", reason: "gone" }], ["4001 true 2"], [], 2],
+    [true, [], [], ["ws-close"], 2],
+    [true, [{ kind: "reset", reason: "gone" }], ["1006 false 2"], ["ws-close"], 3],
   ] as const) {
     const sent: Message[] = [];
-    const end = new SocketEnd("proxy");
+    const end = Object.assign(new SocketEnd("proxy"), { throwStops: throws === true });
+    end.reportListenerError = () => {};
     const wire = new Wire({ node: "n", urls: {}, send: (m) => sent.push(m), accepted: () => end });
     void wire.request("peer", "http://peer/", { headers: { Upgrade: "websocket" } });
     const from = { conn: sent.pop()!.conn, from: "peer", to: "n", seq: 1n };
@@ -25,6 +27,7 @@ test("an outbound WebSocket's close is sent and heard once, and a lost connectio
       const { code, wasClean } = e as Event & { code: number; wasClean: boolean };
       if (code === 1006) end.close(4100);
       codes.push(`${code} ${wasClean} ${end.readyState}`);
+      if (throws) throw new Error("planned");
     });
     if (app) {
       end.close(4000, "bye");
@@ -35,7 +38,8 @@ test("an outbound WebSocket's close is sent and heard once, and a lost connectio
     for (const m of peer) wire.deliver({ ...from, ...m });
     wire.close(true);
     expect(codes).toEqual([...seen]);
-    expect(end.readyState).toBe(app && seen.length > 0 ? 3 : 2);
+    if (!app) end.close(4100);
+    expect(end.readyState).toBe(state);
     expect(sent.map((m) => m.kind)).toEqual([...kinds]);
   }
 });

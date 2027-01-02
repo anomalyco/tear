@@ -120,6 +120,10 @@ writeFileSync(
     fetch(request) {
       const path = new URL(request.url).pathname;
       if (path === "/object/log") return Response.json(log);
+      if (path === "/object/hold") {
+        request.signal.addEventListener("abort", () => log.push("listed:" + this.ctx.getWebSockets().length));
+        return new Promise(() => {});
+      }
       if (path === "/object/say") {
         for (const member of room) member.send("http");
         return new Response("said");
@@ -151,9 +155,11 @@ writeFileSync(
       log.push(reason + ":" + code + ":" + ws.readyState + ":" + listed());
       // Each call gives a new copy.
       if (code === 1006) (ws.deserializeAttachment().push("changed"), log.push(...ws.deserializeAttachment()));
+      if (code === 1006 && reason === "" && ws.readyState === 2) return void setTimeout(() => { ws.close(4100, "later"); try { ws.send("late"); log.push("ignored:" + ws.readyState); } catch (e) { log.push(e.name + ":" + ws.readyState); } }, 1000);
       if (code === 1006) try { ws.send("late"); } catch (e) { log.push(e.name); }
       if (reason === "throw") throw new Error("planned");
       if (reason === "answer") (ws.send("late"), ws.close(4100, "mine"), log.push("answered:" + ws.readyState));
+      if (reason === "abort") this.ctx.abort("planned");
       if (!reason.startsWith("later")) return;
       ws.serializeAttachment(reason);
       if (reason === "later, in it") await new Promise((done) => setTimeout(done, 1000));
@@ -367,6 +373,31 @@ test("a hibernatable socket's 1006 is a lost connection, not a close to answer",
   expect(rig.frames(ws)).toEqual(["ws-accept"]);
 });
 
+test.each([
+  ["wsReset", "ignored:2"],
+  ["wsClose", "TypeError:3"],
+] as const)("close() after a lost hibernatable socket's webSocketClose counts only if it wasn't reset (%s)", async (how, last) => {
+  await boot();
+  const ws = await open("/hibernatable");
+  if (how === "wsReset") rig.wsReset(ws);
+  else rig.wsClose(ws, 1006);
+  await settled();
+  await rig.timers("do:Room/a", T0 + 1000n * MS);
+  await settled();
+  expect(rig.frames(ws)).toEqual(["ws-accept"]);
+  expect(await log("object")).toEqual([":1006:2:true", "kept", last]);
+});
+
+test("a lost hibernatable socket isn't listed once webSocketClose aborts the object", async () => {
+  await boot();
+  const ws = await open("/hibernatable");
+  rig.send("/object/hold", "GET");
+  while (rig.queue.length > 0) await rig.next();
+  rig.wsClose(ws, 1006, "abort");
+  while (rig.queue.length > 0) await rig.next();
+  expect(await log("object")).toEqual(["abort:1006:2:true", "kept", "listed:0"]);
+});
+
 test.each(["answers late", "is evicted"])("an object that %s leaves alone the connection a restarted client opens by its old socket's name", async (how) => {
   await boot();
   const ws = await open("/hibernatable");
@@ -466,15 +497,17 @@ describe.each(owners)("a listener that throws (%s)", (owner) => {
   });
 });
 
-describe.each(owners)("a lost connection (%s)", (owner) => {
+describe.each(owners.flatMap((owner) => REPORT.map((flag) => [owner, flag] as const)))("a lost connection (%s, %s)", (owner, flag) => {
+  // Where the listener's throw stops the event, `readyState` stays as it was.
+  const stays = flag === REPORT[1];
   test.each([
-    ["wsReset", "then lost", [], ["close:1006::1", "ignored:2"]],
-    ["wsClose", "then lost", [], ["close:1006::1", "ignored:2"]],
-    ["wsReset", "closed, then lost", ["close:4100:mine"], ["close:1006::2", "TypeError:3"]],
+    ["wsReset", "then lost", [], ["close:1006::1", `ignored:${stays ? 1 : 2}`]],
+    ["wsClose", "then lost", [], ["close:1006::1", `ignored:${stays ? 1 : 2}`]],
+    ["wsReset", "closed, then lost", ["close:4100:mine"], ["close:1006::2", `TypeError:${stays ? 2 : 3}`]],
     ["wsReset", "closes in the event, then lost", [], ["close:1006::1", "closed:2", "TypeError:3"]],
     ["wsClose", "closes in the event, then lost", [], ["close:1006::1", "closed:2", "TypeError:3"]],
   ] as const)("keeps its readyState in the close event, and sends nothing after it (%s, %s)", async (how, message, frames, logged) => {
-    await boot();
+    await boot(flag);
     await open(`/${owner}`); // While it's open, the Worker's timers run.
     const ws = await open(`/${owner}`);
     rig.wsSend(ws, message);

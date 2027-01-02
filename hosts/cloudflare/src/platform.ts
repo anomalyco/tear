@@ -229,7 +229,7 @@ type GateEvent =
 /** What a frame, close or reset on a socket is to its owner. */
 type SocketInput =
   | { readonly kind: "ws-message"; readonly conn: string; readonly data: string | ArrayBuffer }
-  | { readonly kind: "ws-close"; readonly conn: string; readonly code: number; readonly reason: string; readonly wasClean: boolean };
+  | { readonly kind: "ws-close"; readonly conn: string; readonly code: number; readonly reason: string; readonly wasClean: boolean; readonly reset?: true };
 
 /** Binding I/O waiting to complete: it never closes the gate. */
 interface IoItem {
@@ -1021,6 +1021,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const reason = aborted ?? "evicted";
     d.generation += 1;
     d.failed = null;
+    d.losing = null;
     d.alarmFired = false;
     if (d.writes.issued > d.writes.confirmed) d.lost.push([d.writes.confirmed + 1, d.writes.issued]);
     d.writes.confirmed = d.writes.issued;
@@ -2106,6 +2107,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       // workerd stops listing it after the handler's first turn, even if the handler goes on.
       if (s.unanswered === true) s.unlisted = true;
       d.losing = null;
+      // As on workerd, the app's close() after that turn still counts, unless the connection was reset.
+      if (ev.kind === "ws-close" && ev.reset) ws.lost();
       return;
     }
     await this.wake(t, d);
@@ -2703,7 +2706,7 @@ function routeToWires(
 function socketInput(item: WireMessage): SocketInput | null {
   if (item.kind === "ws-message") return { kind: "ws-message", conn: item.conn, data: frameData(item.body) };
   if (item.kind === "ws-close") return { kind: "ws-close", conn: item.conn, code: item.code, reason: item.reason, wasClean: item.code !== 1006 };
-  if (item.kind === "reset") return { kind: "ws-close", conn: item.conn, code: 1006, reason: "", wasClean: false };
+  if (item.kind === "reset") return { kind: "ws-close", conn: item.conn, code: 1006, reason: "", wasClean: false, reset: true };
   return null;
 }
 
