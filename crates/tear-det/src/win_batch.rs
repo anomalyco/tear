@@ -133,11 +133,24 @@ pub fn strip_verbatim_if_equivalent(path: &Path) -> PathBuf {
     }
 }
 
+fn trim_non_verbatim_trailing_dots_and_spaces(raw: &str) -> &str {
+    if raw.starts_with(r"\\?\") || raw.starts_with(r"\\.\") {
+        raw
+    } else {
+        raw.trim_end_matches(['.', ' '])
+    }
+}
+
 /// Builds the inner `"<script>" <quoted args...>` payload passed to `cmd.exe /D /V:OFF /S /C "<payload>"`.
 pub fn build_batch_payload(script: &Path, args: &[String]) -> Result<String, &'static str> {
     let normalized = strip_verbatim_if_equivalent(script);
-    let script_str = normalized.to_string_lossy();
-    if !cmd_batch_text_supported(&script_str) {
+    let raw_script_str = normalized.to_string_lossy();
+    let script_str = trim_non_verbatim_trailing_dots_and_spaces(&raw_script_str);
+    if script_str.is_empty()
+        || raw_script_str.ends_with('\\')
+        || script_str.ends_with('\\')
+        || !cmd_batch_text_supported(script_str)
+    {
         return Err(BATCH_PATH_UNSUPPORTED);
     }
     for arg in args {
@@ -208,13 +221,7 @@ fn append_bat_arg(out: &mut String, arg: &str) {
 pub fn build_escaped_batch_payload(script: &Path, args: &[String]) -> Result<String, &'static str> {
     let normalized = strip_verbatim_if_equivalent(script);
     let raw_script_str = normalized.to_string_lossy();
-    let is_verbatim_or_device =
-        raw_script_str.starts_with(r"\\?\") || raw_script_str.starts_with(r"\\.\");
-    let script_str = if is_verbatim_or_device {
-        raw_script_str.as_ref()
-    } else {
-        raw_script_str.trim_end_matches(['.', ' '])
-    };
+    let script_str = trim_non_verbatim_trailing_dots_and_spaces(&raw_script_str);
     if script_str.is_empty()
         || raw_script_str.ends_with('\\')
         || script_str.ends_with('\\')
@@ -323,6 +330,16 @@ mod tests {
         assert_eq!(
             build_escaped_batch_payload(Path::new(r"C:\dir\tool.cmd "), &["one,two".to_owned()])
                 .expect("trailing space trimmed on non-verbatim batch path"),
+            r#""C:\dir\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_batch_payload(Path::new(r"C:\dir\tool.cmd."), &["one,two".to_owned()])
+                .expect("strict batch payload trims trailing dot on non-verbatim path"),
+            r#""C:\dir\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_batch_payload(Path::new(r"C:\dir\tool.cmd "), &["one,two".to_owned()])
+                .expect("strict batch payload trims trailing space on non-verbatim path"),
             r#""C:\dir\tool.cmd" "one,two""#
         );
 
