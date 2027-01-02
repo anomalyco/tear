@@ -119,7 +119,7 @@ export class TearWebSocket extends EventTarget {
   halfOpen = defaults.halfOpen;
   /** A listener that throws keeps the event from those after it, and its error goes to whoever dispatched the event. */
   readonly throwStops = defaults.throwStops;
-  /** The peer closed it and the platform left the answer to the app, which can still send and close. */
+  /** The peer closed it and the platform left the answer to the app, which can still send and close. Also a hibernatable one that's lost. */
   private unanswered = false;
   private localAttachment: unknown = null;
   /** Tags assigned by a host before hibernation takes over (`Object.assign` in the agents SDK). */
@@ -420,7 +420,7 @@ export class TearWebSocket extends EventTarget {
   close(code?: number, reason?: string): void {
     if (code !== undefined) validateCloseCode(code);
     else if (reason !== undefined) throw new DOMException("If you specify a WebSocket close reason, you must also specify a code.", "InvalidAccessError");
-    if (this.done) return;
+    if (this.done || gone.has(this)) return;
     this.readyState = this.unanswered ? READY_CLOSED : READY_CLOSING;
     this.pending.push({ close: [code ?? NO_CLOSE_CODE, reason ?? ""] });
     this.flush();
@@ -438,8 +438,8 @@ export class TearWebSocket extends EventTarget {
   }
 
   /**
-   * The peer closed `ws`, a hibernatable one. It can't survive an eviction now, so the platform
-   * forgets it and it keeps its attachment itself. `unanswered`: the app can still send, and close it.
+   * The peer closed `ws`, a hibernatable one, or its connection was lost. It can't survive an eviction
+   * now, so the platform forgets it and it keeps its attachment itself. `unanswered`: the app can still send, and close it.
    * Static, and it reads the attachment itself: PartyServer puts its own attachment methods on the socket.
    */
   static closedByPeer(ws: TearWebSocket, unanswered: boolean): void {
@@ -459,13 +459,19 @@ export class TearWebSocket extends EventTarget {
   /**
    * The peer closed: `close` listeners run, each behind a wrapper that can keep a throw.
    * `unanswered`: the platform sends no close back, so the app can still send, and close it.
+   * A lost connection (1006) changes `readyState` only after them, as on workerd, where the app's
+   * `close()` in the event still counts, except on a stub's socket (`stub`).
    */
-  closed(code: number, reason: string, wasClean: boolean, unanswered = false): void {
-    this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
+  closed(code: number, reason: string, wasClean: boolean, unanswered = false, stub = false): void {
+    const lost = code === 1006;
+    if (lost && stub && !this.done) gone.add(this);
+    if (!lost) this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
     this.unanswered = unanswered;
     const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };
     Object.assign(ev, { code, reason, wasClean });
     super.dispatchEvent(ev);
+    if (lost && !this.done) gone.add(this);
+    if (lost) this.readyState = gone.has(this) ? READY_CLOSING : READY_CLOSED;
   }
 
   /** A listener threw `err`, which ends the connection: `error` listeners run, as workerd's. */

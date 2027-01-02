@@ -190,6 +190,8 @@ A `message` listener that throws gets the socket an `error` event and ends the c
 
 `ws.accept({ allowHalfOpen })` overrides the second for one socket: `true` leaves the answer to the app, `false` to the platform.
 
+A connection that's lost (the other side is reset, evicted or cut off) gives one `close` event with code 1006, unless the other side had already closed it. As on workerd, at any date, the socket's `readyState` is still 1 in that event and 2 after it (2 in both for one accepted with `ctx.acceptWebSocket`), and `send()` does nothing. `send()` throws if the app closed the socket, before the connection was lost or in that event, so a room that keeps such a socket fails on its next broadcast. On a stub's WebSocket, `close()` in the event does nothing. What the app does in the event can differ: workerd may find the connection gone and also fire `error`, and after a `send()` its `readyState` is then 3, where tear fires no `error` and stays at 2. And if the other side had sent messages, workerd sometimes ignores a `close()` in the event, where tear always counts it.
+
 With no date, all three are on: `wrangler dev` then uses its newest date too. The rest of the emulation is the same for every date.
 
 None of this changes the handlers of a socket accepted with `ctx.acceptWebSocket`. Its `webSocketMessage` always gets an `ArrayBuffer`, and its close is always the app's to answer.

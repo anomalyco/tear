@@ -308,6 +308,8 @@ interface DoNode extends SocketOwner {
   purge: boolean;
   /** A `blockConcurrencyWhile` callback threw: the object is reset once this turn of it ends. */
   failed: { readonly err: unknown } | null;
+  /** A hibernatable socket whose connection was lost, in the first turn of its `webSocketClose`: `getWebSockets()` still gives it. */
+  losing: SocketState | null;
   /** An alarm fired and no event has reached the instance since: a failing constructor fails it too. */
   alarmFired: boolean;
   wire: Wire;
@@ -1531,6 +1533,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       generation: 0,
       purge: false,
       failed: null,
+      losing: null,
       alarmFired: false,
       wire: null as unknown as Wire,
       instance: null,
@@ -1632,8 +1635,8 @@ export class CloudflarePlatform implements PlatformAdapter {
         ws.hibernatable = { tags: [...tags], owner: d };
       },
       getWebSockets: (tag) =>
-        [...d.sockets.values()]
-          .filter((s) => s.live !== true && s.closing !== true && s.unlisted !== true && (tag === undefined || s.tags.includes(tag)))
+        [...d.sockets.values(), ...(d.losing === null ? [] : [d.losing])]
+          .filter((s) => s.live !== true && (s.closing !== true || s === d.losing) && s.unlisted !== true && (tag === undefined || s.tags.includes(tag)))
           .map((s) => this.socketFor(t, d, s)),
       getTags: (ws) => {
         if (!(ws instanceof TearWebSocket)) throw new TypeError("getTags() takes a WebSocket");
@@ -1760,10 +1763,10 @@ export class CloudflarePlatform implements PlatformAdapter {
     this.sendFrom(t, o.name, { conn, from: o.name, to: peer, kind: "ws-accept", protocol: ws.protocol });
     ws.bind(conn, {
       send: (body) => {
-        if (o.sockets.has(conn)) this.sendFrom(t, o.name, { conn, from: o.name, to: peer, kind: "ws-message", body });
+        if (o.sockets.get(conn) === s) this.sendFrom(t, o.name, { conn, from: o.name, to: peer, kind: "ws-message", body });
       },
       close: (code, reason) => {
-        if (!o.sockets.has(conn) || s.closing === true) return;
+        if (o.sockets.get(conn) !== s || s.closing === true) return;
         s.closing = true;
         this.sendFrom(t, o.name, { conn, from: o.name, to: peer, kind: "ws-close", code, reason });
         if (s.unanswered !== true) return;
@@ -1868,11 +1871,10 @@ export class CloudflarePlatform implements PlatformAdapter {
     const ws = wrappers.get(s.conn);
     if (ws === undefined) return;
     // Once the peer closed it, only the app's answer is left. What can still come is that the connection
-    // was lost: the socket ends here, with no second event.
+    // was lost: nothing the app sends leaves any more, and there's no second event.
     if (s.unanswered === true) {
       o.sockets.delete(s.conn);
       wrappers.delete(s.conn);
-      ws.readyState = 3;
       return;
     }
     // `ctx.abort()` throws too, but has closed the object's sockets by then.
@@ -1890,10 +1892,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const peerFirst = ev.wasClean && s.closing !== true;
     if (peerFirst && ws.halfOpen) s.unanswered = true;
     else if (peerFirst) s.answering = { code: ev.code, reason: ev.reason };
-    else {
-      o.sockets.delete(s.conn);
-      ws.readyState = 3;
-    }
+    else o.sockets.delete(s.conn);
     const threw = await this.liveCall(t, o, "webSocketClose", ws, () => ws.closed(ev.code, ev.reason, ev.wasClean, s.unanswered));
     if (s.answering !== undefined) this.answerClose(t, o, s, ws);
     else if (s.unanswered !== true) wrappers.delete(s.conn);
@@ -2065,12 +2064,14 @@ export class CloudflarePlatform implements PlatformAdapter {
         // The peer closed first: as on workerd, whatever the date, only the app answers. The peer waits
         // until it calls ws.close(), or until the object is evicted or reset.
         const peerFirst = s.closing !== true && ev.wasClean;
-        TearWebSocket.closedByPeer(ws, peerFirst);
+        // The app sees a lost connection as it does such a close, but nothing it sends leaves any more.
+        TearWebSocket.closedByPeer(ws, s.closing !== true);
         d.store.removeSocket(s.conn);
         if (peerFirst) {
           s.unanswered = true;
           after = () => this.noteUnanswered(t, d, s);
         } else d.sockets.delete(s.conn);
+        if (ev.code === 1006) d.losing = s;
       }
       await this.call(
         t,
@@ -2089,6 +2090,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       );
       // workerd stops listing it after the handler's first turn, even if the handler goes on.
       if (s.unanswered === true) s.unlisted = true;
+      d.losing = null;
       return;
     }
     await this.wake(t, d);
