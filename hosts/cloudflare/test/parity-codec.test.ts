@@ -4,7 +4,11 @@
  * the raw bytes of a `Uint8Array`. Values that already round-trip are pinned as regressions.
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { deserializeStructured, serializeStructured } from "../src/codec.ts";
+import { DoStore } from "../src/index.ts";
 
 const roundTrip = <T>(value: T): T => deserializeStructured(serializeStructured(value)) as T;
 
@@ -71,5 +75,76 @@ describe("parity: codec invalid dates and Float16Array", () => {
     expect(rt.cyclic.self).toBe(rt.cyclic);
     expect(rt.when).toBeInstanceOf(Date);
     expect(rt.when.getTime()).toBe(99);
+  });
+});
+
+describe("parity: codec identity of dates, patterns and buffers", () => {
+  // What structuredClone gives is what workerd's storage gives.
+  const values: [string, () => object][] = [
+    ["Date", () => new Date(1700000000000)],
+    ["RegExp", () => /a+/gi],
+    ["ArrayBuffer", () => new Uint8Array([1, 2, 3, 4]).buffer],
+    ["Uint8Array", () => new Uint8Array([1, 2, 3, 4])],
+    ["subarray", () => new Uint16Array([1, 2, 3, 4]).subarray(1, 3)],
+    ["DataView", () => new DataView(new ArrayBuffer(8), 2, 4)],
+    ["Buffer", () => Buffer.from("tear")],
+  ];
+
+  test("through Durable Object storage, one that appears twice comes back as one object", () => {
+    const store = new DoStore(join(mkdtempSync(join(tmpdir(), "tear-cf-")), "identity.sqlite"));
+    for (const [name, make] of values) {
+      const value = make();
+      store.put(name, { list: [value, value], map: new Map([["k", value]]), other: make() });
+      const out = store.get(name) as { list: object[]; map: Map<string, object>; other: object };
+      expect(out.list[0], name).toBe(out.list[1]!);
+      expect(out.map.get("k"), name).toBe(out.list[0]!);
+      expect(out.other, name).not.toBe(out.list[0]!);
+      expect(out.list[0], name).toEqual(structuredClone(name === "Buffer" ? new Uint8Array(value as Buffer) : value));
+      expect(out.other, name).toEqual(out.list[0]!);
+    }
+    store.close();
+  });
+
+  test("a change to one shows in the other", () => {
+    const when = new Date(5);
+    const bytes = new Uint8Array([1, 2]);
+    const out = roundTrip({ a: when, b: when, c: bytes, d: bytes });
+    out.a.setTime(7);
+    out.c[0] = 9;
+    expect(out.b.getTime()).toBe(7);
+    expect(out.d[0]).toBe(9);
+  });
+
+  test("views over one buffer, and the buffer itself, decode over one buffer", () => {
+    const buffer = new ArrayBuffer(8);
+    const value = { head: new Uint8Array(buffer, 0, 4), tail: new Uint8Array(buffer, 4), words: new Uint16Array(buffer), view: new DataView(buffer, 2, 2), buffer };
+    for (const out of [roundTrip(value), structuredClone(value)]) {
+      expect(new Set([out.head.buffer, out.tail.buffer, out.words.buffer, out.view.buffer, out.buffer]).size).toBe(1);
+      expect([out.head, out.tail, out.words, out.view].map((v) => [v.constructor.name, v.byteOffset, v.byteLength])).toEqual([
+        ["Uint8Array", 0, 4],
+        ["Uint8Array", 4, 4],
+        ["Uint16Array", 0, 8],
+        ["DataView", 2, 2],
+      ]);
+      out.words[2] = 0x0101;
+      expect([...out.tail]).toEqual([1, 1, 0, 0]);
+    }
+  });
+
+  test("Buffers from one pool are stored without the bytes around them", () => {
+    expect(serializeStructured([Buffer.from("one"), Buffer.from("two")])).toBe(
+      '[{"$tear_sc":"view","t":"Uint8Array","v":"b25l"},{"$tear_sc":"view","t":"Uint8Array","v":"dHdv"}]',
+    );
+  });
+
+  test("a value without repeats is written as before, and lastIndex is 0 as structuredClone gives it", () => {
+    expect(serializeStructured([new Date(1), /a/g, new ArrayBuffer(1)])).toBe(
+      '[{"$tear_sc":"date","v":1},{"$tear_sc":"regexp","s":"a","f":"g"},{"$tear_sc":"ab","v":"AA=="}]',
+    );
+    const pattern = /a+/g;
+    pattern.lastIndex = 3;
+    const [first, second] = roundTrip([pattern, pattern]);
+    expect(first).toBe(second!);
+    expect(first!.lastIndex).toBe(structuredClone(pattern).lastIndex);
   });
 });
