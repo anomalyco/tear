@@ -261,14 +261,28 @@ test("a late rejection keeps the reporter of the dispatch that invoked its liste
   expect(failed).toEqual(["close:Error: close boom", "message:Error: late message boom"]);
 });
 
+test("WebSocket and a socket have both of workerd's names for each ready state", () => {
+  installPlatformGlobals();
+  try {
+    for (const target of [WebSocket, WebSocket.prototype, new TearWebSocket("pair")]) {
+      expect(["", "READY_STATE_"].map((prefix) => ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].map((name) => Reflect.get(target, prefix + name)))).toEqual([
+        [0, 1, 2, 3],
+        [0, 1, 2, 3],
+      ]);
+    }
+  } finally {
+    uninstallPlatformGlobals();
+  }
+});
+
 for (const first of ["the platform", "the hooks"]) {
-  test(`undoing the WebSocket.prototype patch leaves both prototypes as they were when ${first} came first and went first`, () => {
+  test(`undoing the WebSocket.prototype patch leaves both classes as they were when ${first} came first and went first`, () => {
     const holder = {};
-    const native = WebSocket.prototype;
+    const native = WebSocket;
     installHooks(holder);
-    const hooked = WebSocket.prototype;
+    const hooked = WebSocket;
     uninstallHooks(holder);
-    const members = () => [native, hooked].map((proto) => Object.getOwnPropertyDescriptors(proto));
+    const members = () => [native, native.prototype, hooked, hooked.prototype].map((target) => Object.getOwnPropertyDescriptors(target));
     const before = members();
     const platform = [installPlatformGlobals, uninstallPlatformGlobals] as const;
     const hooks = [() => installHooks(holder), () => uninstallHooks(holder)] as const;
