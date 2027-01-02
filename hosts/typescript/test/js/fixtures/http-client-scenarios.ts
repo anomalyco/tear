@@ -94,6 +94,15 @@ export const SCENARIOS: Record<string, Scenario> = {
   },
   "timeout-cleared-after-success": { route: "/ok", opts: { timeout: 500 }, settle: 900 },
   "timeout-reset-by-activity": { route: "/chunks", opts: { timeout: 1100 } },
+  "timeout-unread": { route: "/ok", unread: true, opts: { timeout: 500 }, onResponse: (res, _req, c) => c.after(900, () => (c.mark("read"), res.resume())) },
+  "timeout-unread-late-end": {
+    route: "/lateend",
+    ms: 400,
+    unread: true,
+    opts: { timeout: 600 },
+    setup: destroyOnTimeout,
+    onResponse: (res, _req, c) => c.after(800, () => c.mark(`complete=${res.complete}`)),
+  },
   "signal-already-aborted": { route: "/ok", opts: { signal: AbortSignal.abort() } },
   "signal-aborted-later": { route: "/slow", ms: 1500, opts: withSignal, setup: (_r, c, s) => c.after(400, () => (c.mark("signal.abort"), s.ac!.abort())) },
   "signal-detached-read": { route: "/ok", opts: withSignal, settle: 800, setup: checkSignalDetached },
@@ -286,6 +295,10 @@ function handler(slog: (id: string, ev: string) => void): (req: any, res: any) =
     else if (route === "/echo") res.end(`${req.method} ${req.url} ${req.headers.authorization}`);
     else if (route === "/slow") setTimeout(() => res.end("slow"), ms);
     else if (route === "/slowstream") slowStream(res, ms);
+    else if (route === "/lateend") {
+      res.writeHead(200, { "content-type": "text/plain" }).write("a");
+      setTimeout(() => res.end(), ms);
+    }
     else if (route === "/hold") res.writeHead(200, { "content-type": "text/plain" }).write("a");
     else if (route === "/buffered") {
       req.resume().on("end", () => res.end("ok"));

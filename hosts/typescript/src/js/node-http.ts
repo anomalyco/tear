@@ -543,7 +543,8 @@ export class TearClientRequest extends EventEmitter {
           stopped: () => this.destroyed,
           chunk: () => this.touch(),
           done: () => {
-            this.clearTimer();
+            // An unread response still times out: the connection is the request's until `end`.
+            this.touch();
             if (!this.shouldKeepAlive) setImmediate(() => this.connectionClosed());
           },
           fail: (err) => this.connectionClosed(isFetchReset(err) ? resetError("aborted") : err),
