@@ -1,6 +1,6 @@
 #![cfg(target_os = "windows")]
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{c_void, OsStr, OsString};
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,13 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 
 const CP_UTF8: u32 = 65001;
 const CP_GB18030: u32 = 54936;
-const EXPECTED_EPOCH_MS: u64 = TEAR_DEFAULT_EPOCH_NS / 1_000_000;
+
+/// Distinct non-default virtual epoch (`2028-05-06T07:08:09.123Z`) so a child or
+/// grandchild that fails to attach to the shared SHM page and falls back to
+/// `g_default_shm` (`TEAR_DEFAULT_EPOCH_NS`) cannot pass by coincidence.
+const TEST_EPOCH_MS: u64 = 1_841_209_689_123;
+const TEST_EPOCH_NS: u64 = TEST_EPOCH_MS * 1_000_000;
+const _: () = assert!(TEST_EPOCH_NS != TEAR_DEFAULT_EPOCH_NS);
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -32,6 +38,32 @@ extern "system" {
         lp_default_char: *const u8,
         lp_used_default_char: *mut i32,
     ) -> i32;
+    fn CreateFileW(
+        lp_file_name: *const u16,
+        dw_desired_access: u32,
+        dw_share_mode: u32,
+        lp_security_attributes: *mut c_void,
+        dw_creation_disposition: u32,
+        dw_flags_and_attributes: u32,
+        h_template_file: *mut c_void,
+    ) -> *mut c_void;
+    fn CreateFileMappingW(
+        h_file: *mut c_void,
+        lp_file_mapping_attributes: *mut c_void,
+        fl_protect: u32,
+        dw_maximum_size_high: u32,
+        dw_maximum_size_low: u32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn MapViewOfFile(
+        h_file_mapping_object: *mut c_void,
+        dw_desired_access: u32,
+        dw_file_offset_high: u32,
+        dw_file_offset_low: u32,
+        dw_number_of_bytes_to_map: usize,
+    ) -> *mut c_void;
+    fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
 }
 
 struct TempDirGuard {
@@ -81,10 +113,30 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Prefer the binaries compiled by this workspace build (`OUT_DIR`) over ambient
+/// `TEAR_DET_LIB` / `TEAR_LAUNCH_EXE` env vars that could point to another worktree.
+fn built_tear_det_dll() -> PathBuf {
+    let p = PathBuf::from(env!("TEAR_DET_LIB_PATH"));
+    if p.is_file() {
+        return p;
+    }
+    libtear_det_path().expect("tear_det.dll must exist")
+}
+
+fn built_tear_launch_exe() -> PathBuf {
+    let p = PathBuf::from(env!("TEAR_LAUNCH_PATH"));
+    if p.is_file() {
+        return p;
+    }
+    tear_launch_path().expect("tear_launch.exe must exist")
+}
+
 fn extended_path(path: &Path) -> PathBuf {
     let s = path.as_os_str().to_string_lossy().replace('/', "\\");
     if s.starts_with(r"\\?\") {
         PathBuf::from(s)
+    } else if let Some(rest) = s.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{rest}"))
     } else {
         PathBuf::from(format!(r"\\?\{s}"))
     }
@@ -103,7 +155,7 @@ fn wide_nul(s: &OsStr) -> Vec<u16> {
 ///    how short `CARGO_TARGET_TMPDIR` is; and
 /// 2. At least `min_segments` directory segments are added so that even on NTFS volumes
 ///    with 8.3 short-name generation enabled (where each segment shrinks to `XXXXXXXX\`,
-///    9 chars), the 8.3 short path itself still exceeds `MAX_PATH` (260).
+///    9 chars), the 8.3 short path itself still exceeds `MAX_PATH` (260) or 512 WCHARs.
 fn build_deep_dir_above(
     base: &Path,
     leaf_name: &str,
@@ -155,38 +207,104 @@ fn can_represent_in_acp_losslessly(s: &OsStr, acp: u32) -> bool {
     }
 }
 
-fn has_acp_representable_short_path(path: &Path, acp: u32) -> bool {
-    let wide = wide_nul(path.as_os_str());
-    let need = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
-    if need == 0 {
-        return false;
-    }
-    let mut buf = vec![0u16; need as usize];
-    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), need) };
-    if written == 0 || written >= need {
-        return false;
-    }
-    let short_os = OsString::from_wide(&buf[..written as usize]);
-    can_represent_in_acp_losslessly(&short_os, acp)
+fn query_short_path_os(path: &Path) -> Option<OsString> {
+    let try_query = |candidate: &Path| -> Option<OsString> {
+        let wide = wide_nul(candidate.as_os_str());
+        let need = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+        if need == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; need as usize];
+        let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), need) };
+        if written == 0 || written >= need {
+            return None;
+        }
+        Some(OsString::from_wide(&buf[..written as usize]))
+    };
+
+    try_query(path).or_else(|| {
+        let ext = extended_path(path);
+        if ext != path {
+            try_query(&ext)
+        } else {
+            None
+        }
+    })
 }
 
-fn read_shm_u64(shm_path: &Path, offset: usize) -> u64 {
-    let bytes = fs::read(shm_path).expect("read shm backing file");
-    assert!(
-        bytes.len() >= offset + 8,
-        "shm file too short: {} < {}",
-        bytes.len(),
-        offset + 8
-    );
-    u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap())
+fn has_acp_representable_short_path(path: &Path, acp: u32) -> bool {
+    query_short_path_os(path)
+        .is_some_and(|short_os| can_represent_in_acp_losslessly(&short_os, acp))
+}
+
+/// Reads `cnt_inline_fail` directly from a coherent read-only `MapViewOfFile` view of the
+/// shared SHM section (avoiding `fs::read` / `ReadFile` cache incoherence against mmap writes).
+fn read_mapped_inline_fail(shm_path: &Path) -> u64 {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const PAGE_READONLY: u32 = 0x02;
+    const FILE_MAP_READ: u32 = 0x0004;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    let wide = wide_nul(shm_path.as_os_str());
+    let map_size = std::mem::size_of::<TearShmRaw>();
+
+    unsafe {
+        let file = CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_ALL,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(
+            file,
+            INVALID_HANDLE_VALUE,
+            "CreateFileW failed for SHM {}: {}",
+            shm_path.display(),
+            std::io::Error::last_os_error()
+        );
+
+        let mapping = CreateFileMappingW(
+            file,
+            std::ptr::null_mut(),
+            PAGE_READONLY,
+            0,
+            map_size as u32,
+            std::ptr::null(),
+        );
+        let _ = CloseHandle(file);
+        assert!(
+            !mapping.is_null(),
+            "CreateFileMappingW failed for SHM {}: {}",
+            shm_path.display(),
+            std::io::Error::last_os_error()
+        );
+
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, map_size);
+        let _ = CloseHandle(mapping);
+        assert!(
+            !view.is_null(),
+            "MapViewOfFile failed for SHM {}: {}",
+            shm_path.display(),
+            std::io::Error::last_os_error()
+        );
+
+        let val = (&*(view as *const TearShmRaw))
+            .cnt_inline_fail
+            .load(Ordering::SeqCst);
+        let _ = UnmapViewOfFile(view);
+        val
+    }
 }
 
 fn read_exec_and_inline_fail(shm: &TearShm) -> (u64, u64) {
-    let execve = read_shm_u64(shm.path(), std::mem::offset_of!(TearShmRaw, cnt_execve));
-    let inline_fail = read_shm_u64(
-        shm.path(),
-        std::mem::offset_of!(TearShmRaw, cnt_inline_fail),
-    );
+    let execve = shm.telemetry().execve;
+    let inline_fail = read_mapped_inline_fail(shm.path());
     (execve, inline_fail)
 }
 
@@ -214,6 +332,23 @@ fn parse_reading(token: &str, expected_label: &str) -> ProbeReading {
     }
 }
 
+/// Builds a `tear_launch.exe` command isolated from ambient host `TEAR_*` overrides.
+fn build_isolated_launch_cmd(launch: &Path, dll_arg: &OsStr, shm: &TearShm) -> Command {
+    let mut cmd = Command::new(launch);
+    cmd.env_remove("TEAR_NO_CHILD_PRELOAD")
+        .env_remove("TEAR_HOOKS_OFF")
+        .env_remove("TEAR_HOOKS_ON")
+        .env_remove("TEAR_PID_MODE")
+        .env_remove("TEAR_DET_SUMMARY")
+        .env("TEAR_PID_MODE", "unique")
+        .arg("--dll")
+        .arg(dll_arg)
+        .arg("--shm")
+        .arg(shm.path())
+        .arg("--");
+    cmd
+}
+
 /// Runs a 3-level process tree under `tear_launch.exe`:
 ///   parent (node) -> child (node) -> grandchild (node)
 /// Each level reports `Date.now()` and `process.pid`.
@@ -232,12 +367,7 @@ fn run_three_level_node_probe(
         "console.log('parent=' + Date.now() + ':' + process.pid + ' ' + c);"
     );
 
-    Command::new(launch)
-        .arg("--dll")
-        .arg(dll_arg)
-        .arg("--shm")
-        .arg(shm.path())
-        .arg("--")
+    build_isolated_launch_cmd(launch, dll_arg, shm)
         .args(["node", "-e", script])
         .output()
         .expect("run 3-level node child-injection probe via tear_launch")
@@ -253,12 +383,7 @@ fn run_two_level_node_probe(launch: &Path, dll_arg: &OsStr, shm: &TearShm) -> st
         "console.log('parent=' + Date.now() + ':' + process.pid + ' ' + c);"
     );
 
-    Command::new(launch)
-        .arg("--dll")
-        .arg(dll_arg)
-        .arg("--shm")
-        .arg(shm.path())
-        .arg("--")
+    build_isolated_launch_cmd(launch, dll_arg, shm)
         .args(["node", "-e", script])
         .output()
         .expect("run 2-level node child-injection probe via tear_launch")
@@ -266,8 +391,8 @@ fn run_two_level_node_probe(launch: &Path, dll_arg: &OsStr, shm: &TearShm) -> st
 
 #[test]
 fn overlong_dll_path_reinjects_child_and_grandchild_processes() {
-    let launch = tear_launch_path().expect("tear_launch.exe must exist");
-    let dll = libtear_det_path().expect("tear_det.dll must exist");
+    let launch = built_tear_launch_exe();
+    let dll = built_tear_det_dll();
     let guard = TempDirGuard::new("overlong_tree");
 
     let deep_dir = build_deep_dir_above(guard.path(), "tear_det.dll", 300, 30);
@@ -279,8 +404,15 @@ fn overlong_dll_path_reinjects_child_and_grandchild_processes() {
         "expected >300 UTF-16 code units, got {}",
         utf16_len(&deep_dll)
     );
+    let candidate_len = query_short_path_os(&deep_dll)
+        .map(|s| s.encode_wide().count())
+        .unwrap_or_else(|| utf16_len(&deep_dll));
+    assert!(
+        candidate_len > 260,
+        "resolved DLL path candidate must still exceed MAX_PATH (260), got {candidate_len}"
+    );
 
-    let shm = TearShm::create_temp(42, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+    let shm = TearShm::create_temp(42, TEST_EPOCH_NS, DetMode::Patch, TimerMode::Off)
         .expect("create shm");
 
     let out = run_three_level_node_probe(&launch, deep_dll.as_os_str(), &shm);
@@ -305,29 +437,23 @@ fn overlong_dll_path_reinjects_child_and_grandchild_processes() {
     let (cnt_execve, cnt_inline_fail) = read_exec_and_inline_fail(&shm);
 
     assert_eq!(
-        parent.now_ms, EXPECTED_EPOCH_MS,
-        "parent must receive virtual clock; stdout={stdout:?} stderr={stderr:?}"
+        parent.now_ms, TEST_EPOCH_MS,
+        "parent must receive non-default virtual clock; stdout={stdout:?} stderr={stderr:?}"
     );
     assert_eq!(
-        child.now_ms, EXPECTED_EPOCH_MS,
-        "child must receive virtual clock (not real wall clock) when DLL path > MAX_PATH; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail} stdout={stdout:?} stderr={stderr:?}"
+        child.now_ms, TEST_EPOCH_MS,
+        "child must receive non-default virtual clock when DLL path > MAX_PATH; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail} stdout={stdout:?} stderr={stderr:?}"
     );
     assert_eq!(
-        grandchild.now_ms, EXPECTED_EPOCH_MS,
-        "grandchild must receive virtual clock when DLL path > MAX_PATH; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail} stdout={stdout:?} stderr={stderr:?}"
+        grandchild.now_ms, TEST_EPOCH_MS,
+        "grandchild must receive non-default virtual clock when DLL path > MAX_PATH; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail} stdout={stdout:?} stderr={stderr:?}"
     );
     assert_eq!(parent.pid, 4242, "parent should receive root vpid 4242");
-    assert_ne!(
-        child.pid, parent.pid,
-        "child should receive a distinct child vpid"
-    );
-    assert_ne!(
-        grandchild.pid, child.pid,
-        "grandchild should receive a distinct grandchild vpid"
-    );
-    assert!(
-        cnt_execve >= 2,
-        "expected at least 2 child CreateProcess hooks (parent->child->grandchild), got {cnt_execve}"
+    assert_eq!(child.pid, 4243, "child should receive vpid 4243");
+    assert_eq!(grandchild.pid, 4244, "grandchild should receive vpid 4244");
+    assert_eq!(
+        cnt_execve, 2,
+        "expected exactly 2 child CreateProcess hooks (parent->child->grandchild), got {cnt_execve}"
     );
     assert_eq!(
         cnt_inline_fail, 0,
@@ -338,8 +464,8 @@ fn overlong_dll_path_reinjects_child_and_grandchild_processes() {
 
 #[test]
 fn overlong_extended_prefix_dll_path_reinjects_child_process() {
-    let launch = tear_launch_path().expect("tear_launch.exe must exist");
-    let dll = libtear_det_path().expect("tear_det.dll must exist");
+    let launch = built_tear_launch_exe();
+    let dll = built_tear_det_dll();
     let guard = TempDirGuard::new("overlong_ext_prefix");
 
     // Use at least 64 nested segments (64 * 9 = 576 > 512 even when NTFS 8.3 short names are
@@ -355,8 +481,15 @@ fn overlong_extended_prefix_dll_path_reinjects_child_process() {
         "expected extended path >554 UTF-16 code units, got {}",
         utf16_len(&ext_dll)
     );
+    let candidate_len = query_short_path_os(&ext_dll)
+        .map(|s| s.encode_wide().count())
+        .unwrap_or_else(|| utf16_len(&ext_dll));
+    assert!(
+        candidate_len > 512,
+        "final resolved DLL path candidate must exceed 512 UTF-16 code units to exercise GetModuleFileNameW growth, got {candidate_len}"
+    );
 
-    let shm = TearShm::create_temp(42, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+    let shm = TearShm::create_temp(42, TEST_EPOCH_NS, DetMode::Patch, TimerMode::Off)
         .expect("create shm");
 
     let out = run_three_level_node_probe(&launch, ext_dll.as_os_str(), &shm);
@@ -379,27 +512,21 @@ fn overlong_extended_prefix_dll_path_reinjects_child_process() {
     let grandchild = parse_reading(tokens[2], "grandchild");
     let (cnt_execve, cnt_inline_fail) = read_exec_and_inline_fail(&shm);
 
-    assert_eq!(parent.now_ms, EXPECTED_EPOCH_MS);
+    assert_eq!(parent.now_ms, TEST_EPOCH_MS);
     assert_eq!(
-        child.now_ms, EXPECTED_EPOCH_MS,
-        "child must receive virtual clock for \\\\?\\ overlong DLL path; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail} stdout={stdout:?} stderr={stderr:?}"
+        child.now_ms, TEST_EPOCH_MS,
+        "child must receive non-default virtual clock for \\\\?\\ overlong DLL path; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail} stdout={stdout:?} stderr={stderr:?}"
     );
     assert_eq!(
-        grandchild.now_ms, EXPECTED_EPOCH_MS,
-        "grandchild must receive virtual clock for \\\\?\\ overlong DLL path; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail} stdout={stdout:?} stderr={stderr:?}"
+        grandchild.now_ms, TEST_EPOCH_MS,
+        "grandchild must receive non-default virtual clock for \\\\?\\ overlong DLL path; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail} stdout={stdout:?} stderr={stderr:?}"
     );
     assert_eq!(parent.pid, 4242, "parent should receive root vpid 4242");
-    assert_ne!(
-        child.pid, parent.pid,
-        "child should receive a distinct child vpid"
-    );
-    assert_ne!(
-        grandchild.pid, child.pid,
-        "grandchild should receive a distinct grandchild vpid"
-    );
-    assert!(
-        cnt_execve >= 2,
-        "expected at least 2 child CreateProcess hooks (parent->child->grandchild), got {cnt_execve}"
+    assert_eq!(child.pid, 4243, "child should receive vpid 4243");
+    assert_eq!(grandchild.pid, 4244, "grandchild should receive vpid 4244");
+    assert_eq!(
+        cnt_execve, 2,
+        "expected exactly 2 child CreateProcess hooks (parent->child->grandchild), got {cnt_execve}"
     );
     assert_eq!(cnt_inline_fail, 0);
     guard.cleanup();
@@ -407,8 +534,8 @@ fn overlong_extended_prefix_dll_path_reinjects_child_process() {
 
 #[test]
 fn space_and_unicode_dll_paths_reinject_child_process() {
-    let launch = tear_launch_path().expect("tear_launch.exe must exist");
-    let dll = libtear_det_path().expect("tear_det.dll must exist");
+    let launch = built_tear_launch_exe();
+    let dll = built_tear_det_dll();
     let guard = TempDirGuard::new("space_unicode");
     let acp = unsafe { GetACP() };
 
@@ -419,7 +546,7 @@ fn space_and_unicode_dll_paths_reinject_child_process() {
         let space_dll = space_dir.join("tear_det.dll");
         fs::copy(&dll, &space_dll).expect("copy tear_det.dll");
 
-        let shm = TearShm::create_temp(42, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        let shm = TearShm::create_temp(42, TEST_EPOCH_NS, DetMode::Patch, TimerMode::Off)
             .expect("create shm");
         let out = run_two_level_node_probe(&launch, space_dll.as_os_str(), &shm);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -435,9 +562,11 @@ fn space_and_unicode_dll_paths_reinject_child_process() {
         let child = parse_reading(tokens[1], "child");
         let (cnt_execve, cnt_inline_fail) = read_exec_and_inline_fail(&shm);
 
-        assert_eq!(parent.now_ms, EXPECTED_EPOCH_MS);
-        assert_eq!(child.now_ms, EXPECTED_EPOCH_MS);
-        assert!(cnt_execve >= 1);
+        assert_eq!(parent.now_ms, TEST_EPOCH_MS);
+        assert_eq!(child.now_ms, TEST_EPOCH_MS);
+        assert_eq!(parent.pid, 4242);
+        assert_eq!(child.pid, 4243);
+        assert_eq!(cnt_execve, 1);
         assert_eq!(cnt_inline_fail, 0);
     }
 
@@ -452,7 +581,7 @@ fn space_and_unicode_dll_paths_reinject_child_process() {
         let cn_supported = can_represent_in_acp_losslessly(cn_dll.as_os_str(), acp)
             || has_acp_representable_short_path(&cn_dll, acp);
 
-        let shm = TearShm::create_temp(42, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        let shm = TearShm::create_temp(42, TEST_EPOCH_NS, DetMode::Patch, TimerMode::Off)
             .expect("create shm");
         let out = run_two_level_node_probe(&launch, cn_dll.as_os_str(), &shm);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -469,12 +598,14 @@ fn space_and_unicode_dll_paths_reinject_child_process() {
             let child = parse_reading(tokens[1], "child");
             let (cnt_execve, cnt_inline_fail) = read_exec_and_inline_fail(&shm);
 
-            assert_eq!(parent.now_ms, EXPECTED_EPOCH_MS);
+            assert_eq!(parent.now_ms, TEST_EPOCH_MS);
             assert_eq!(
-                child.now_ms, EXPECTED_EPOCH_MS,
-                "child must receive virtual clock for Chinese+space DLL path; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail}"
+                child.now_ms, TEST_EPOCH_MS,
+                "child must receive non-default virtual clock for Chinese+space DLL path; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail}"
             );
-            assert!(cnt_execve >= 1);
+            assert_eq!(parent.pid, 4242);
+            assert_eq!(child.pid, 4243);
+            assert_eq!(cnt_execve, 1);
             assert_eq!(cnt_inline_fail, 0);
         } else {
             assert_eq!(
@@ -502,7 +633,7 @@ fn space_and_unicode_dll_paths_reinject_child_process() {
         let emoji_supported = can_represent_in_acp_losslessly(emoji_dll.as_os_str(), acp)
             || has_acp_representable_short_path(&emoji_dll, acp);
 
-        let shm = TearShm::create_temp(42, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        let shm = TearShm::create_temp(42, TEST_EPOCH_NS, DetMode::Patch, TimerMode::Off)
             .expect("create shm");
         let out = run_two_level_node_probe(&launch, emoji_dll.as_os_str(), &shm);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -519,12 +650,14 @@ fn space_and_unicode_dll_paths_reinject_child_process() {
             let child = parse_reading(tokens[1], "child");
             let (cnt_execve, cnt_inline_fail) = read_exec_and_inline_fail(&shm);
 
-            assert_eq!(parent.now_ms, EXPECTED_EPOCH_MS);
+            assert_eq!(parent.now_ms, TEST_EPOCH_MS);
             assert_eq!(
-                child.now_ms, EXPECTED_EPOCH_MS,
-                "child must receive virtual clock for emoji DLL path; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail}"
+                child.now_ms, TEST_EPOCH_MS,
+                "child must receive non-default virtual clock for emoji DLL path; cnt_execve={cnt_execve} cnt_inline_fail={cnt_inline_fail}"
             );
-            assert!(cnt_execve >= 1);
+            assert_eq!(parent.pid, 4242);
+            assert_eq!(child.pid, 4243);
+            assert_eq!(cnt_execve, 1);
             assert_eq!(cnt_inline_fail, 0);
         } else {
             assert_eq!(
@@ -541,4 +674,20 @@ fn space_and_unicode_dll_paths_reinject_child_process() {
     }
 
     guard.cleanup();
+}
+
+#[test]
+fn extended_path_handles_drive_unc_and_prefixed_paths() {
+    assert_eq!(
+        extended_path(Path::new(r"D:\dir\tear_det.dll")),
+        PathBuf::from(r"\\?\D:\dir\tear_det.dll")
+    );
+    assert_eq!(
+        extended_path(Path::new(r"\\server\share\dir\tear_det.dll")),
+        PathBuf::from(r"\\?\UNC\server\share\dir\tear_det.dll")
+    );
+    assert_eq!(
+        extended_path(Path::new(r"\\?\D:\dir\tear_det.dll")),
+        PathBuf::from(r"\\?\D:\dir\tear_det.dll")
+    );
 }
