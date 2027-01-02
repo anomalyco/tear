@@ -484,9 +484,9 @@ fn ambient_env_refuses_to_override_existing_shm_on_macos_and_windows() {
     let win_init = extract_fn_body(WIN_C, "static void init(");
     assert!(win_init.contains("int existing_shm_page = map_shm();"));
     assert!(win_init.contains("if (seed && !existing_shm_page) g_shm->seed = seed;"));
-    assert!(win_init.contains(
-        "if (!existing_shm_page && GetEnvironmentVariableW(L\"TEAR_TIMER_MODE\", tm, 32))"
-    ));
+    assert!(
+        win_init.contains("if (!existing_shm_page && env_read_w(L\"TEAR_TIMER_MODE\", tm, 32))")
+    );
     assert!(win_init.contains("g_shm->timer_mode = TEAR_TIMER_AUTO;"));
     let win_env = extract_fn_body(WIN_C, "static LPVOID build_env_with_shm(");
     assert!(WIN_C.contains("static int child_shm_path_matches_saved_w(const wchar_t *child)"));

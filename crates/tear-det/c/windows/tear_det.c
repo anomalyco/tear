@@ -148,6 +148,83 @@ static __inline DWORD real_pid_teb(void) {
     return (DWORD)(ULONG_PTR)((PULONG_PTR)NtCurrentTeb())[8];
 }
 
+/* ------------------------------------------------------------------ safe env readers */
+/* Read a UTF-16 env var into a fixed buffer. On missing, empty, or truncated (n >= cap),
+ * explicitly NUL-terminates buf[0] = 0 and returns 0. */
+static DWORD env_read_w(const wchar_t *name, wchar_t *buf, DWORD cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = 0;
+    DWORD n = GetEnvironmentVariableW(name, buf, cap);
+    if (n == 0 || n >= cap) {
+        buf[0] = 0;
+        return 0;
+    }
+    buf[n] = 0;
+    return n;
+}
+
+/* Read an ANSI env var into a fixed buffer. On missing, empty, or truncated (n >= cap),
+ * explicitly NUL-terminates buf[0] = 0 and returns 0. */
+static DWORD env_read_a(const char *name, char *buf, DWORD cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = 0;
+    DWORD n = GetEnvironmentVariableA(name, buf, cap);
+    if (n == 0 || n >= cap) {
+        buf[0] = 0;
+        return 0;
+    }
+    buf[n] = 0;
+    return n;
+}
+
+/* Read a UTF-16 env var of arbitrary length without truncation.
+ * Fast-paths through stack_buf[stack_cap]; falls back to HeapAlloc on truncation.
+ * Sets *heap_out = 1 iff the returned pointer must be freed with HeapFree(GetProcessHeap(), 0, p). */
+static wchar_t *env_read_w_dyn(const wchar_t *name, wchar_t *stack_buf, DWORD stack_cap,
+                               DWORD *out_len, int *heap_out) {
+    if (out_len) *out_len = 0;
+    if (heap_out) *heap_out = 0;
+    DWORD n = 0;
+    if (stack_buf && stack_cap > 0) {
+        stack_buf[0] = 0;
+        n = GetEnvironmentVariableW(name, stack_buf, stack_cap);
+        if (n == 0) {
+            stack_buf[0] = 0;
+            return NULL;
+        }
+        if (n < stack_cap) {
+            stack_buf[n] = 0;
+            if (out_len) *out_len = n;
+            return stack_buf;
+        }
+        stack_buf[0] = 0;
+    } else {
+        n = GetEnvironmentVariableW(name, NULL, 0);
+        if (n <= 1) return NULL;
+    }
+    HANDLE heap = GetProcessHeap();
+    if (!heap) return NULL;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        if (n > 65536) return NULL;
+        wchar_t *p = (wchar_t *)HeapAlloc(heap, 0, (size_t)n * sizeof(wchar_t));
+        if (!p) return NULL;
+        DWORD n2 = GetEnvironmentVariableW(name, p, n);
+        if (n2 == 0) {
+            HeapFree(heap, 0, p);
+            return NULL;
+        }
+        if (n2 < n) {
+            p[n2] = 0;
+            if (out_len) *out_len = n2;
+            if (heap_out) *heap_out = 1;
+            return p;
+        }
+        HeapFree(heap, 0, p);
+        n = n2;
+    }
+    return NULL;
+}
+
 /* ------------------------------------------------------------------ forensic diag logger */
 static void diag_write(const char *msg) {
     if (!g_diag_log[0]) return;
@@ -831,20 +908,27 @@ DECL(BOOL, GetUserNameA, (LPSTR b, LPDWORD s)) { if (is_passthrough_mode()) retu
 DECL(BOOL, GetUserProfileDirectoryW, (HANDLE tok, LPWSTR b, LPDWORD s)) {
     if (is_passthrough_mode()) return Real_GetUserProfileDirectoryW(tok, b, s);
     COUNT(H_GetUserProfileDirectoryW);
-    wchar_t home[MAX_PATH];
-    DWORD len = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
-    if (!len) len = GetEnvironmentVariableW(L"HOME", home, MAX_PATH);
-    if (len && len < MAX_PATH && s) {
+    wchar_t stack_home[MAX_PATH];
+    DWORD len = 0;
+    int heap_alloc = 0;
+    wchar_t *home = env_read_w_dyn(L"USERPROFILE", stack_home, MAX_PATH, &len, &heap_alloc);
+    if (!home) {
+        home = env_read_w_dyn(L"HOME", stack_home, MAX_PATH, &len, &heap_alloc);
+    }
+    if (home && len > 0 && s) {
         DWORD need = len + 1;
         if (!b || *s < need) {
             *s = need;
+            if (heap_alloc) HeapFree(GetProcessHeap(), 0, home);
             SetLastError(ERROR_INSUFFICIENT_BUFFER);
             return FALSE;
         }
-        memcpy(b, home, need * sizeof(wchar_t));
+        memcpy(b, home, (size_t)need * sizeof(wchar_t));
         *s = need;
+        if (heap_alloc) HeapFree(GetProcessHeap(), 0, home);
         return TRUE;
     }
+    if (heap_alloc) HeapFree(GetProcessHeap(), 0, home);
     return Real_GetUserProfileDirectoryW(tok, b, s);
 }
 
@@ -2141,12 +2225,10 @@ static wchar_t g_saved_hooks_off[256];
 static wchar_t g_saved_hooks_on[256];
 
 static void save_env_w(const wchar_t *name, wchar_t *dst, size_t cap) {
+    if (!dst || cap == 0) return;
     dst[0] = 0;
     if (cap < 2) return;
-    DWORD n = GetEnvironmentVariableW(name, dst, (DWORD)cap);
-    if (n == 0 || n >= (DWORD)cap) {
-        dst[0] = 0;
-    }
+    env_read_w(name, dst, (DWORD)cap);
 }
 
 static int is_c_space_w(wchar_t c) {
@@ -2719,7 +2801,7 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
 static int env_block_has_no_preload(LPVOID env, DWORD fl) {
     if (!env) {
         wchar_t v[8];
-        return GetEnvironmentVariableW(L"TEAR_NO_CHILD_PRELOAD", v, 8) && v[0] == L'1';
+        return env_read_w(L"TEAR_NO_CHILD_PRELOAD", v, 8) == 1 && v[0] == L'1';
     }
     if (fl & CREATE_UNICODE_ENVIRONMENT) {
         for (const wchar_t *p = (const wchar_t *)env; *p; p += wcslen(p) + 1) {
@@ -4176,27 +4258,76 @@ void tear_det_advance_ns(uint64_t ns) { advance_vclock_ns(ns); }
 
 /* ------------------------------------------------------------------ init */
 static int env_has(const wchar_t *var, const char *group) {
-    wchar_t w[256]; char a[256];
-    if (!GetEnvironmentVariableW(var, w, 256)) return 0;
-    WideCharToMultiByte(CP_UTF8, 0, w, -1, a, 256, NULL, NULL);
+    wchar_t stack_w[256];
+    int heap_alloc = 0;
+    wchar_t *w = env_read_w_dyn(var, stack_w, 256, NULL, &heap_alloc);
+    if (!w) return 0;
     size_t gl = strlen(group);
-    for (char *p = a; *p;) {
-        char *c = strchr(p, ','); size_t l = c ? (size_t)(c - p) : strlen(p);
-        if (l == gl && strncmp(p, group, gl) == 0) return 1;
-        if (!c) break; p = c + 1;
+    int found = 0;
+    for (const wchar_t *p = w; *p;) {
+        const wchar_t *c = wcschr(p, L',');
+        size_t l = c ? (size_t)(c - p) : wcslen(p);
+        if (l == gl) {
+            size_t k = 0;
+            while (k < gl && (unsigned int)p[k] == (unsigned char)group[k]) k++;
+            if (k == gl) {
+                found = 1;
+                break;
+            }
+        }
+        if (!c) break;
+        p = c + 1;
     }
-    return 0;
+    if (heap_alloc) HeapFree(GetProcessHeap(), 0, w);
+    return found;
 }
 static uint64_t env_u64(const wchar_t *var, uint64_t def) {
-    wchar_t w[64];
-    DWORD n = GetEnvironmentVariableW(var, w, 64);
-    if (n == 0 || n >= 64) return def;
-    return _wcstoui64(w, NULL, 0);
+    wchar_t stack_w[64];
+    int heap_alloc = 0;
+    wchar_t *w = env_read_w_dyn(var, stack_w, 64, NULL, &heap_alloc);
+    if (!w) return def;
+    uint64_t val = _wcstoui64(w, NULL, 0);
+    if (heap_alloc) HeapFree(GetProcessHeap(), 0, w);
+    return val;
+}
+static void load_env_nt_dir(const wchar_t *var,
+                            wchar_t *nt_dst, size_t *nt_len_out,
+                            wchar_t *long_nt_dst, size_t *long_nt_len_out,
+                            size_t cap) {
+    wchar_t stack_dir[MAX_PATH], long_dir[MAX_PATH];
+    DWORD len = 0;
+    int heap_alloc = 0;
+    wchar_t *dir = env_read_w_dyn(var, stack_dir, MAX_PATH, &len, &heap_alloc);
+    if (!dir) return;
+    /* Only register the normalized path if it fits without truncation;
+     * a truncated directory prefix would falsely match sibling paths. */
+    wchar_t probe[MAX_PATH + 1];
+    size_t probe_cap = cap < MAX_PATH ? (cap + 1) : (MAX_PATH + 1);
+    size_t n = norm_nt_path(dir, (size_t)len, probe, probe_cap);
+    if (n > 0 && n < cap) {
+        memcpy(nt_dst, probe, (n + 1) * sizeof(wchar_t));
+        *nt_len_out = n;
+    } else {
+        nt_dst[0] = 0;
+        *nt_len_out = 0;
+    }
+    DWORD ln = GetLongPathNameW(dir, long_dir, MAX_PATH);
+    if (ln > 0 && ln < MAX_PATH) {
+        size_t nl = norm_nt_path(long_dir, (size_t)ln, probe, probe_cap);
+        if (nl > 0 && nl < cap) {
+            memcpy(long_nt_dst, probe, (nl + 1) * sizeof(wchar_t));
+            *long_nt_len_out = nl;
+        } else {
+            long_nt_dst[0] = 0;
+            *long_nt_len_out = 0;
+        }
+    }
+    if (heap_alloc) HeapFree(GetProcessHeap(), 0, dir);
 }
 static int map_shm(void) {
     wchar_t path[4096];
-    DWORD n = GetEnvironmentVariableW(L"TEAR_SHM_PATH", path, 4096);
-    if (n == 0 || n >= 4096) return 0;
+    DWORD n = env_read_w(L"TEAR_SHM_PATH", path, 4096);
+    if (!n) return 0;
     HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) return 0;
@@ -4250,7 +4381,7 @@ static void assign_vpid(void) {
         g_real_ppid = (DWORD)pbi.ParentPid;
     }
     wchar_t pm[32];
-    if (GetEnvironmentVariableW(L"TEAR_PID_MODE", pm, 32)) {
+    if (env_read_w(L"TEAR_PID_MODE", pm, 32)) {
         if (_wcsicmp(pm, L"legacy") == 0) g_pid_mode = PID_LEGACY;
         else if (_wcsicmp(pm, L"unique") == 0) g_pid_mode = PID_UNIQUE;
         else g_pid_mode = PID_SMART;
@@ -4287,7 +4418,7 @@ static void assign_vpid(void) {
 static void init(HMODULE self) {
     g_real_pid = GetCurrentProcessId();
     g_main_real_tid = real_tid();
-    GetEnvironmentVariableW(L"TEAR_DIAG_LOG", g_diag_log, MAX_PATH);
+    env_read_w(L"TEAR_DIAG_LOG", g_diag_log, MAX_PATH);
     g_diag_pid = (int)env_u64(L"TEAR_DIAG_PID", 0);
     if (g_diag_log[0]) {
         AddVectoredExceptionHandler(1, diag_veh);
@@ -4329,52 +4460,48 @@ static void init(HMODULE self) {
     }
     {
         wchar_t ns_buf[64];
-        DWORD ns_len = GetEnvironmentVariableW(L"TEAR_NET_STRICT", ns_buf, 64);
-        if (ns_len > 0 && ns_len < 64) {
-            g_net_strict = parse_net_strict_w(ns_buf);
-        } else if (ns_len >= 64) {
-            wchar_t *dyn_ns = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (size_t)ns_len * sizeof(wchar_t));
-            if (dyn_ns) {
-                DWORD n2 = GetEnvironmentVariableW(L"TEAR_NET_STRICT", dyn_ns, ns_len);
-                if (n2 > 0 && n2 < ns_len) g_net_strict = parse_net_strict_w(dyn_ns);
-                HeapFree(GetProcessHeap(), 0, dyn_ns);
-            }
+        int heap_alloc = 0;
+        wchar_t *ns = env_read_w_dyn(L"TEAR_NET_STRICT", ns_buf, 64, NULL, &heap_alloc);
+        if (ns) {
+            g_net_strict = parse_net_strict_w(ns);
+            if (heap_alloc) HeapFree(GetProcessHeap(), 0, ns);
         }
     }
     save_env_w(L"TEAR_ALLOW_LOOPBACK_PORTS", g_saved_allow_ports, sizeof(g_saved_allow_ports) / sizeof(g_saved_allow_ports[0]));
-    if (g_saved_allow_ports[0]) {
-        wchar_t *p = g_saved_allow_ports;
-        while (*p && g_nallow_ports < MAX_ALLOW_PORTS) {
-            while (*p == L',' || *p == L' ') p++;
-            if (!*p) break;
-            unsigned long v = wcstoul(p, &p, 10);
-            if (v > 0 && v <= 65535) g_allow_ports[g_nallow_ports++] = (uint16_t)v;
-            while (*p && *p != L',') p++;
+    {
+        wchar_t stack_ap[256];
+        int heap_alloc = 0;
+        wchar_t *ap = env_read_w_dyn(L"TEAR_ALLOW_LOOPBACK_PORTS", stack_ap, 256, NULL, &heap_alloc);
+        if (ap) {
+            wchar_t *p = ap;
+            while (*p && g_nallow_ports < MAX_ALLOW_PORTS) {
+                while (*p == L',' || *p == L' ') p++;
+                if (!*p) break;
+                unsigned long v = wcstoul(p, &p, 10);
+                if (v > 0 && v <= 65535) g_allow_ports[g_nallow_ports++] = (uint16_t)v;
+                while (*p && *p != L',') p++;
+            }
+            if (heap_alloc) HeapFree(GetProcessHeap(), 0, ap);
+        }
+        if (!g_saved_allow_ports[0] && g_nallow_ports > 0) {
+            size_t cap = sizeof(g_saved_allow_ports) / sizeof(g_saved_allow_ports[0]);
+            size_t pos = 0;
+            for (int i = 0; i < g_nallow_ports && pos + 8 < cap; i++) {
+                int w = _snwprintf(g_saved_allow_ports + pos, cap - pos, i ? L",%u" : L"%u", (unsigned)g_allow_ports[i]);
+                if (w <= 0 || (size_t)w >= cap - pos) break;
+                pos += (size_t)w;
+            }
+            g_saved_allow_ports[pos < cap ? pos : cap - 1] = 0;
         }
     }
     save_env_w(L"TEAR_DATA_DIR", g_saved_data_dir, sizeof(g_saved_data_dir) / sizeof(g_saved_data_dir[0]));
     save_env_w(L"TEAR_SHARED_DIR", g_saved_shared_dir, sizeof(g_saved_shared_dir) / sizeof(g_saved_shared_dir[0]));
-    {
-        wchar_t tmp_dir[MAX_PATH], long_dir[MAX_PATH];
-        if (GetEnvironmentVariableW(L"TEAR_DATA_DIR", tmp_dir, MAX_PATH)) {
-            g_data_dir_nt_len = norm_nt_path(tmp_dir, wcslen(tmp_dir), g_data_dir_nt, MAX_PATH);
-            DWORD ln = GetLongPathNameW(tmp_dir, long_dir, MAX_PATH);
-            if (ln > 0 && ln < MAX_PATH)
-                g_data_dir_long_nt_len = norm_nt_path(long_dir, ln, g_data_dir_long_nt, MAX_PATH);
-        }
-        if (GetEnvironmentVariableW(L"TEAR_SHARED_DIR", tmp_dir, MAX_PATH)) {
-            g_shared_dir_nt_len = norm_nt_path(tmp_dir, wcslen(tmp_dir), g_shared_dir_nt, MAX_PATH);
-            DWORD ln = GetLongPathNameW(tmp_dir, long_dir, MAX_PATH);
-            if (ln > 0 && ln < MAX_PATH)
-                g_shared_dir_long_nt_len = norm_nt_path(long_dir, ln, g_shared_dir_long_nt, MAX_PATH);
-        }
-        if (GetEnvironmentVariableW(L"TEAR_SHM_PATH", tmp_dir, MAX_PATH)) {
-            g_shm_path_nt_len = norm_nt_path(tmp_dir, wcslen(tmp_dir), g_shm_path_nt, MAX_PATH);
-            DWORD ln = GetLongPathNameW(tmp_dir, long_dir, MAX_PATH);
-            if (ln > 0 && ln < MAX_PATH)
-                g_shm_path_long_nt_len = norm_nt_path(long_dir, ln, g_shm_path_long_nt, MAX_PATH);
-        }
-    }
+    load_env_nt_dir(L"TEAR_DATA_DIR", g_data_dir_nt, &g_data_dir_nt_len,
+                    g_data_dir_long_nt, &g_data_dir_long_nt_len, MAX_PATH);
+    load_env_nt_dir(L"TEAR_SHARED_DIR", g_shared_dir_nt, &g_shared_dir_nt_len,
+                    g_shared_dir_long_nt, &g_shared_dir_long_nt_len, MAX_PATH);
+    load_env_nt_dir(L"TEAR_SHM_PATH", g_shm_path_nt, &g_shm_path_nt_len,
+                    g_shm_path_long_nt, &g_shm_path_long_nt_len, MAX_PATH);
     g_ossl_shared_stream = (int)env_u64(L"TEAR_OSSL_SHARED_STREAM", 0);
     g_sort_dir = (int)env_u64(L"TEAR_SORT_DIR", 1);
     g_pin_threads = (int)env_u64(L"TEAR_PIN_THREADS", 0);
@@ -4382,29 +4509,38 @@ static void init(HMODULE self) {
     if (GetProcAddress(GetModuleHandleW(NULL), "RAND_bytes") != NULL) {
         g_group_on[G_OSSL] = 1;
     }
-    save_env_w(L"TEAR_SINGLE_WORKER", g_saved_single_worker, sizeof(g_saved_single_worker) / sizeof(g_saved_single_worker[0]));
-    if (env_u64(L"TEAR_SINGLE_WORKER", 0) && is_bun_process()) {
-        g_single_worker = 1;
-        g_group_on[G_SW] = 1;
+    {
+        uint64_t sw_val = env_u64(L"TEAR_SINGLE_WORKER", 0);
+        save_env_w(L"TEAR_SINGLE_WORKER", g_saved_single_worker, sizeof(g_saved_single_worker) / sizeof(g_saved_single_worker[0]));
+        if (sw_val && !g_saved_single_worker[0]) {
+            wcscpy(g_saved_single_worker, L"1");
+        }
+        if (sw_val && is_bun_process()) {
+            g_single_worker = 1;
+            g_group_on[G_SW] = 1;
+        }
     }
     g_net_passthrough_ext = (int)env_u64(L"TEAR_NET_PASSTHROUGH_EXT", 0);
     if (g_net_passthrough_ext) {
         save_env_w(L"TEAR_NET_PASSTHROUGH_EXT", g_saved_net_passthrough_ext, sizeof(g_saved_net_passthrough_ext) / sizeof(g_saved_net_passthrough_ext[0]));
+        if (!g_saved_net_passthrough_ext[0]) {
+            wcscpy(g_saved_net_passthrough_ext, L"1");
+        }
     }
     save_env_w(L"TEAR_OSSL_MODE", g_saved_ossl_mode, sizeof(g_saved_ossl_mode) / sizeof(g_saved_ossl_mode[0]));
     {
         char ossl_m[32];
-        if (GetEnvironmentVariableA("TEAR_OSSL_MODE", ossl_m, sizeof ossl_m) > 0 &&
+        if (env_read_a("TEAR_OSSL_MODE", ossl_m, (DWORD)(sizeof ossl_m)) > 0 &&
             _stricmp(ossl_m, "off") != 0 && strcmp(ossl_m, "0") != 0) {
             g_group_on[G_OSSL] = 1;
         }
     }
     save_env_w(L"TEAR_UNIX_SWITCH", g_saved_unix_switch, sizeof(g_saved_unix_switch) / sizeof(g_saved_unix_switch[0]));
-    GetEnvironmentVariableA("TEAR_UNIX_SWITCH", g_unix_switch, sizeof g_unix_switch);
+    env_read_a("TEAR_UNIX_SWITCH", g_unix_switch, (DWORD)(sizeof g_unix_switch));
     g_timer_all_threads = (int)env_u64(L"TEAR_TIMER_ALL_THREADS", 0);
 
     wchar_t tm[32];
-    if (!existing_shm_page && GetEnvironmentVariableW(L"TEAR_TIMER_MODE", tm, 32)) {
+    if (!existing_shm_page && env_read_w(L"TEAR_TIMER_MODE", tm, 32)) {
         if (_wcsicmp(tm, L"auto") == 0 || _wcsicmp(tm, L"idle") == 0) { g_timer_mode = TIMER_AUTO; g_group_on[G_TIMER] = 1; g_shm->timer_mode = TEAR_TIMER_AUTO; }
         else if (_wcsicmp(tm, L"manual") == 0 || _wcsicmp(tm, L"external") == 0) { g_timer_mode = TIMER_MANUAL; g_group_on[G_TIMER] = 1; g_shm->timer_mode = TEAR_TIMER_EXTERNAL; }
         else g_shm->timer_mode = TEAR_TIMER_OFF;
@@ -4414,13 +4550,41 @@ static void init(HMODULE self) {
         g_timer_mode = TIMER_MANUAL; g_group_on[G_TIMER] = 1;
     }
 
-    GetEnvironmentVariableW(L"TEAR_HOSTNAME", g_hostname, 64);
-    GetEnvironmentVariableW(L"TEAR_USERNAME", g_username, 64);
+    {
+        wchar_t tmp_name[64];
+        DWORD hn = env_read_w(L"TEAR_HOSTNAME", tmp_name, 64);
+        if (hn > 0) memcpy(g_hostname, tmp_name, ((size_t)hn + 1) * sizeof(wchar_t));
+        DWORD un = env_read_w(L"TEAR_USERNAME", tmp_name, 64);
+        if (un > 0) memcpy(g_username, tmp_name, ((size_t)un + 1) * sizeof(wchar_t));
+    }
     save_env_w(L"TEAR_HOOKS_OFF", g_saved_hooks_off, sizeof(g_saved_hooks_off) / sizeof(g_saved_hooks_off[0]));
     save_env_w(L"TEAR_HOOKS_ON", g_saved_hooks_on, sizeof(g_saved_hooks_on) / sizeof(g_saved_hooks_on[0]));
-    for (int g = 0; g < G_COUNT; g++) {
-        if (env_has(L"TEAR_HOOKS_OFF", g_group_names[g])) g_group_on[g] = 0;
-        if (env_has(L"TEAR_HOOKS_ON", g_group_names[g])) g_group_on[g] = 1;
+    {
+        int need_canon_off = (g_saved_hooks_off[0] == 0);
+        int need_canon_on = (g_saved_hooks_on[0] == 0);
+        size_t off_pos = 0, on_pos = 0;
+        const size_t off_cap = sizeof(g_saved_hooks_off) / sizeof(g_saved_hooks_off[0]);
+        const size_t on_cap = sizeof(g_saved_hooks_on) / sizeof(g_saved_hooks_on[0]);
+        for (int g = 0; g < G_COUNT; g++) {
+            if (env_has(L"TEAR_HOOKS_OFF", g_group_names[g])) {
+                g_group_on[g] = 0;
+                if (need_canon_off) {
+                    int w = _snwprintf(g_saved_hooks_off + off_pos, off_cap - off_pos,
+                                       off_pos ? L",%hs" : L"%hs", g_group_names[g]);
+                    if (w > 0 && (size_t)w < off_cap - off_pos) off_pos += (size_t)w;
+                }
+            }
+            if (env_has(L"TEAR_HOOKS_ON", g_group_names[g])) {
+                g_group_on[g] = 1;
+                if (need_canon_on) {
+                    int w = _snwprintf(g_saved_hooks_on + on_pos, on_cap - on_pos,
+                                       on_pos ? L",%hs" : L"%hs", g_group_names[g]);
+                    if (w > 0 && (size_t)w < on_cap - on_pos) on_pos += (size_t)w;
+                }
+            }
+        }
+        if (need_canon_off) g_saved_hooks_off[off_pos < off_cap ? off_pos : off_cap - 1] = 0;
+        if (need_canon_on) g_saved_hooks_on[on_pos < on_cap ? on_pos : on_cap - 1] = 0;
     }
     if (!g_group_on[G_SW]) g_single_worker = 0;
     if (g_group_on[G_TIMER] && g_timer_mode == TIMER_OFF) g_timer_mode = TIMER_AUTO;
@@ -4487,7 +4651,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID reserved) {
         init(h);
     } else if (reason == DLL_PROCESS_DETACH) {
         wchar_t v[4];
-        if (GetEnvironmentVariableW(L"TEAR_DET_SUMMARY", v, 4)) summary();
+        if (env_read_w(L"TEAR_DET_SUMMARY", v, 4)) summary();
     }
     return TRUE;
 }
