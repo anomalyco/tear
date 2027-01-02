@@ -513,9 +513,72 @@ fn finish_stream(conn: &mut Conn) {
     let _ = conn.stream.shutdown(Shutdown::Both);
 }
 
+fn decode_percent_byte(bytes: &[u8], pct: usize) -> Option<u8> {
+    let slice = bytes.get(pct..pct + 3)?;
+    if slice[0] != b'%' {
+        return None;
+    }
+    let hi = char::from(slice[1]).to_digit(16)?;
+    let lo = char::from(slice[2]).to_digit(16)?;
+    Some((hi * 16 + lo) as u8)
+}
+
+fn is_left_host_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'/' | b'@' | b',' | b';' | b'=' | b'"' | b'\'' | b'(' | b'[' | b'<' | b':'
+        )
+}
+
+fn is_left_host_boundary(bytes: &[u8], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    if is_left_host_delim(bytes[i - 1]) {
+        return true;
+    }
+    // Accept percent-encoded left delimiters (e.g. %2F in http%3A%2F%2Flocalhost:4123).
+    if i >= 3 {
+        if let Some(decoded) = decode_percent_byte(bytes, i - 3) {
+            return matches!(
+                decoded,
+                b'/' | b'@' | b' ' | b',' | b';' | b'=' | b'"' | b'\'' | b':'
+            );
+        }
+    }
+    false
+}
+
+fn is_right_host_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'/' | b'?' | b'#' | b',' | b';' | b'"' | b'\'' | b')' | b']' | b'>' | b'&'
+        )
+}
+
+fn is_right_host_boundary(bytes: &[u8], after: usize) -> bool {
+    let Some(&next) = bytes.get(after) else {
+        return true;
+    };
+    if is_right_host_delim(next) {
+        return true;
+    }
+    // Accept percent-encoded right delimiters (e.g. %2F, %3F, %23, %20, %26).
+    if let Some(decoded) = decode_percent_byte(bytes, after) {
+        return matches!(
+            decoded,
+            b'/' | b'?' | b'#' | b' ' | b'&' | b',' | b';' | b'"' | b'\''
+        );
+    }
+    false
+}
+
 /// Rewrites ephemeral stand-in host:port occurrences in val using rewrites (sorted
-/// longest-first), requiring the byte immediately following a match not to be an ASCII digit
-/// so e.g. 127.0.0.1:4123 cannot clobber 127.0.0.1:41234.
+/// longest-first), matching hostnames ASCII case-insensitively and requiring explicit
+/// host delimiters on both sides so e.g. localhost:4123 cannot clobber sub.localhost:4123,
+/// notlocalhost:4123, userinfo in LOCALHOST:4123@example.com, or longer ports/host suffixes.
 pub(crate) fn rewrite_host_value(val: &str, rewrites: &[(String, String)]) -> String {
     if rewrites.is_empty() {
         return val.to_owned();
@@ -525,10 +588,14 @@ pub(crate) fn rewrite_host_value(val: &str, rewrites: &[(String, String)]) -> St
     let mut i = 0;
     while i < val.len() {
         let mut matched = false;
-        for (from, to) in rewrites {
-            if val[i..].starts_with(from.as_str()) {
+        if is_left_host_boundary(bytes, i) {
+            for (from, to) in rewrites {
                 let after = i + from.len();
-                if !bytes.get(after).is_some_and(u8::is_ascii_digit) {
+                if bytes
+                    .get(i..after)
+                    .is_some_and(|slice| slice.eq_ignore_ascii_case(from.as_bytes()))
+                    && is_right_host_boundary(bytes, after)
+                {
                     out.push_str(to);
                     i = after;
                     matched = true;
@@ -636,5 +703,69 @@ mod tests {
             rewrite_host_value("http://localhost:41239/v1", &rewrites),
             "http://localhost:41239/v1"
         );
+        // Case-insensitive hostname matching (RFC 3986).
+        assert_eq!(
+            rewrite_host_value("http://LOCALHOST:4123/v1", &rewrites),
+            "http://short.tear.test/v1"
+        );
+        assert_eq!(
+            rewrite_host_value("LocalHost:41234", &rewrites),
+            "long.tear.test"
+        );
+        // Left host boundary: subdomains and longer hostnames/addresses stay untouched.
+        assert_eq!(
+            rewrite_host_value("http://sub.localhost:4123/v1", &rewrites),
+            "http://sub.localhost:4123/v1"
+        );
+        assert_eq!(
+            rewrite_host_value("http://notlocalhost:4123/v1", &rewrites),
+            "http://notlocalhost:4123/v1"
+        );
+        assert_eq!(
+            rewrite_host_value("http://my-localhost:4123/v1", &rewrites),
+            "http://my-localhost:4123/v1"
+        );
+        assert_eq!(
+            rewrite_host_value("http://10.127.0.0.1:4123/v1", &rewrites),
+            "http://10.127.0.0.1:4123/v1"
+        );
+        // Valid delimiters (userinfo, percent-encoded slash) still rewrite.
+        assert_eq!(
+            rewrite_host_value("http://user@localhost:4123/v1", &rewrites),
+            "http://user@short.tear.test/v1"
+        );
+        assert_eq!(
+            rewrite_host_value("http://user@LOCALHOST:4123/", &rewrites),
+            "http://user@short.tear.test/"
+        );
+        assert_eq!(
+            rewrite_host_value("next=http%3A%2F%2Flocalhost:4123%2Fv1", &rewrites),
+            "next=http%3A%2F%2Fshort.tear.test%2Fv1"
+        );
+        assert_eq!(
+            rewrite_host_value("next=http%3a%2f%2fLOCALHOST:41234/v1", &rewrites),
+            "next=http%3a%2f%2flong.tear.test/v1"
+        );
+        assert_eq!(
+            rewrite_host_value("%2Flocalhost:4123", &rewrites),
+            "%2Fshort.tear.test"
+        );
+        // Reject userinfo host, tilde/percent-encoded tilde, Unicode neighbors, and non-delimiter suffixes.
+        for unchanged in [
+            "http://LOCALHOST:4123@example.com/",
+            "http://a~LOCALHOST:4123/",
+            "http://a%7ELOCALHOST:4123/",
+            "http://münchéLOCALHOST:4123/",
+            "localhost:4123%30",
+            "localhost:4123abc",
+            "localhost:4123.evil",
+            "foo%41localhost:4123",
+        ] {
+            assert_eq!(
+                rewrite_host_value(unchanged, &rewrites),
+                unchanged,
+                "{unchanged}"
+            );
+        }
     }
 }
