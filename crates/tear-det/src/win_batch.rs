@@ -33,17 +33,17 @@ fn has_batch_extension_suffix(s: &str) -> bool {
 /// Normalizes trailing `\.` / `/.` current-directory segments and trailing `.` / ASCII space
 /// characters on non-verbatim Windows paths without expanding bare relative names against the
 /// current working directory.
+///
+/// Matches `GetFullPathNameW`: only a literal `.` segment (`\.` / `/.`) is collapsed, whereas a
+/// trailing `. ` segment (`C:\dir\tool.cmd\. `) resolves to a directory (`C:\dir\tool.cmd\`)
+/// and is therefore not collapsed into `tool.cmd`.
 fn normalize_non_verbatim_batch_suffix(raw: &str) -> &str {
     if is_windows_verbatim_path(raw) {
         return raw;
     }
     let mut s = raw;
     loop {
-        let no_spaces = s.trim_end_matches(' ');
-        if let Some(prefix) = no_spaces
-            .strip_suffix(r"\.")
-            .or_else(|| no_spaces.strip_suffix("/."))
-        {
+        if let Some(prefix) = s.strip_suffix(r"\.").or_else(|| s.strip_suffix("/.")) {
             if !prefix.is_empty() && !prefix.ends_with(':') {
                 s = prefix;
                 continue;
@@ -501,12 +501,17 @@ mod tests {
                 is_windows_batch_script(Path::new(batch)),
                 "{batch:?} must be recognized as a Windows batch script"
             );
+            assert!(
+                has_batch_extension_suffix(normalize_non_verbatim_batch_suffix(batch)),
+                "pure helper must agree with is_windows_batch_script for {batch:?}"
+            );
         }
 
         for non_batch in [
             r"",
             r"tool.exe",
             r"C:\dir\tool.cmd\",
+            r"C:\dir\tool.cmd\. ",
             r"C:\dir\tool.cmd\..",
             r"\\?\C:\dir\tool.cmd.",
             r"\\?\C:\dir\tool.cmd ",
@@ -517,7 +522,35 @@ mod tests {
                 !is_windows_batch_script(Path::new(non_batch)),
                 "{non_batch:?} must not be treated as a Windows batch script"
             );
+            assert!(
+                !has_batch_extension_suffix(normalize_non_verbatim_batch_suffix(non_batch)),
+                "pure helper must agree with is_windows_batch_script for {non_batch:?}"
+            );
         }
+
+        // Pure helper parity checks for `.` vs `. ` segments (matching Windows GetFullPathNameW).
+        assert_eq!(
+            normalize_non_verbatim_batch_suffix(r"C:\dir\tool.cmd\."),
+            r"C:\dir\tool.cmd"
+        );
+        assert_eq!(
+            normalize_non_verbatim_batch_suffix(r"C:\dir\tool.cmd\. "),
+            r"C:\dir\tool.cmd\. "
+        );
+        assert_eq!(
+            normalize_non_verbatim_batch_suffix(r"C:\dir\tool.cmd\.\."),
+            r"C:\dir\tool.cmd"
+        );
+        assert_eq!(
+            normalize_non_verbatim_batch_suffix(r"C:\dir\tool.cmd.\."),
+            r"C:\dir\tool.cmd"
+        );
+        assert!(has_batch_extension_suffix(
+            normalize_non_verbatim_batch_suffix(r"C:\dir\tool.cmd\.")
+        ));
+        assert!(!has_batch_extension_suffix(
+            normalize_non_verbatim_batch_suffix(r"C:\dir\tool.cmd\. ")
+        ));
     }
 
     #[test]
