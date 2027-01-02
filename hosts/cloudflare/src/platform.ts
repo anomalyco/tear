@@ -331,6 +331,7 @@ interface Trial {
   readonly runtime: RuntimeAdapter;
   /** Optional Ring-1 `TEAR_SHM` per-node RNG slot manager. */
   readonly shm: ShmSlots | null;
+  globalsToken?: symbol;
   /** Each node's current wire, for a runtime other than `effect()` (`routeToWires`). */
   readonly wires: Map<string, Wire>;
   extraEnv: Record<string, unknown>;
@@ -479,6 +480,7 @@ let trials = 0;
 /** The `cloudflare()` platform adapter. */
 export class CloudflarePlatform implements PlatformAdapter {
   private trial: Trial | null = null;
+  private opening = false;
   private config: WranglerConfig | null = null;
   private configFailure: { readonly error: unknown } | null = null;
   readonly workerNode: string;
@@ -560,12 +562,21 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   async open(req: SystemOpenRequest, runtime: RuntimeAdapter, clock: VirtualClock): Promise<void> {
+    if (this.opening) throw new SystemFailure("defect", "cloudflare() open() is already in progress");
+    this.opening = true;
     try {
+      if (this.trial !== null) {
+        // Closing uninstalls the runtime: a warm re-open installs it again for this trial.
+        await this.close();
+        runtime.install(req.seed, clock);
+      }
       await this.openTrial(req, runtime, clock);
     } catch (err) {
       if (this.trial !== null) await this.close();
       else (runtime as { uninstall?: () => void }).uninstall?.();
       throw err;
+    } finally {
+      this.opening = false;
     }
   }
 
@@ -648,8 +659,14 @@ export class CloudflarePlatform implements PlatformAdapter {
       acts: 0,
       qConn: 0,
     };
+    try {
+      t.globalsToken = installPlatformGlobals(() => t.clock.nowNs(), socketDefaults);
+    } catch (err) {
+      shm?.close();
+      throw err;
+    }
+    // Only once they're installed: close() uninstalls them, which would undo another open trial's instead.
     this.trial = t;
-    installPlatformGlobals(() => t.clock.nowNs(), socketDefaults);
     t.worker = this.newWire(t, this.workerNode);
     if (runtime instanceof EffectRuntimeAdapter) runtime.attach(this.workerNode);
     // T73 & #13: Enter the worker node context BEFORE evaluating opts.env(ctx) so Date/Math.random/crypto
@@ -1141,7 +1158,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     for (const k of t.kv.values()) k.close();
     for (const db of t.d1.values()) db.close();
     t.shm?.close();
-    uninstallPlatformGlobals();
+    uninstallPlatformGlobals(t.globalsToken);
     (t.runtime as { uninstall?: () => void }).uninstall?.();
     forgetAppModules(t.loadedBefore);
   }

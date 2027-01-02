@@ -1,6 +1,9 @@
 /** `caches.default` and `caches.open(name)`: each expectation is what workerd and Miniflare's cache do. */
 import { describe, expect, test } from "bun:test";
+import { builtins } from "@tear/host/builtins";
+import { cloudflare } from "../src/index.ts";
 import { TearCacheStorage, type TearCache } from "../src/websocket.ts";
+import { MS, Rig, T0 } from "./helpers.ts";
 
 const SECOND = 1_000_000_000n;
 const URL_A = "https://cache.test/a";
@@ -167,6 +170,61 @@ describe("Cache.put()", () => {
     expect(await caches.default.match(URL_A)).toBeUndefined();
   });
 
+  // Each row is what Miniflare 5.20261216.0 does: the seconds a response is kept, 0 for a miss.
+  for (const [cacheControl, seconds, secondsWithExpires = seconds] of [
+    ["s-maxage", 0],
+    ["s-maxage=", 0, 30],
+    ['s-maxage=""', 0, 30],
+    ["s-maxage=abc", 0],
+    ["s-maxage=-1", 0],
+    ["s-maxage=+60", 60],
+    ["s-maxage=1.5", 1],
+    ['s-maxage=" 60"', 60],
+    ["public, s-maxage", 0],
+    ["max-age", 0],
+    ["max-age=", 0, 30],
+    ["max-age=abc", 0],
+    ["max-age=-1", 0],
+    ["max-age=+60", 60],
+    ["s-maxage, max-age=60", 0],
+    ["max-age=60, s-maxage", 0],
+    ["s-maxage=, max-age=60", 60],
+    ["max-age=60, s-maxage=", 60],
+    ['s-maxage="", max-age=60', 60],
+    ["s-maxage=abc, max-age=60", 0],
+    ["s-maxage=-1, max-age=60", 0],
+    ["s-maxage=60, max-age", 60],
+    ["s-maxage=, max-age", 0],
+    ["s-maxage=, max-age=", 0, 30],
+    ["s-maxage=60, s-maxage", 0],
+    ["s-maxage, s-maxage=60", 60],
+  ] as [string, number, number?][]) {
+    test(`Cache-Control: ${cacheControl} keeps a response ${seconds}s, or ${secondsWithExpires}s with an Expires 30s away`, async () => {
+      for (const [expires, kept] of [[null, seconds], [new Date(30_000).toUTCString(), secondsWithExpires]] as const) {
+        const { clock, caches } = setup();
+        const cache = caches.default;
+        await cache.put(URL_A, response({ "cache-control": cacheControl, ...(expires === null ? {} : { expires }) }));
+        if (kept > 0) {
+          clock.now = BigInt(kept) * SECOND - 1n;
+          expect(await text(cache, URL_A)).toBe("body");
+        }
+        clock.now = BigInt(kept) * SECOND;
+        expect(await cache.match(URL_A)).toBeUndefined();
+        expect(await cache.delete(URL_A)).toBe(false);
+      }
+    });
+  }
+
+  test('private="Set-Cookie" and a repeated private=Set-Cookie are misses, with or without a cookie, as on Miniflare', async () => {
+    for (const cacheControl of ['private="Set-Cookie", max-age=60', "private=Set-Cookie, private=Set-Cookie, max-age=60"]) {
+      for (const cookie of [{}, { "set-cookie": "a=b" }] as Record<string, string>[]) {
+        const cache = setup().caches.default;
+        await cache.put(URL_A, response({ "cache-control": cacheControl, ...cookie }));
+        expect(await cache.match(URL_A)).toBeUndefined();
+      }
+    }
+  });
+
   test("combined bare private and private=Set-Cookie directives stay uncacheable in either order", async () => {
     for (const headers of [
       [["cache-control", "private"], ["cache-control", "private=Set-Cookie, max-age=60"], ["set-cookie", "sid=1"]],
@@ -199,9 +257,17 @@ describe("Cache.put()", () => {
       { "cache-control": "no-cache" },
       { "cache-control": "max-age=60, s-maxage=0" },
       { "cache-control": "max-age=0, s-maxage=60", age: "60" },
+      { "cache-control": "s-maxage=+60", age: "+60" },
+      { "cache-control": "s-maxage=+60", age: "60.5" },
+      { "cache-control": "s-maxage=+60, proxy-revalidate" },
+      { "cache-control": "max-age=+60, proxy-revalidate" },
+      { "cache-control": "max-age=", expires: new Date(60_000).toUTCString(), age: "120" },
+      { "cache-control": "max-age=", expires: new Date(60_000).toUTCString(), date: new Date(120_000).toUTCString() },
+      { "cache-control": "s-maxage=, max-age=", expires: new Date(60_000).toUTCString(), age: "61" },
     ] as Record<string, string>[]) {
       const cache = setup().caches.default;
       await cache.put(URL_A, response(headers));
+      expect(await cache.match(URL_A)).toBeUndefined();
       expect(await cache.delete(URL_A)).toBe(false);
 
       await cache.put(URL_A, response({ "cache-control": "max-age=60" }, 200, "old"));
@@ -209,5 +275,178 @@ describe("Cache.put()", () => {
       expect(await cache.match(URL_A)).toBeUndefined();
       expect(await cache.delete(URL_A)).toBe(false);
     }
+  });
+
+  test("empty s-maxage= or max-age= preserves heuristic freshness directives and Last-Modified", async () => {
+    for (const headers of [
+      { "cache-control": "s-maxage=, immutable" },
+      { "cache-control": "s-maxage=, stale-while-revalidate=60" },
+      { "cache-control": "s-maxage=, stale-if-error=60" },
+      { "cache-control": "s-maxage=,", "last-modified": "Thu, 01 Jan 1970 00:00:00 GMT" },
+      { "cache-control": "max-age=, immutable" },
+      { "cache-control": "max-age=", expires: new Date(-60_000).toUTCString(), date: new Date(-200_000).toUTCString() },
+    ] as Record<string, string>[]) {
+      const { clock, caches } = setup();
+      clock.now = 1_000n * SECOND;
+      await caches.default.put(URL_A, response(headers));
+      expect(await text(caches.default, URL_A)).toBe("body");
+    }
+
+    // Last-Modified heuristic (10% of age since Last-Modified) expires instead of persisting forever.
+    const { clock, caches } = setup();
+    clock.now = 1_000n * SECOND;
+    await caches.default.put(URL_A, response({ "cache-control": "s-maxage=,", "last-modified": "Thu, 01 Jan 1970 00:00:00 GMT" }));
+    clock.now = 1_099n * SECOND;
+    expect(await text(caches.default, URL_A)).toBe("body");
+    clock.now = 1_100n * SECOND;
+    expect(await caches.default.match(URL_A)).toBeUndefined();
+  });
+
+  test("unparseable Expires expires immediately instead of falling through to Last-Modified or immutable", async () => {
+    for (const headers of [
+      { expires: "not-a-date" },
+      { "cache-control": "max-age=, immutable", expires: "not-a-date" },
+      { "cache-control": "s-maxage=, immutable", expires: "not-a-date" },
+      { "cache-control": "max-age=", expires: "not-a-date", "last-modified": "Thu, 01 Jan 1970 00:00:00 GMT" },
+      { "cache-control": "s-maxage=", expires: "not-a-date", "last-modified": "Thu, 01 Jan 1970 00:00:00 GMT" },
+      { "cache-control": "immutable", expires: "not-a-date" },
+      { expires: "not-a-date", "last-modified": "Thu, 01 Jan 1970 00:00:00 GMT" },
+    ] as Record<string, string>[]) {
+      const { clock, caches } = setup();
+      clock.now = 1_000n * SECOND;
+      for (const cache of [caches.default, await caches.open("named")]) {
+        await cache.put(URL_A, response(headers));
+        expect(await cache.match(URL_A)).toBeUndefined();
+      }
+    }
+
+    // Empty Expires is ignored (allows immutable), and stale-while-revalidate still extends past 0.
+    for (const headers of [
+      { "cache-control": "immutable", expires: "" },
+      { "cache-control": "stale-while-revalidate=60", expires: "not-a-date" },
+    ] as Record<string, string>[]) {
+      const { clock, caches } = setup();
+      clock.now = 1_000n * SECOND;
+      await caches.default.put(URL_A, response(headers));
+      expect(await text(caches.default, URL_A)).toBe("body");
+    }
+  });
+
+  test("empty proxy-revalidate= and no-cache= do not zero max-age, while non-empty values do", async () => {
+    for (const cacheControl of [
+      "max-age=60, proxy-revalidate=",
+      'max-age=60, proxy-revalidate=""',
+      "max-age=60, no-cache=",
+      'max-age=60, no-cache=""',
+    ]) {
+      const { clock, caches } = setup();
+      for (const cache of [caches.default, await caches.open("named")]) {
+        await cache.put(URL_A, response({ "cache-control": cacheControl }));
+        expect(await text(cache, URL_A)).toBe("body");
+      }
+      clock.now = 60n * SECOND;
+      expect(await caches.default.match(URL_A)).toBeUndefined();
+    }
+
+    for (const cacheControl of ["max-age=60, proxy-revalidate=1", "max-age=60, no-cache=field"]) {
+      const cache = setup().caches.default;
+      await cache.put(URL_A, response({ "cache-control": cacheControl }));
+      expect(await cache.match(URL_A)).toBeUndefined();
+    }
+  });
+});
+
+describe("Cache.delete()", () => {
+  const as = (method: string) => new Request(URL_A, { method });
+  const calls: [string, (cache: TearCache) => Promise<boolean>][] = [
+    ["a URL", (cache) => cache.delete(URL_A)],
+    ["a GET", (cache) => cache.delete(as("GET"))],
+    ["a HEAD with ignoreMethod", (cache) => cache.delete(as("HEAD"), { ignoreMethod: true })],
+    ["a POST with ignoreMethod", (cache) => cache.delete(as("POST"), { ignoreMethod: true })],
+  ];
+
+  for (const [name, del] of calls) {
+    test(`${name}: true up to an entry's last nanosecond, false and dropped once it has expired`, async () => {
+      for (const which of ["default", "open(name)"]) {
+        const { clock, caches } = setup();
+        const cache = which === "default" ? caches.default : await caches.open("v1");
+        await cache.put(URL_A, response());
+        clock.now = 60n * SECOND - 1n;
+        expect(await del(cache)).toBe(true);
+        expect(await del(cache)).toBe(false);
+
+        clock.now = 0n;
+        await cache.put(URL_A, response());
+        clock.now = 60n * SECOND; // no match() in between
+        expect(await del(cache)).toBe(false);
+        clock.now = 0n; // an entry that was still there would be fresh again
+        expect(await cache.match(URL_A)).toBeUndefined();
+        expect(await del(cache)).toBe(false);
+      }
+    });
+  }
+
+  test("a HEAD or POST without ignoreMethod deletes nothing, fresh or expired", async () => {
+    const { clock, caches } = setup();
+    await caches.default.put(URL_A, response());
+    for (const method of ["HEAD", "POST"]) expect(await caches.default.delete(as(method))).toBe(false);
+    expect(await text(caches.default, URL_A)).toBe("body");
+    clock.now = 60n * SECOND;
+    for (const method of ["HEAD", "POST"]) expect(await caches.default.delete(as(method))).toBe(false);
+    expect(await caches.default.delete(URL_A)).toBe(false);
+  });
+
+  test("an entry without a lifetime is deleted whenever it is", async () => {
+    const { clock, caches } = setup();
+    await caches.default.put(URL_A, response({}));
+    clock.now = 1_000_000n * SECOND;
+    expect(await caches.default.delete(URL_A)).toBe(true);
+  });
+
+  test("stale-while-revalidate and stale-if-error extend TTL past maxAge - Age and expire on schedule", async () => {
+    const clock = { now: 1_700_000_000_000_000_000n };
+    const caches = new TearCacheStorage(() => clock.now);
+    for (const cache of [caches.default, await caches.open("named")]) {
+      await cache.put(URL_A, response({ "cache-control": "max-age=60, proxy-revalidate, stale-while-revalidate=60" }));
+      expect(await cache.match(URL_A)).toBeDefined();
+
+      await cache.put(URL_A, response({ "cache-control": "max-age=, stale-if-error=1", age: "2" }));
+      expect(await cache.match(URL_A)).toBeUndefined();
+
+      await cache.put(URL_A, response({ "cache-control": "max-age=, stale-while-revalidate=1" }));
+      expect(await cache.match(URL_A)).toBeDefined();
+      clock.now += 1_300_000_000n;
+      expect(await cache.delete(URL_A)).toBe(false);
+    }
+  });
+
+  test("a Worker's delete() follows the trial's clock, the same in two trials", async () => {
+    const trial = async () => {
+      const rig = new Rig(cloudflare({ main: new URL("./fixtures/cache.ts", import.meta.url), runtime: builtins() }));
+      try {
+        await rig.open();
+        const seen: string[] = [];
+        for (const [path, ms] of [
+          ["/put?cache-control=max-age=10", 0n],
+          ["/delete", 9_999n],
+          ["/put?cache-control=max-age=10", 10_000n],
+          ["/delete", 20_000n],
+          ["/match", 20_000n],
+          ["/put?cache-control=s-maxage", 20_000n],
+          ["/match", 20_000n],
+        ] as const) {
+          rig.T = T0 + ms * MS;
+          const conn = rig.send(path, "GET");
+          await rig.run();
+          seen.push(rig.response(conn)!.text);
+        }
+        return { seen, replies: rig.replies };
+      } finally {
+        await rig.close();
+      }
+    };
+    const first = await trial();
+    expect(first.seen).toEqual(["put", "true", "put", "false", "miss", "put", "miss"]);
+    expect(await trial()).toEqual(first);
   });
 });
