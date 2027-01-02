@@ -8,6 +8,7 @@ function slots(proto: object) {
 }
 
 const RawUint8Array = Uint8Array;
+const { isView } = ArrayBuffer;
 const typedArray = slots(Object.getPrototypeOf(RawUint8Array.prototype) as object);
 const dataView = slots(DataView.prototype);
 
@@ -17,7 +18,7 @@ const dataView = slots(DataView.prototype);
  * view that a resize left out of bounds.
  */
 export function bufferBytes(value: unknown): Uint8Array | null {
-  if (!types.isAnyArrayBuffer(value) && !ArrayBuffer.isView(value)) return null;
+  if (!types.isAnyArrayBuffer(value) && !isView(value)) return null;
   try {
     if (types.isAnyArrayBuffer(value)) return new RawUint8Array(value);
     const view = types.isDataView(value) ? dataView : typedArray;

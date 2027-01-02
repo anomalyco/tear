@@ -1,10 +1,12 @@
 /**
  * WebSockets & platform globals on the Cloudflare platform: `WebSocketPair`,
  * `WebSocketRequestResponsePair`, `new Response(null, { status: 101, webSocket })`, `caches`,
- * and the socket objects a Durable Object accepts with the hibernation API (`ctx.acceptWebSocket`).
+ * `crypto.subtle.timingSafeEqual`, and the socket objects a Durable Object accepts with the
+ * hibernation API (`ctx.acceptWebSocket`).
  */
 import type { Body } from "@tear/host/system";
 import { bufferBytes } from "./buffers.ts";
+import { installTimingSafeEqual } from "./timing-safe-equal.ts";
 import { bytesOf, forgetRefusals } from "./wire.ts";
 
 export const READY_CONNECTING = 0;
@@ -616,6 +618,7 @@ let saved: {
   WebSocketPair: unknown;
   WebSocketRequestResponsePair: unknown;
   caches: unknown;
+  undoTimingSafeEqual: () => void;
 } | null = null;
 let savedSocketPrototype: {
   socket: typeof WebSocket;
@@ -684,23 +687,54 @@ function uninstallSocketPrototype(): void {
   savedSocketPrototype = null;
 }
 
-/** Installs `WebSocketPair`, `WebSocketRequestResponsePair`, `caches`, and the platform's `Response`. */
+function restoreGlobal(g: Record<string, unknown>, key: string, value: unknown): void {
+  if (value === undefined) delete g[key];
+  else g[key] = value;
+}
+
+/** Installs `WebSocketPair`, `WebSocketRequestResponsePair`, `caches`, `crypto.subtle.timingSafeEqual`, and the platform's `Response`. */
 export function installPlatformGlobals(nowNs: () => bigint = () => 0n, socketDefaults = NEWEST): void {
   const g = globalThis as unknown as Record<string, unknown>;
-  if (installed++ === 0) {
-    saved = {
+  if (installed === 0) {
+    const snapshot = {
       Response: globalThis.Response,
       WebSocketPair: g["WebSocketPair"],
       WebSocketRequestResponsePair: g["WebSocketRequestResponsePair"],
       caches: g["caches"],
+      undoTimingSafeEqual: () => {},
     };
-    g["Response"] = PlatformResponse;
-    g["WebSocketPair"] = WebSocketPair;
-    g["WebSocketRequestResponsePair"] = WebSocketRequestResponsePair;
-    installSocketPrototype();
+    let undoTse: (() => void) | null = null;
+    let setResponse = false;
+    let setWsPair = false;
+    let setWsReqResp = false;
+    let setSockProto = false;
+    try {
+      undoTse = installTimingSafeEqual();
+      g["Response"] = PlatformResponse;
+      setResponse = true;
+      g["WebSocketPair"] = WebSocketPair;
+      setWsPair = true;
+      g["WebSocketRequestResponsePair"] = WebSocketRequestResponsePair;
+      setWsReqResp = true;
+      installSocketPrototype();
+      setSockProto = true;
+      g["caches"] = new TearCacheStorage(nowNs);
+      snapshot.undoTimingSafeEqual = undoTse;
+      saved = snapshot;
+      installed = 1;
+    } catch (err) {
+      if (setSockProto) uninstallSocketPrototype();
+      if (setWsReqResp) restoreGlobal(g, "WebSocketRequestResponsePair", snapshot.WebSocketRequestResponsePair);
+      if (setWsPair) restoreGlobal(g, "WebSocketPair", snapshot.WebSocketPair);
+      if (setResponse) g["Response"] = snapshot.Response;
+      undoTse?.();
+      throw err;
+    }
+  } else {
+    // Each trial gets a fresh per-trial CacheStorage bound to its virtual clock.
+    g["caches"] = new TearCacheStorage(nowNs);
+    installed++;
   }
-  // Each trial gets a fresh per-trial CacheStorage bound to its virtual clock.
-  g["caches"] = new TearCacheStorage(nowNs);
   defaults = socketDefaults;
 }
 
@@ -708,6 +742,7 @@ export function uninstallPlatformGlobals(): void {
   if (installed === 0 || --installed > 0) return;
   forgetRefusals();
   uninstallSocketPrototype();
+  saved!.undoTimingSafeEqual();
   const g = globalThis as unknown as Record<string, unknown>;
   g["Response"] = saved!.Response;
   for (const [k, v] of [
@@ -715,8 +750,7 @@ export function uninstallPlatformGlobals(): void {
     ["WebSocketRequestResponsePair", saved!.WebSocketRequestResponsePair],
     ["caches", saved!.caches],
   ] as const) {
-    if (v === undefined) delete g[k];
-    else g[k] = v;
+    restoreGlobal(g, k, v);
   }
   saved = null;
   defaults = NEWEST;

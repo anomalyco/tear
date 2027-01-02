@@ -217,6 +217,8 @@ On a WebSocket from a stub, a listener that throws or rejects fails the trial, w
 
 `request.cf` is present on a `Request` a node received on its inbound connection (with deterministic `colo: "SJC"` and the other default properties), and follows that same `Request` when a Worker forwards it to a Durable Object stub. A `Request` the app builds itself, such as with `new Request(...)` or `stub.fetch(url, { method, ... })`, has `cf` null.
 
+`crypto.subtle.timingSafeEqual(a, b)` is there while a trial is open, with workerd's results and errors: two empty buffers are equal, and buffers of different lengths throw a `TypeError`.
+
 ## Ring-1 SQLite and per-DO RNG isolation
 
 When the host runs under Ring 1 (`libtear_det` / `TEAR_SHM`, see [Determinism](/tear-docs/mbt/systems/#determinism)), `@anomaly/tear-cloudflare` does **no SQL string rewriting**:
