@@ -45,9 +45,67 @@ pub fn quote_cmd_arg(arg: &str) -> String {
     }
 }
 
+/// Pure Windows verbatim-prefix stripper (`\\?\C:\...` -> `C:\...` and
+/// `\\?\UNC\server\share...` -> `\\server\share...`), leaving device/volume paths, bare drive
+/// roots (`\\?\C:`), non-UTF-8 paths, and malformed UNC roots untouched.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    let Some(rest) = s.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(br"UNC\") {
+        let unc_rest = &rest[4..];
+        if let Some((server, after_server)) = unc_rest.split_once('\\') {
+            let share = after_server
+                .split_once('\\')
+                .map_or(after_server, |(s, _)| s);
+            let valid_segment = |seg: &str| {
+                !seg.is_empty() && !matches!(seg, "." | ".." | "?") && !seg.contains('/')
+            };
+            if valid_segment(server) && valid_segment(share) {
+                return PathBuf::from(format!(r"\\{unc_rest}"));
+            }
+        }
+        return path;
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
+/// Strips a Windows `\\?\` verbatim prefix only when the simplified spelling resolves to the
+/// exact same canonical filesystem object (`cmd.exe` does not accept `\\?\` script paths).
+pub fn strip_verbatim_if_equivalent(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let owned = path.to_path_buf();
+        let stripped = strip_windows_verbatim_prefix(owned.clone());
+        if stripped != owned {
+            if let (Ok(orig_canon), Ok(stripped_canon)) = (
+                std::fs::canonicalize(&owned),
+                std::fs::canonicalize(&stripped),
+            ) {
+                if orig_canon == stripped_canon {
+                    return stripped;
+                }
+            }
+        }
+        owned
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
 /// Builds the inner `"<script>" <quoted args...>` payload passed to `cmd.exe /D /V:OFF /S /C "<payload>"`.
 pub fn build_batch_payload(script: &Path, args: &[String]) -> Result<String, &'static str> {
-    let script_str = script.to_string_lossy();
+    let normalized = strip_verbatim_if_equivalent(script);
+    let script_str = normalized.to_string_lossy();
     if !cmd_batch_text_supported(&script_str) {
         return Err(BATCH_PATH_UNSUPPORTED);
     }
@@ -110,16 +168,15 @@ fn append_bat_arg(out: &mut String, arg: &str) {
 /// `cmd.exe /E:ON /V:OFF /D /S /C "<payload>"`.
 ///
 /// Unlike [`build_batch_payload`] (which rejects `%` and `"` up front for `tear det exec`),
-/// this escapes `%` (via `%%cd:~,%`) and `"` (via `""`) so `DetEnv::new_command` preserves
-/// batch quoting for mixed arguments such as `["one,two", "50%"]`, rejecting only inputs that
-/// `std::process::Command` itself rejects (invalid script paths or `\r`/`\n` in arguments).
+/// this accepts valid NTFS script paths containing `^` or `%` (escaping `%` via `%%cd:~,%`
+/// inside quotes, stripping an equivalent `\\?\` verbatim prefix for `cmd.exe`) and escapes
+/// `%` and `"` in arguments so `DetEnv::new_command` never bypasses `tear_launch.exe` for any
+/// runnable `.bat`/`.cmd` target. Rejects only inputs that cannot be safely represented or
+/// executed (`"`, `\r`, `\n`, or trailing `\` in script paths, and `\r`/`\n` in arguments).
 pub fn build_escaped_batch_payload(script: &Path, args: &[String]) -> Result<String, &'static str> {
-    let script_str = script.to_string_lossy();
-    if script_str.ends_with('\\')
-        || script_str
-            .chars()
-            .any(|ch| matches!(ch, '"' | '^' | '%' | '\r' | '\n'))
-    {
+    let normalized = strip_verbatim_if_equivalent(script);
+    let script_str = normalized.to_string_lossy();
+    if script_str.ends_with('\\') || script_str.chars().any(|ch| matches!(ch, '"' | '\r' | '\n')) {
         return Err(BATCH_PATH_UNSUPPORTED);
     }
     for arg in args {
@@ -127,7 +184,15 @@ pub fn build_escaped_batch_payload(script: &Path, args: &[String]) -> Result<Str
             return Err(BATCH_ARGS_UNSUPPORTED);
         }
     }
-    let mut payload = format!("\"{script_str}\"");
+    let mut payload = String::with_capacity(script_str.len() + 2);
+    payload.push('"');
+    for ch in script_str.chars() {
+        if ch == '%' {
+            payload.push_str("%%cd:~,");
+        }
+        payload.push(ch);
+    }
+    payload.push('"');
     for arg in args {
         payload.push(' ');
         append_bat_arg(&mut payload, arg);
@@ -180,16 +245,63 @@ mod tests {
                 String::new(),
                 "hello world".to_owned(),
                 "plain".to_owned(),
+                r#"a"b"#.to_owned(),
+                r#"a\"b"#.to_owned(),
+                r"trail\".to_owned(),
+                r"a\b".to_owned(),
             ],
         )
         .expect("build escaped payload");
         assert_eq!(
             payload,
-            r#""C:\my dir\tool.cmd" "one,two" "50%%cd:~,%" "%%cd:~,%TEMP%%cd:~,%" "" "hello world" plain"#
+            r#""C:\my dir\tool.cmd" "one,two" "50%%cd:~,%" "%%cd:~,%TEMP%%cd:~,%" "" "hello world" plain "a""b" "a\\""b" "trail\\" a\b"#
+        );
+
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(r"C:\a^b\tool.cmd"), &["one,two".to_owned()])
+                .expect("caret path allowed"),
+            r#""C:\a^b\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(r"C:\100%\tool.cmd"), &["one,two".to_owned()])
+                .expect("percent path escaped"),
+            r#""C:\100%%cd:~,%\tool.cmd" "one,two""#
+        );
+        assert_eq!(
+            build_escaped_batch_payload(Path::new(r"C:\%TEMP%\tool.cmd"), &[])
+                .expect("env-like percent path escaped"),
+            r#""C:\%%cd:~,%TEMP%%cd:~,%\tool.cmd""#
         );
 
         assert!(build_escaped_batch_payload(script, &["bad\narg".to_owned()]).is_err());
         assert!(build_escaped_batch_payload(script, &["bad\rarg".to_owned()]).is_err());
-        assert!(build_escaped_batch_payload(Path::new(r"C:\%TEMP%\tool.cmd"), &[]).is_err());
+        assert!(build_escaped_batch_payload(Path::new(r#"C:\bad"dir\tool.cmd"#), &[]).is_err());
+        assert!(build_escaped_batch_payload(Path::new("C:\\bad\ndir\\tool.cmd"), &[]).is_err());
+        assert!(build_escaped_batch_payload(Path::new("C:\\bad\rdir\\tool.cmd"), &[]).is_err());
+        assert!(build_escaped_batch_payload(Path::new(r"C:\dir\"), &[]).is_err());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_device_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\repo\tool.cmd")),
+            PathBuf::from(r"C:\repo\tool.cmd")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\tool.cmd")),
+            PathBuf::from(r"\\srv\share\tool.cmd")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\Volume{123}\tool.cmd")),
+            PathBuf::from(r"\\?\Volume{123}\tool.cmd")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:")),
+            PathBuf::from(r"\\?\C:")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\..\share\tool.cmd")),
+            PathBuf::from(r"\\?\UNC\..\share\tool.cmd")
+        );
     }
 }

@@ -334,3 +334,98 @@ fn windows_det_env_preserves_batch_script_arguments_and_exit_code() {
         }
     }
 }
+
+#[test]
+fn windows_det_env_wraps_batch_scripts_with_caret_percent_and_verbatim_paths() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir in target");
+    let launcher = tear_det::tear_launch_path().expect("tear_launch.exe must be available");
+    let script_body = concat!(
+        "@echo off\r\n",
+        "echo COMP=%COMPUTERNAME%\r\n",
+        "echo A1=[%~1]\r\n",
+        "echo A2=[%~2]\r\n",
+        "echo A3=[%~3]\r\n",
+        "exit /b 42\r\n",
+    );
+    let args = vec!["one,two".to_owned(), "50%".to_owned(), r"a\b".to_owned()];
+
+    let mut preload_no_aslr = DetConfig::for_engine(EngineKind::Generic, 7);
+    preload_no_aslr.enable_preload = true;
+    preload_no_aslr.disable_aslr = true;
+
+    let mut no_aslr_only = DetConfig::for_engine(EngineKind::Generic, 7);
+    no_aslr_only.enable_preload = false;
+    no_aslr_only.disable_aslr = true;
+
+    let caret_dir = dir.path().join("a^b");
+    let percent_dir = dir.path().join("100%");
+    let env_percent_dir = dir.path().join("%TEMP%");
+    let verbatim_dir = dir.path().join("verbatim dir");
+    for d in [&caret_dir, &percent_dir, &env_percent_dir, &verbatim_dir] {
+        std::fs::create_dir_all(d).expect("mkdir special batch dir");
+    }
+
+    let caret_script = caret_dir.join("tool.cmd");
+    let percent_script = percent_dir.join("tool.cmd");
+    let env_percent_script = env_percent_dir.join("tool.cmd");
+    let plain_script = verbatim_dir.join("tool.cmd");
+    for s in [
+        &caret_script,
+        &percent_script,
+        &env_percent_script,
+        &plain_script,
+    ] {
+        std::fs::write(s, script_body).expect("write special batch script");
+    }
+    let verbatim_script = std::fs::canonicalize(&plain_script).expect("canonicalize plain script");
+    assert!(
+        verbatim_script.to_string_lossy().starts_with(r"\\?\"),
+        "expected canonicalize to produce a verbatim path, got {verbatim_script:?}"
+    );
+
+    for (case_name, script_path) in [
+        ("caret-dir", caret_script.as_path()),
+        ("percent-dir", percent_script.as_path()),
+        ("env-percent-dir", env_percent_script.as_path()),
+        ("verbatim-path", verbatim_script.as_path()),
+    ] {
+        for (mode_name, cfg, expect_tear_node) in [
+            ("preload+no-aslr", &preload_no_aslr, true),
+            ("no-aslr-only", &no_aslr_only, false),
+        ] {
+            let det = DetEnv::build(cfg, None);
+            let cmd_preview = det.new_command(script_path, &args);
+            assert_eq!(
+                cmd_preview.get_program(),
+                launcher.as_os_str(),
+                "{case_name} under {mode_name} must wrap through tear_launch.exe"
+            );
+            assert!(
+                cmd_preview.get_args().any(|a| a == "--no-aslr"),
+                "{case_name} under {mode_name} must pass --no-aslr to tear_launch.exe"
+            );
+
+            let out = det
+                .build_command(script_path, &args)
+                .output()
+                .unwrap_or_else(|e| panic!("run {case_name} under {mode_name}: {e}"));
+            let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(42),
+                "{case_name} under {mode_name} exit code mismatch: stdout={stdout:?} stderr={stderr:?}"
+            );
+            assert!(
+                stdout.contains("A1=[one,two]\nA2=[50%]\nA3=[a\\b]\n"),
+                "{case_name} under {mode_name} args mismatch: stdout={stdout:?} stderr={stderr:?}"
+            );
+            if expect_tear_node {
+                assert!(
+                    stdout.contains("COMP=TEAR-NODE\n"),
+                    "{case_name} under {mode_name} must run under tear_launch.exe DLL env: stdout={stdout:?}"
+                );
+            }
+        }
+    }
+}

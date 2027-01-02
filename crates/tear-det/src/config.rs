@@ -589,9 +589,10 @@ impl DetEnv {
                         }
                         Err(_) => {
                             // Never pass a `.bat`/`.cmd` directly to `tear_launch.exe` as plain
-                            // exe argv: let `std::process::Command` reject invalid batch inputs
-                            // (`\r`/`\n` in args or `"`, `^`, `%`, trailing `\` in script path)
-                            // at spawn time instead.
+                            // exe argv: only unencodable inputs (`\r`/`\n` in args, or `"`, `\r`,
+                            // `\n`, trailing `\` in script path, none of which can be a runnable
+                            // NTFS batch file) reach here, so `std::process::Command::spawn`
+                            // fails closed at spawn time.
                             let mut direct = Command::new(program_path);
                             direct.args(&all_args);
                             return direct;
@@ -1004,7 +1005,7 @@ mod tests {
                 dll.to_string_lossy().into_owned(),
                 "--no-aslr".to_owned(),
                 "--".to_owned(),
-                cmd_exe,
+                cmd_exe.clone(),
                 "/E:ON".to_owned(),
                 "/V:OFF".to_owned(),
                 "/D".to_owned(),
@@ -1013,6 +1014,35 @@ mod tests {
                 expected_payload,
             ]
         );
+
+        // Script paths with valid NTFS `^` and `%` characters must still wrap via tear_launch.exe
+        // (never falling back to bare `Command::new(script)` and dropping --dll/--no-aslr).
+        for (special_script, expected_script_token) in [
+            (r"C:\a^b\tool.cmd", r#""C:\a^b\tool.cmd""#),
+            (r"C:\100%\tool.cmd", r#""C:\100%%cd:~,%\tool.cmd""#),
+        ] {
+            let cmd_special =
+                det_no_preload.new_command(Path::new(special_script), &["one,two".to_owned()]);
+            assert_eq!(
+                cmd_special.get_program(),
+                launcher.as_os_str(),
+                "{special_script} must not bypass tear_launch.exe"
+            );
+            assert_eq!(
+                collect_args(&cmd_special),
+                vec![
+                    "--no-aslr".to_owned(),
+                    "--".to_owned(),
+                    cmd_exe.clone(),
+                    "/E:ON".to_owned(),
+                    "/V:OFF".to_owned(),
+                    "/D".to_owned(),
+                    "/S".to_owned(),
+                    "/C".to_owned(),
+                    format!("\"{expected_script_token} \"one,two\"\""),
+                ]
+            );
+        }
 
         // Invalid batch arguments (containing `\n`) must NOT be passed bare to tear_launch.exe;
         // they stay on the direct `Command` so `std::process::Command::spawn` rejects them.

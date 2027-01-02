@@ -1141,6 +1141,34 @@ fn build_batch_cmdline(cmd_exe: &str, script: &Path, args: &[String]) -> CliResu
 }
 
 #[cfg(any(windows, test))]
+fn build_windows_target_cmdline(
+    prog: &Path,
+    prepend_args: &[String],
+    prog_args: &[OsString],
+    cmd_exe: &Path,
+) -> CliResult<String> {
+    if is_windows_batch_script(prog) {
+        let mut script_args: Vec<String> = prepend_args.to_vec();
+        script_args.extend(
+            prog_args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        );
+        build_batch_cmdline(&cmd_exe.to_string_lossy(), prog, &script_args)
+    } else {
+        let mut full_args: Vec<String> = Vec::new();
+        full_args.push(prog.to_string_lossy().into_owned());
+        full_args.extend(prepend_args.iter().cloned());
+        full_args.extend(prog_args.iter().map(|a| a.to_string_lossy().into_owned()));
+        Ok(full_args
+            .iter()
+            .map(|a| quote_win_arg(a))
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+}
+
+#[cfg(any(windows, test))]
 fn build_windows_launcher_cmdline(
     target_cmdline: &str,
     det_dll: Option<&str>,
@@ -1240,24 +1268,9 @@ fn exec_in_place(
         fn GetLastError() -> u32;
     }
 
-    let target_cmdline = if is_windows_batch_script(prog) {
-        let script_args: Vec<String> = prog_args
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let cmd_exe = cmd_exe_path();
-        build_batch_cmdline(&cmd_exe.to_string_lossy(), prog, &script_args)?
-    } else {
-        let mut full_args: Vec<String> = Vec::new();
-        full_args.push(prog.to_string_lossy().into_owned());
-        full_args.extend(det_env.prepend_args.iter().cloned());
-        full_args.extend(prog_args.iter().map(|a| a.to_string_lossy().into_owned()));
-        full_args
-            .iter()
-            .map(|a| quote_win_arg(a))
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
+    let cmd_exe = cmd_exe_path();
+    let target_cmdline =
+        build_windows_target_cmdline(prog, &det_env.prepend_args, prog_args, &cmd_exe)?;
     let det_dll = det_env
         .env
         .iter()
@@ -1624,6 +1637,37 @@ mod tests {
         assert_eq!(
             build_windows_launcher_cmdline(target, Some(dll), true, None),
             target
+        );
+    }
+
+    #[test]
+    fn windows_target_cmdline_prepends_engine_args_for_both_batch_and_exe() {
+        let cmd_exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        let prepend = vec!["--predictable".to_owned(), "--random-seed=7".to_owned()];
+        let args = vec![OsString::from("app.js"), OsString::from("two words")];
+
+        let batch = build_windows_target_cmdline(
+            Path::new(r"C:\my dir\node.cmd"),
+            &prepend,
+            &args,
+            cmd_exe,
+        )
+        .expect("build batch target cmdline");
+        assert_eq!(
+            batch,
+            r#"C:\Windows\System32\cmd.exe /D /V:OFF /S /C ""C:\my dir\node.cmd" --predictable "--random-seed=7" app.js "two words"""#
+        );
+
+        let exe = build_windows_target_cmdline(
+            Path::new(r"C:\my dir\node.exe"),
+            &prepend,
+            &args,
+            cmd_exe,
+        )
+        .expect("build exe target cmdline");
+        assert_eq!(
+            exe,
+            r#""C:\my dir\node.exe" --predictable --random-seed=7 app.js "two words""#
         );
     }
 }
