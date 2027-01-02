@@ -531,6 +531,33 @@ interface CacheEntry {
   readonly expiresNs: bigint | null;
 }
 
+/** Parsed `Cache-Control` directives, keeping every `private` token so bare `private` isn't masked by `private=Set-Cookie`. */
+interface CacheDirectives {
+  readonly values: Map<string, string>;
+  readonly privateValues: string[];
+}
+
+function cacheDirectives(header: string): CacheDirectives {
+  const values = new Map<string, string>();
+  const privateValues: string[] = [];
+  for (const part of header.split(",")) {
+    const eq = part.indexOf("=");
+    const name = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (name.length === 0) continue;
+    const value = eq === -1 ? "" : part.slice(eq + 1).trim();
+    if (name === "private") privateValues.push(value.toLowerCase());
+    values.set(name, value);
+  }
+  return { values, privateValues };
+}
+
+function responseAgeSeconds(headers: Headers): bigint {
+  const raw = headers.get("age");
+  if (raw === null) return 0n;
+  const match = /^\s*(\d+)\s*$/.exec(raw);
+  return match !== null ? BigInt(match[1]!) : 0n;
+}
+
 export class TearCache {
   private readonly entries = new Map<string, CacheEntry>();
   private readonly nowNs: () => bigint;
@@ -539,16 +566,19 @@ export class TearCache {
     this.nowNs = nowNs;
   }
 
+  /** The URL an entry is stored under: absolute, without the fragment. Null for a method the cache doesn't serve. */
   private keyOf(req: Request | string | URL, ignoreMethod = false): string | null {
     const method = req instanceof Request ? req.method.toUpperCase() : "GET";
     if (!ignoreMethod && method !== "GET") return null;
-    if (req instanceof Request) return req.url;
-    if (req instanceof URL) return req.href;
+    const input = req instanceof Request ? req.url : String(req);
+    let url: URL;
     try {
-      return new URL(String(req)).href;
+      url = new URL(input);
     } catch {
-      return String(req);
+      throw new TypeError(`Invalid URL: ${input}`);
     }
+    url.hash = "";
+    return url.href;
   }
 
   async match(request: Request | string | URL, options?: { ignoreMethod?: boolean }): Promise<Response | undefined> {
@@ -565,13 +595,21 @@ export class TearCache {
 
   async put(request: Request | string | URL, response: Response): Promise<void> {
     const key = this.keyOf(request, false);
-    if (key === null) throw new TypeError("Cache.put() only supports GET requests.");
-    const cc = response.headers.get("cache-control") ?? "";
-    if (/\bno-store\b/i.test(cc)) return;
+    if (key === null) throw new TypeError("Cannot cache response to non-GET request.");
+    if (response.status === 206) throw new TypeError("Cannot cache response to a range request (206 Partial Content).");
+    if (response.headers.get("vary")?.includes("*")) throw new TypeError("Cannot cache response with 'Vary: *' header.");
+    const cc = cacheDirectives(response.headers.get("cache-control") ?? "");
+    // A single `private=Set-Cookie` directive stores the response without its cookies.
+    const hasPrivate = cc.privateValues.length > 0;
+    const dropCookies = cc.privateValues.length === 1 && cc.privateValues[0] === "set-cookie";
+    const cacheable = !cc.values.has("no-store") && (dropCookies || !(hasPrivate || response.headers.has("set-cookie")));
+    const now = this.nowNs();
     let expiresNs: bigint | null = null;
-    const m = /\b(?:s-maxage|max-age)=(\d+)\b/i.exec(cc);
-    if (m !== null) {
-      expiresNs = this.nowNs() + BigInt(m[1]!) * 1_000_000_000n;
+    const maxAge = cc.values.has("no-cache") ? "0" : cc.values.get("s-maxage") || cc.values.get("max-age");
+    if (maxAge !== undefined) {
+      const seconds = BigInt(/^"?(\d+)/.exec(maxAge)?.[1] ?? "0");
+      const remaining = seconds - responseAgeSeconds(response.headers);
+      expiresNs = remaining > 0n ? now + remaining * 1_000_000_000n : now;
     } else {
       const exp = response.headers.get("expires");
       if (exp !== null) {
@@ -579,10 +617,22 @@ export class TearCache {
         if (Number.isFinite(ms)) expiresNs = BigInt(ms) * 1_000_000n;
       }
     }
-    const body = new Uint8Array(await response.clone().arrayBuffer());
+    const expired = expiresNs !== null && expiresNs <= now;
+    const status = response.status;
+    const statusText = response.statusText;
     const headers: [string, string][] = [];
-    response.headers.forEach((v, k) => headers.push([k, v]));
-    this.entries.set(key, { status: response.status, statusText: response.statusText, headers, body, expiresNs });
+    if (cacheable && !expired) {
+      response.headers.forEach((v, k) => {
+        if (!(dropCookies && k === "set-cookie")) headers.push([k, v]);
+      });
+    }
+    const body = new Uint8Array(await response.arrayBuffer()); // used up even if the response isn't stored
+    if (!cacheable) return;
+    if (expired) {
+      this.entries.delete(key);
+      return;
+    }
+    this.entries.set(key, { status, statusText, headers, body, expiresNs });
   }
 
   async delete(request: Request | string | URL, options?: { ignoreMethod?: boolean }): Promise<boolean> {
