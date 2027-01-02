@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Effect } from "effect";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { JS_PRELOAD, JsPlatform, js, rawNet } from "../../src/js/index.ts";
 import { effect, effectHost } from "../../src/effect/index.ts";
@@ -176,8 +177,8 @@ describe("SF1: stop", () => {
   });
 
   test.skipIf(process.platform === "win32")("an unhandled out-of-turn rejection before close is reported as itself, and stop still runs", async () => {
-    const fifo = "/tmp/opencode/tear-r2-stop.fifo";
-    const marker = "/tmp/opencode/tear-r2-stop.marker";
+    const fifo = join(tmpdir(), "tear-r2-stop.fifo");
+    const marker = join(tmpdir(), "tear-r2-stop.marker");
     fs.rmSync(fifo, { force: true });
     fs.rmSync(marker, { force: true });
     rawNet.spawnSync!(["mkfifo", fifo]);

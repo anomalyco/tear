@@ -1,6 +1,7 @@
 /** `js()`'s `engine`, `runtime`, `stop` and `preload` options, and `fs.close(fd, undefined)`. */
 import { afterEach, describe, expect, test } from "bun:test";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { JS_PRELOAD, js, rawNet } from "../../src/js/index.ts";
 import { BuiltinsRuntime, builtins } from "../../src/builtins/index.ts";
@@ -157,7 +158,7 @@ describe("js({ preload })", () => {
 
 describe("fs.close(fd, undefined)", () => {
   test("settles within the turn and forgets the descriptor", async () => {
-    const file = "/tmp/opencode/tear-fs-close-undefined.txt";
+    const file = join(tmpdir(), "tear-fs-close-undefined.txt");
     fs.writeFileSync(file, "x");
     const h = track(
       drive(
