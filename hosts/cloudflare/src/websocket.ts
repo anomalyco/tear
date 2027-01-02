@@ -11,6 +11,13 @@ export const READY_CONNECTING = 0;
 export const READY_OPEN = 1;
 export const READY_CLOSING = 2;
 export const READY_CLOSED = 3;
+/** workerd's second names for them, which Bun's `WebSocket` lacks. */
+const READY_STATES = {
+  READY_STATE_CONNECTING: READY_CONNECTING,
+  READY_STATE_OPEN: READY_OPEN,
+  READY_STATE_CLOSING: READY_CLOSING,
+  READY_STATE_CLOSED: READY_CLOSED,
+};
 
 /** Where a bound socket's frames go. */
 export interface SocketSink {
@@ -83,6 +90,10 @@ interface RegisteredListener {
   live: boolean;
 }
 
+function defineConstants(target: object, constants: Record<string, number>): void {
+  for (const [name, value] of Object.entries(constants)) Object.defineProperty(target, name, { value, enumerable: true, configurable: true });
+}
+
 /** One end of a WebSocket. */
 export class TearWebSocket extends EventTarget {
   readyState = READY_CONNECTING;
@@ -145,6 +156,8 @@ export class TearWebSocket extends EventTarget {
   readonly role: "pair" | "proxy" | "hibernated";
 
   static {
+    const { CONNECTING, OPEN, CLOSING, CLOSED } = this;
+    defineConstants(this.prototype, { CONNECTING, OPEN, CLOSING, CLOSED, ...READY_STATES });
     for (const type of ["open", "message", "close", "error"]) {
       Object.defineProperty(this.prototype, `on${type}`, {
         configurable: true,
@@ -573,6 +586,7 @@ let saved: {
   caches: unknown;
 } | null = null;
 let savedSocketPrototype: {
+  socket: typeof WebSocket;
   proto: Record<string, unknown>; // the one patched: tear's hooks give `WebSocket` another
   close: unknown;
   serializeAttachment: unknown;
@@ -589,11 +603,13 @@ function installSocketPrototype(): void {
   const proto = WebSocket.prototype as unknown as Record<string, unknown>;
   if (savedSocketPrototype !== null) return;
   savedSocketPrototype = {
+    socket: WebSocket,
     proto,
     close: proto["close"],
     serializeAttachment: proto["serializeAttachment"],
     deserializeAttachment: proto["deserializeAttachment"],
   };
+  for (const target of [WebSocket, proto]) defineConstants(target, READY_STATES);
   const nativeClose = savedSocketPrototype.close;
   if (typeof proto["serializeAttachment"] !== "function") {
     proto["serializeAttachment"] = function serializeAttachment(value: unknown): void {
@@ -627,7 +643,8 @@ function installSocketPrototype(): void {
 
 function uninstallSocketPrototype(): void {
   if (savedSocketPrototype === null) return;
-  const { proto, ...members } = savedSocketPrototype;
+  const { socket, proto, ...members } = savedSocketPrototype;
+  for (const target of [socket, proto]) for (const name of Object.keys(READY_STATES)) Reflect.deleteProperty(target, name);
   for (const [key, value] of Object.entries(members)) {
     if (value === undefined) delete proto[key];
     else proto[key] = value;
