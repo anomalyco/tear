@@ -177,28 +177,31 @@ function msOf(t: number | Date): number {
 
 /** The asynchronous storage API over the object's file, gated. */
 export class GatedStorage implements DurableObjectStorage {
-  private rolledBack = false;
+  #rolledBack = false;
   /** A transaction's: whether one of its operations wrote. */
-  private wrote = false;
+  #wrote = false;
   /** Counter for nested transaction SQLite SAVEPOINT names. */
-  private savepointSeq = 0;
+  #savepointSeq = 0;
 
-  private readonly o: GatedObject;
-  private readonly gen: number;
-  private readonly inTransaction: boolean;
+  readonly #o: GatedObject;
+  readonly #gen: number;
+  readonly #inTransaction: boolean;
+  /** An own property, as on workerd: a `Proxy` of the storage reads it too. */
+  readonly sql: SqlStorage;
 
   constructor(
     o: GatedObject,
     gen: number,
     inTransaction = false,
   ) {
-    this.o = o;
-    this.gen = gen;
-    this.inTransaction = inTransaction;
+    this.#o = o;
+    this.#gen = gen;
+    this.#inTransaction = inTransaction;
+    this.sql = this.#sqlStorage();
   }
 
-  private live(): void {
-    if (this.o.generation !== this.gen) throw new Evicted();
+  #live(): void {
+    if (this.#o.generation !== this.#gen) throw new Evicted();
   }
 
   /**
@@ -206,24 +209,24 @@ export class GatedStorage implements DurableObjectStorage {
    * it (on a later settle round, after the caller and everything else runnable went quiet). `f`
    * runs then, so the caller copies the arguments it uses first: the app may change them meanwhile.
    */
-  private op<T>(f: () => T, write = false): Promise<T> {
-    this.live();
-    if (this.rolledBack) return Promise.reject(new Error("Cannot perform storage operation on rolled back transaction"));
-    const o = this.o;
-    if (!this.inTransaction && o.tx.owner !== null) {
+  #op<T>(f: () => T, write = false): Promise<T> {
+    this.#live();
+    if (this.#rolledBack) return Promise.reject(new Error("Cannot perform storage operation on rolled back transaction"));
+    const o = this.#o;
+    if (!this.#inTransaction && o.tx.owner !== null) {
       // T70: If called from inside the active transaction's async context (e.g. `ctx.storage.put`
       // inside `ctx.storage.transaction(async () => ...)`), route into that transaction instead of
       // self-deadlocking. Operations from OTHER concurrent fibers still wait via untilNoTransaction().
       const current = activeTxn.getStore();
-      if (current !== undefined && current === o.tx.owner) return current.op(f, write);
-      return this.untilNoTransaction().then(() => this.op(f, write));
+      if (current !== undefined && current === o.tx.owner) return current.#op(f, write);
+      return this.#untilNoTransaction().then(() => this.#op(f, write));
     }
-    const gen = this.gen;
+    const gen = this.#gen;
     o.gate.storage += 1;
     // A write inside a transaction is confirmed by the transaction's commit (workerd's
     // ExplicitTxn): it takes no id of its own.
-    if (write && this.inTransaction) this.wrote = true;
-    const id = write && !this.inTransaction ? ++o.writes.issued : 0;
+    if (write && this.#inTransaction) this.#wrote = true;
+    const id = write && !this.#inTransaction ? ++o.writes.issued : 0;
     const out = new Promise<T>((resolve, reject) => {
       o.ops.push(() => {
         if (o.generation !== gen) return;
@@ -242,9 +245,9 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   /** Resolves once every operation queued before it has completed (they complete in order). */
-  private barrier(): Promise<void> {
-    const o = this.o;
-    const gen = this.gen;
+  #barrier(): Promise<void> {
+    const o = this.#o;
+    const gen = this.#gen;
     o.gate.storage += 1;
     const out = new Promise<void>((resolve) => {
       o.ops.push(() => {
@@ -258,8 +261,8 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   sync(): Promise<void> {
-    this.live();
-    return this.barrier();
+    this.#live();
+    return this.#barrier();
   }
 
   get<T = unknown>(key: string): Promise<T | undefined>;
@@ -268,21 +271,21 @@ export class GatedStorage implements DurableObjectStorage {
     if (Array.isArray(k) && k.length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot get more than ${MAX_BATCH_KEYS} keys at once (got ${k.length}).`));
     }
-    if (!Array.isArray(k)) return this.op(() => this.o.store.get(k));
-    this.live();
+    if (!Array.isArray(k)) return this.#op(() => this.#o.store.get(k));
+    this.#live();
     let keys: string[];
     try {
       keys = [...k];
     } catch (err) {
       return Promise.reject(err);
     }
-    return this.op(() => {
+    return this.#op(() => {
       // T70: Cloudflare returns get(keys) sorted by UTF-8 bytes (matching SQLite ORDER BY / list()).
       const sorted = keys.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
       const out = new Map<string, unknown>();
       for (const key of sorted) {
         if (out.has(key)) continue;
-        const v = this.o.store.get(key);
+        const v = this.#o.store.get(key);
         if (v !== undefined) out.set(key, v);
       }
       return out;
@@ -295,15 +298,15 @@ export class GatedStorage implements DurableObjectStorage {
     if (typeof k !== "string" && Object.keys(k).length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot put more than ${MAX_BATCH_KEYS} keys at once (got ${Object.keys(k).length}).`));
     }
-    this.live();
+    this.#live();
     let encoded: [key: string, value: string][];
     try {
       encoded = (typeof k === "string" ? [[k, value] as const] : Object.entries(k)).map(([key, v]) => [key, encodeValue(v)]);
     } catch (err) {
       return Promise.reject(err);
     }
-    const write = () => encoded.forEach(([key, v]) => this.o.store.putEncoded(key, v));
-    return this.op(() => (encoded.length === 1 ? write() : this.atomically(write)), true);
+    const write = () => encoded.forEach(([key, v]) => this.#o.store.putEncoded(key, v));
+    return this.#op(() => (encoded.length === 1 ? write() : this.#atomically(write)), true);
   }
 
   delete(key: string): Promise<boolean>;
@@ -312,41 +315,41 @@ export class GatedStorage implements DurableObjectStorage {
     if (Array.isArray(k) && k.length > MAX_BATCH_KEYS) {
       return Promise.reject(new RangeError(`Cannot delete more than ${MAX_BATCH_KEYS} keys at once (got ${k.length}).`));
     }
-    if (!Array.isArray(k)) return this.op(() => this.o.store.delete(k), true);
-    this.live();
+    if (!Array.isArray(k)) return this.#op(() => this.#o.store.delete(k), true);
+    this.#live();
     // Unlike get(keys), an array that can't be read throws here, as in workerd.
     const keys = [...k];
-    return this.op(() => {
+    return this.#op(() => {
       let n = 0;
-      this.atomically(() => keys.forEach((key) => (n += this.o.store.delete(key) ? 1 : 0)));
+      this.#atomically(() => keys.forEach((key) => (n += this.#o.store.delete(key) ? 1 : 0)));
       return n;
     }, true);
   }
 
   deleteAll(): Promise<void> {
-    return this.op(() => {
-      this.o.store.deleteAll();
-      this.alarmChanged();
+    return this.#op(() => {
+      this.#o.store.deleteAll();
+      this.#alarmChanged();
     }, true);
   }
 
   list<T = unknown>(options?: ListOptions): Promise<Map<string, T>> {
-    this.live();
+    this.#live();
     let opts: ListOptions;
     try {
       opts = copyListOptions(options ?? {});
     } catch (err) {
       return Promise.reject(err);
     }
-    return this.op(() => this.o.store.list(opts) as Map<string, T>);
+    return this.#op(() => this.#o.store.list(opts) as Map<string, T>);
   }
 
   /** Resolves once no transaction owns the connection. */
-  private async untilNoTransaction(): Promise<void> {
-    const o = this.o;
+  async #untilNoTransaction(): Promise<void> {
+    const o = this.#o;
     while (o.tx.owner !== null) {
       await new Promise<void>((resolve) => o.tx.waiters.push(resolve));
-      this.live();
+      this.#live();
     }
   }
 
@@ -356,24 +359,24 @@ export class GatedStorage implements DurableObjectStorage {
    * operations outside the transaction wait until it ends.
    */
   async transaction<T>(closure: (txn: DurableObjectTransaction) => Promise<T>): Promise<T> {
-    this.live();
-    const o = this.o;
+    this.#live();
+    const o = this.#o;
     const runNested = async (parent: GatedStorage): Promise<T> => {
-      const sp = `_tear_sp_${++parent.savepointSeq}`;
+      const sp = `_tear_sp_${++parent.#savepointSeq}`;
       const db = o.store.db;
       // Flush any pending ops before creating the savepoint so they belong to the outer scope.
-      if (o.ops.length > 0) await this.barrier();
+      if (o.ops.length > 0) await this.#barrier();
       const { alarmChanged } = o.tx;
       db.run(`savepoint ${sp}`);
       try {
         const res = await activeTxn.run(parent, () => closure(parent));
-        if (!parent.rolledBack && o.ops.length > 0) await this.barrier();
-        if (o.generation === this.gen && db.inTransaction && !parent.rolledBack) {
+        if (!parent.#rolledBack && o.ops.length > 0) await this.#barrier();
+        if (o.generation === this.#gen && db.inTransaction && !parent.#rolledBack) {
           db.run(`release savepoint ${sp}`);
         }
         return res;
       } catch (err) {
-        if (o.generation === this.gen) {
+        if (o.generation === this.#gen) {
           while (o.ops.length > 0) o.ops.shift()!();
           if (db.inTransaction) {
             db.run(`rollback to savepoint ${sp}`);
@@ -384,28 +387,28 @@ export class GatedStorage implements DurableObjectStorage {
         throw err;
       }
     };
-    if (this.inTransaction) return runNested(this);
+    if (this.#inTransaction) return runNested(this);
     // T70: Nested ctx.storage.transaction() inside an already-active transaction on the same fiber.
     const current = activeTxn.getStore();
     if (current !== undefined && current === o.tx.owner) return runNested(current);
     const db = o.store.db;
     o.gate.transactions += 1;
     try {
-      await this.untilNoTransaction();
+      await this.#untilNoTransaction();
     } catch (err) {
-      if (o.generation === this.gen) o.gate.transactions -= 1;
+      if (o.generation === this.#gen) o.gate.transactions -= 1;
       throw err;
     }
-    const txn = new GatedStorage(o, this.gen, true);
+    const txn = new GatedStorage(o, this.#gen, true);
     try {
       for (;;) {
-        await this.barrier();
-        this.live();
+        await this.#barrier();
+        this.#live();
         if (o.tx.owner === null) break;
-        await this.untilNoTransaction();
+        await this.#untilNoTransaction();
       }
     } catch (err) {
-      if (o.generation === this.gen) o.gate.transactions -= 1;
+      if (o.generation === this.#gen) o.gate.transactions -= 1;
       throw err;
     }
     o.tx.owner = txn;
@@ -425,27 +428,27 @@ export class GatedStorage implements DurableObjectStorage {
     let out: T;
     try {
       out = await activeTxn.run(txn, () => closure(txn));
-      if (!txn.rolledBack && o.ops.length > 0) await this.barrier();
+      if (!txn.#rolledBack && o.ops.length > 0) await this.#barrier();
     } catch (err) {
-      if (o.generation === this.gen) {
+      if (o.generation === this.#gen) {
         while (o.ops.length > 0) o.ops.shift()!();
         if (db.inTransaction) db.run("rollback");
         release();
       }
       throw err;
     }
-    if (o.generation !== this.gen) return out;
-    if (txn.rolledBack) {
+    if (o.generation !== this.#gen) return out;
+    if (txn.#rolledBack) {
       if (db.inTransaction) db.run("rollback");
       release();
       return out;
     }
-    if (!txn.wrote && stamp() === before) {
+    if (!txn.#wrote && stamp() === before) {
       db.run("commit");
       release();
       return out;
     }
-    const gen = this.gen;
+    const gen = this.#gen;
     const commitId = ++o.writes.issued;
     o.gate.storage += 1;
     o.gate.transactions -= 1;
@@ -454,7 +457,7 @@ export class GatedStorage implements DurableObjectStorage {
       o.gate.storage -= 1;
       try {
         db.run("commit");
-        this.dropStaleAlarm();
+        this.#dropStaleAlarm();
       } catch {
         if (db.inTransaction) db.run("rollback");
       }
@@ -472,27 +475,27 @@ export class GatedStorage implements DurableObjectStorage {
    * async closure commits at its first `await`.
    */
   transactionSync<T>(closure: () => T): T {
-    this.live();
+    this.#live();
     if (typeof closure !== "function") {
       throw new TypeError("Failed to execute 'transactionSync' on 'DurableObjectStorage': parameter 1 is not of type 'function'.");
     }
-    const o = this.o;
+    const o = this.#o;
     const db = o.store.db;
     // Operations issued before it belong outside the savepoint, and those issued inside it, inside.
-    this.flushOps();
+    this.#flushOps();
     const { alarmChanged } = o.tx;
     // Savepoints with one name nest: SQLite takes the innermost.
     db.run("savepoint _tear_sync");
     try {
       const out = closure();
-      this.flushOps();
+      this.#flushOps();
       db.run("release savepoint _tear_sync");
-      this.dropStaleAlarm();
+      this.#dropStaleAlarm();
       return out;
     } catch (err) {
       // After ctx.abort() the object was reset, and its transaction rolled back with it.
-      if (o.generation === this.gen) {
-        this.flushOps();
+      if (o.generation === this.#gen) {
+        this.#flushOps();
         if (db.inTransaction) {
           db.run("rollback to savepoint _tear_sync");
           db.run("release savepoint _tear_sync");
@@ -504,84 +507,84 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   /** Completes the operations issued so far now, in order, ahead of synchronous SQL. */
-  private flushOps(): void {
-    const o = this.o;
+  #flushOps(): void {
+    const o = this.#o;
     if (o.ops.length === 0) return;
     while (o.ops.length > 0) o.ops.shift()!();
     o.kick();
   }
 
-  private alarmChanged(): void {
-    this.o.tx.alarmChanged = true;
-    this.dropStaleAlarm();
+  #alarmChanged(): void {
+    this.#o.tx.alarmChanged = true;
+    this.#dropStaleAlarm();
   }
 
   /**
    * Drops the alarm queued at the gate if it was deleted or moved. While a transaction is open that
    * may still be undone, so the outermost commit decides.
    */
-  private dropStaleAlarm(): void {
-    if (!this.o.store.db.inTransaction) this.o.unqueueAlarm();
+  #dropStaleAlarm(): void {
+    if (!this.#o.store.db.inTransaction) this.#o.unqueueAlarm();
   }
 
   /** Undoes the transaction now: its later operations reject. */
   rollback(): void {
-    if (!this.inTransaction) throw new Error("rollback() is only available inside a transaction");
-    if (this.rolledBack) return;
-    const o = this.o;
-    if (o.generation === this.gen) {
+    if (!this.#inTransaction) throw new Error("rollback() is only available inside a transaction");
+    if (this.#rolledBack) return;
+    const o = this.#o;
+    if (o.generation === this.#gen) {
       while (o.ops.length > 0) o.ops.shift()!();
       if (o.store.db.inTransaction) o.store.db.run("rollback");
     }
-    this.rolledBack = true;
+    this.#rolledBack = true;
   }
 
   getAlarm(): Promise<number | null> {
-    return this.op(() => {
-      const row = this.o.store.alarm();
+    return this.#op(() => {
+      const row = this.#o.store.alarm();
       // One that waits at the gate is marked running, but `alarm()` hasn't started.
-      return row === null || (row.running && !this.o.alarmQueued()) ? null : Number(row.alarmNs / 1_000_000n);
+      return row === null || (row.running && !this.#o.alarmQueued()) ? null : Number(row.alarmNs / 1_000_000n);
     });
   }
 
   setAlarm(scheduledTime: number | Date): Promise<void> {
     const ms = msOf(scheduledTime);
     if (!Number.isFinite(ms)) return Promise.reject(new TypeError("setAlarm needs a finite time"));
-    if (!this.o.hasAlarm()) return Promise.reject(new TypeError("Your Durable Object class must have an alarm() handler in order to call setAlarm()"));
-    return this.op(() => {
+    if (!this.#o.hasAlarm()) return Promise.reject(new TypeError("Your Durable Object class must have an alarm() handler in order to call setAlarm()"));
+    return this.#op(() => {
       // T75: Truncate fractional milliseconds (consistent with getAlarm() BigInt division).
-      this.o.store.setAlarm(BigInt(Math.trunc(ms)) * 1_000_000n);
-      this.alarmChanged();
+      this.#o.store.setAlarm(BigInt(Math.trunc(ms)) * 1_000_000n);
+      this.#alarmChanged();
     }, true);
   }
 
   deleteAlarm(): Promise<void> {
-    return this.op(() => {
-      this.o.store.deleteAlarm();
-      this.alarmChanged();
+    return this.#op(() => {
+      this.#o.store.deleteAlarm();
+      this.#alarmChanged();
     }, true);
   }
 
-  get sql(): SqlStorage {
-    const store = this.o.store;
-    const live = () => this.live();
-    const flushOps = () => this.flushOps();
+  #sqlStorage(): SqlStorage {
+    const store = () => this.#o.store;
+    const live = () => this.#live();
+    const flushOps = () => this.#flushOps();
     return {
       get databaseSize(): number {
         live();
-        return store.databaseSize();
+        return store().databaseSize();
       },
       exec<Row>(query: string, ...bindings: SQLQueryBindings[]): SqlCursor<Row> {
         live();
         flushOps();
-        const run = store.exec<Row>(query, bindings);
+        const run = store().exec<Row>(query, bindings);
         return cursor(run.rows, run.rawRows, run.columnNames, run.rowsRead, run.rowsWritten);
       },
     };
   }
 
-  private atomically(f: () => void): void {
-    const db = this.o.store.db;
+  #atomically(f: () => void): void {
+    const db = this.#o.store.db;
     if (db.inTransaction) f();
     else db.transaction(f)();
   }

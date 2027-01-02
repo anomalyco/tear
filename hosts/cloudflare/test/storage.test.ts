@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { ALARM_TABLE, DoStore, StorageFile, detLibPath, storagePath } from "../src/index.ts";
+import { GatedStorage } from "../src/state.ts";
 
 describe("storage files", () => {
   test("reopening a file (a restarted host) re-arms an alarm that fired but never finished", () => {
@@ -81,6 +82,24 @@ describe("storage files", () => {
     const store = new DoStore(storagePath(mkdtempSync(join(tmpdir(), "tear-cf-")), long, "x"));
     store.close();
   });
+});
+
+test("ctx.storage has only its public members, so no property an app sets on it can replace tear's own", () => {
+  const storage = new GatedStorage({} as never, 0);
+  expect([storage, GatedStorage.prototype].flatMap((o) => Reflect.ownKeys(o)).sort()).toEqual([
+    "constructor", "delete", "deleteAlarm", "deleteAll", "get", "getAlarm", "list", "put", "rollback",
+    "setAlarm", "sql", "sync", "transaction", "transactionSync",
+  ]);
+});
+
+test("ctx.storage.sql works through a Proxy of the storage, and is the same object each time", () => {
+  const store = new DoStore(join(mkdtempSync(join(tmpdir(), "tear-cf-")), "proxy.sqlite"));
+  const storage = new GatedStorage({ store, generation: 0, ops: [] } as never, 0);
+  const proxy = new Proxy(storage, {});
+  expect(proxy.sql.exec("select 1 as n").toArray()).toEqual([{ n: 1 }]);
+  expect(proxy.sql.databaseSize).toBe(store.databaseSize());
+  expect(proxy.sql).toBe(storage.sql);
+  store.close();
 });
 
 test("an alarm table from before the backoff columns keeps its retry count and backoff", () => {
