@@ -203,6 +203,17 @@ const NO_KV =
 /** What every built-in iterator inherits: `map`, `filter` and the like. */
 const IteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())) as object;
 
+/** workerd reads a list's `limit` as a 32-bit integer: NaN, Infinity and 0.5 are 0. */
+function checkListLimitRange(limit: number | undefined): void {
+  if (Number.isFinite(limit) && Math.trunc(limit!) !== (limit! | 0)) throw new TypeError("Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
+}
+
+/** The checks workerd makes on list options, for `storage.list()` and `storage.kv.list()` alike. */
+function checkListOptions(o: { start?: string; startAfter?: string; limit?: number }): void {
+  if (o.start !== undefined && o.startAfter !== undefined) throw new TypeError("list() cannot be called with both start and startAfter values.");
+  if (o.limit !== undefined && (o.limit | 0) <= 0) throw new TypeError("List limit must be positive.");
+}
+
 /** `ctx.storage.kv`. `run` is the storage's `#sync`. Keys become strings, as on workerd. */
 class SyncKv implements SyncKvStorage {
   readonly #run: <T>(f: (store: DoStore) => T, write?: boolean) => T;
@@ -228,12 +239,10 @@ class SyncKv implements SyncKvStorage {
 
   list<T = unknown>(options?: SyncKvListOptions): IterableIterator<[string, T]> {
     const { limit, ...range } = copyListOptions(options ?? {});
-    // workerd reads it as a 32-bit integer: NaN, Infinity and 0.5 are 0.
-    if (Number.isFinite(limit) && Math.trunc(limit!) !== (limit! | 0)) throw new TypeError("Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
+    checkListLimitRange(limit);
     const run = this.#run;
     const listing = run((store) => {
-      if (range.start !== undefined && range.startAfter !== undefined) throw new TypeError("list() cannot be called with both start and startAfter values.");
-      if (limit !== undefined && (limit | 0) <= 0) throw new TypeError("List limit must be positive.");
+      checkListOptions({ ...range, limit });
       return ++store.listings;
     });
     const read = (rest: ListOptions) => run((store) => [...listKv(store.db, { ...range, ...rest, limit: 1 })][0]) as [string, T] | undefined;
@@ -479,6 +488,10 @@ export class GatedStorage implements DurableObjectStorage {
     let opts: ListOptions;
     try {
       opts = copyListOptions(options ?? {});
+      checkListLimitRange(opts.limit);
+      checkListOptions(opts);
+      // A limit in range is a 32-bit integer, as workerd reads it.
+      if (opts.limit !== undefined) opts = { ...opts, limit: opts.limit | 0 };
     } catch (err) {
       return Promise.reject(err);
     }

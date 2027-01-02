@@ -189,6 +189,12 @@ async function kvCase(storage: DurableObjectStorage, name: string): Promise<unkn
     "list while listing": () => {
       for (const _ of kv.list()) keys(kv.list({ prefix: "b" }));
     },
+    "storage.list limit 0": () => storage.list({ limit: 0 }),
+    "storage.list limit -1": () => storage.list({ limit: -1 }),
+    "storage.list limit over 32 bits": () => storage.list({ limit: 2 ** 32 + 1 }),
+    "storage.list limit Infinity": () => storage.list({ limit: Infinity }),
+    "storage.list start and startAfter": () => storage.list({ start: "a", startAfter: "b" }),
+    "storage.list limit 2": async () => [...(await storage.list({ limit: 2 })).keys()].join(""),
     "storage.list while listing": async () => {
       const entries = kv.list();
       await storage.list();
