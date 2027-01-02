@@ -365,6 +365,8 @@ interface ConnRecord {
   readonly generation: number;
   readonly gone: Set<string>;
   readonly wsClosed: Set<string>;
+  /** Ended by `cut()`: what either end sends on it from then on reaches nobody. */
+  cut: boolean;
 }
 
 interface QueuedMessage {
@@ -1375,6 +1377,7 @@ export class ReplaySwitch {
         generation,
         gone: new Set(),
         wsClosed: new Set(),
+        cut: false,
       });
     } else {
       const knows = this.sentOn(m.from, m.conn, m.to, m.kind);
@@ -1397,6 +1400,7 @@ export class ReplaySwitch {
       }
       const stale =
         knows === undefined ||
+        c.cut ||
         this.latest(c.client, m.conn) !== gen ||
         c.gone.has(msg.from) ||
         c.gone.has(msg.to);
@@ -1472,6 +1476,7 @@ export class ReplaySwitch {
     for (const gen of openGens) {
       const c = this.conns.get(gen)!;
       c.open = false;
+      c.cut = true;
       if (c.serviceConn !== null) {
         for (const req of this.openServiceReqs) {
           if (req.serviceConn === c.serviceConn) {
