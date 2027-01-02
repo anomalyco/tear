@@ -30,6 +30,7 @@ import {
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { addTearListener, removeTearListener } from "../../system/tear-listener.ts";
 import { connectMysql } from "./client.ts";
 
 /** SQL sessions the owned server is administered through (the client is injected). */
@@ -780,18 +781,18 @@ export class MysqlServer {
         }
       })();
     };
-    process.once("exit", exit);
-    process.once("SIGINT", signal);
-    process.once("SIGTERM", signal);
+    addTearListener("exit", exit, { once: true });
+    addTearListener("SIGINT", signal, { once: true });
+    addTearListener("SIGTERM", signal, { once: true });
     this.handlers = { exit, signal };
   }
 
   private removeHandlers(): void {
     const handlers = this.handlers;
     if (handlers === null) return;
-    process.off("exit", handlers.exit);
-    process.off("SIGINT", handlers.signal);
-    process.off("SIGTERM", handlers.signal);
+    removeTearListener("exit", handlers.exit);
+    removeTearListener("SIGINT", handlers.signal);
+    removeTearListener("SIGTERM", handlers.signal);
     this.handlers = null;
   }
 }

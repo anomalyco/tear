@@ -19,6 +19,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pngSize } from "./png.ts";
+import { addTearListener, removeTearListener } from "../system/tear-listener.ts";
 
 /** A time on tear's virtual clock, in Unix-epoch nanoseconds (`ctx`'s clock, or `Date.now() * 1e6`). */
 export type Nanos = bigint | number | string;
@@ -233,7 +234,7 @@ export function createFrameSeriesRecorder(recordDir: string | undefined, options
   let listening = false;
   const unlisten = (): void => {
     if (listening) {
-      process.removeListener("exit", onExit);
+      removeTearListener("exit", onExit);
       listening = false;
     }
   };
@@ -260,7 +261,7 @@ export function createFrameSeriesRecorder(recordDir: string | undefined, options
     queue.push(img);
     // A process stopped without finishing (`env.restart`) still writes what it took.
     if (!listening) {
-      process.once("exit", onExit);
+      addTearListener("exit", onExit, { once: true });
       listening = true;
     }
   };
