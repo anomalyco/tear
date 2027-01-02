@@ -16,8 +16,9 @@
 use super::component_build::{build_component, ComponentRef};
 use super::ts_worker::{bun, condition_args, display_path, node, MbtCliResolver};
 use crate::output::{
-    badge, badge_with_masked, shell_flag_word, shell_word, stack_lines, CliError, CliResult,
-    Outcome, Verdict,
+    badge, badge_with_masked, shell_flag_word, shell_word, stack_lines,
+    strip_verbatim_file_and_parent_if_equivalent, strip_verbatim_if_equivalent,
+    strip_verbatim_prefix, CliError, CliResult, Outcome, Verdict,
 };
 use crate::recording;
 use crate::time_budget::{self, Budget};
@@ -141,21 +142,25 @@ impl SystemFile {
     /// Reads `file`'s declaration (`@tear/mbt/cli describe`), with Bun's export `conditions`.
     pub(super) fn load(file: &Path, resolver: &mut MbtCliResolver<'_>) -> CliResult<Self> {
         let file = std::fs::canonicalize(file)
-            .map(strip_verbatim)
+            .map(strip_verbatim_file_and_parent_if_equivalent)
             .map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
+        let display_file = strip_verbatim_prefix(file.clone());
         let dir = file.parent().unwrap_or(Path::new(".")).to_path_buf();
         let (cli, described) = resolver.describe(&file)?;
         let decl = decode_declaration(described).map_err(|e| {
             CliError::new(format!(
                 "bad system declaration from {}: {e}",
-                file.display()
+                display_file.display()
             ))
         })?;
         if decl.hosts.is_empty() {
-            return Err(CliError::new(format!("{}: no hosts", file.display())));
+            return Err(CliError::new(format!(
+                "{}: no hosts",
+                display_file.display()
+            )));
         }
         if decl.hosts.iter().any(|h| h.engine == HostEngine::Node) {
-            check_node().map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
+            check_node().map_err(|e| CliError::new(format!("{}: {e}", display_file.display())))?;
         }
         Ok(Self {
             file,
@@ -439,7 +444,10 @@ impl SystemFile {
         .with_host_stderr(opts.host_stderr)
         .with_no_namespaces(opts.no_namespaces);
         if let Some(root) = record_root {
-            hosts = hosts.with_record_dir(root);
+            // `tear-run`'s `SystemHosts` forwards `record_root` verbatim to child hosts
+            // (`ctx.recordDir`), so simplify equivalent Windows verbatim prefixes here while
+            // keeping trailing-dot / extended-only roots verbatim.
+            hosts = hosts.with_record_dir(strip_verbatim_if_equivalent(root.to_path_buf()));
         }
         hosts
     }
@@ -941,10 +949,11 @@ impl SystemFile {
             .iter()
             .filter_map(|a| a["meta"]["frames"].as_u64())
             .sum();
+        let display_dir = strip_verbatim_prefix(dir.to_path_buf());
         let mut out = json!({
-            "dir": dir,
-            "manifest": dir.join("manifest.json"),
-            "index": dir.join("index.html"),
+            "dir": display_dir,
+            "manifest": display_dir.join("manifest.json"),
+            "index": display_dir.join("index.html"),
             "replayToken": token,
             "steps": trial.steps.len(),
             "frames": frames,
@@ -1062,21 +1071,6 @@ fn check_node() -> Result<(), String> {
         Ok(s) => Err(format!("a js({{ engine: \"node\" }}) host needs node, and `{program} --version` failed ({s}); install Node.js or set TEAR_NODE")),
         Err(e) => Err(format!("a js({{ engine: \"node\" }}) host needs node, and {program:?} can't run ({e}); install Node.js or set TEAR_NODE to its path")),
     }
-}
-
-#[cfg(windows)]
-fn strip_verbatim(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if !rest.starts_with("UNC\\") {
-            return PathBuf::from(rest);
-        }
-    }
-    p
-}
-#[cfg(not(windows))]
-fn strip_verbatim(p: PathBuf) -> PathBuf {
-    p
 }
 
 /// An exploring run's report; with `--keep-going`, every distinct failure (`failure` is the
@@ -1735,21 +1729,20 @@ fn normalize_report(
         }
     };
     let mut push_path = |p: &Path, placeholder: &'static str| {
-        let raw = p.to_string_lossy().into_owned();
-        if !raw.is_empty() {
-            add(file_url(p), placeholder);
-            add(format!("file://{raw}"), placeholder);
-            add(raw.replace('\\', "/"), placeholder);
-            add(raw, placeholder);
-        }
-        if let Ok(canon) = std::fs::canonicalize(p).map(strip_verbatim) {
-            let cs = canon.to_string_lossy().into_owned();
-            if !cs.is_empty() {
-                add(file_url(&canon), placeholder);
-                add(format!("file://{cs}"), placeholder);
-                add(cs.replace('\\', "/"), placeholder);
-                add(cs, placeholder);
+        let mut register = |path: &Path| {
+            let s = path.to_string_lossy().into_owned();
+            if !s.is_empty() {
+                add(file_url(path), placeholder);
+                add(format!("file://{s}"), placeholder);
+                add(s.replace('\\', "/"), placeholder);
+                add(s, placeholder);
             }
+        };
+        register(p);
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            register(&canon);
+            let stripped = strip_verbatim_prefix(canon);
+            register(&stripped);
         }
     };
     push_path(data_root, "<dataRoot>");
@@ -3501,6 +3494,106 @@ mod tests {
         assert!(stack.contains("<projectRoot>/app/main.ts:12:3"), "{stack}");
         assert!(stack.contains("<tearRoot>/host/src/x.ts:4:1"), "{stack}");
         assert!(!stack.contains("checkout-a"), "{stack}");
+    }
+
+    #[test]
+    fn normalize_report_replaces_both_native_verbatim_and_stripped_paths() {
+        let proj = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let native = std::fs::canonicalize(proj).unwrap();
+        let stripped = strip_verbatim_prefix(native.clone());
+        let native_str = native.to_string_lossy().into_owned();
+        let stripped_str = stripped.to_string_lossy().into_owned();
+        let mut rep = json!({
+            "error": format!("native={native_str} stripped={stripped_str}")
+        });
+        normalize_report(&mut rep, Path::new("/unused-data"), &stripped, None);
+        assert_eq!(rep["error"], "native=<projectRoot> stripped=<projectRoot>");
+    }
+
+    #[test]
+    fn system_hosts_record_dir_strips_ordinary_verbatim_and_keeps_trailing_dot_verbatim() {
+        let target_dir = std::env::current_exe()
+            .expect("current test exe")
+            .parent()
+            .expect("target dir")
+            .to_path_buf();
+        let base = tempfile::tempdir_in(target_dir).unwrap();
+        let base_canon = std::fs::canonicalize(base.path()).unwrap();
+
+        let sys_file = SystemFile {
+            file: base_canon.join("app.system.ts"),
+            dir: base_canon.clone(),
+            cli: base_canon.join("cli.ts"),
+            decl: Declaration {
+                test: serde_json::from_value(json!({ "id": "demo", "hosts": [] })).unwrap(),
+                hosts: vec![HostRef {
+                    name: "tui".to_owned(),
+                    engine: HostEngine::Bun,
+                    node_loader: None,
+                    nodes: vec!["tui".to_owned()],
+                    dynamic: vec![],
+                    preload: vec![],
+                    max_trials: None,
+                    keep_modules: false,
+                    ring2_only: false,
+                }],
+                services: vec![],
+                links: BTreeMap::new(),
+                component: None,
+                horizon_ms: 1_000,
+                epoch_ns: "0".to_owned(),
+            },
+            conditions: vec![],
+        };
+        let opts = SystemOpts::parse(SystemMode::Explore, &[]).unwrap();
+        let names = vec!["tui".to_owned()];
+
+        let plain_rec = base_canon.join("demo").join("rec");
+        let prepared_plain = recording::prepare_dir(&plain_rec, &names).unwrap();
+        let hosts_plain = sys_file.hosts(&opts, &names, base.path(), Some(&prepared_plain), None);
+        let got_plain = hosts_plain.record_dir("tui").unwrap();
+        assert_eq!(
+            got_plain,
+            strip_verbatim_prefix(prepared_plain.clone()).join("tui"),
+            "ordinary recording root should strip Windows verbatim prefix before reaching ctx.recordDir"
+        );
+        assert!(
+            !got_plain.to_string_lossy().starts_with(r"\\?\"),
+            "ctx.recordDir leaked verbatim prefix: {}",
+            got_plain.display()
+        );
+
+        #[cfg(windows)]
+        {
+            let dotted_dir = base_canon.join("demo.");
+            struct DottedCleanup(PathBuf);
+            impl Drop for DottedCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = DottedCleanup(dotted_dir.clone());
+            let dotted_rec = dotted_dir.join("rec");
+            let prepared_dotted = recording::prepare_dir(&dotted_rec, &names).unwrap();
+            assert_ne!(
+                prepared_dotted, prepared_plain,
+                "trailing-dot recording root must stay physically distinct from plain root"
+            );
+            assert!(
+                prepared_dotted.to_string_lossy().contains(r"\demo.\"),
+                "prepared_dotted should keep its native demo. root: {}",
+                prepared_dotted.display()
+            );
+            let hosts_dotted =
+                sys_file.hosts(&opts, &names, base.path(), Some(&prepared_dotted), None);
+            let got_dotted = hosts_dotted.record_dir("tui").unwrap();
+            assert_eq!(
+                got_dotted,
+                prepared_dotted.join("tui"),
+                "trailing-dot recording root must stay verbatim rather than aliasing demo"
+            );
+            assert_ne!(got_dotted, got_plain);
+        }
     }
 
     fn summary(

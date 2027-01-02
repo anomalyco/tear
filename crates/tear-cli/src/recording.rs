@@ -48,27 +48,20 @@ pub fn prepare_dir(dir: &Path, hosts: &[String]) -> Result<PathBuf, String> {
         ));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("--record {}: {e}", dir.display()))?;
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut dir =
-        std::fs::canonicalize(dir).map_err(|e| format!("--record {}: {e}", dir.display()))?;
-    #[cfg(windows)]
-    {
-        let s = dir.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            if !rest.starts_with("UNC\\") {
-                dir = PathBuf::from(rest);
-            }
-        }
-    }
+    let dir = std::fs::canonicalize(dir).map_err(|e| format!("--record {}: {e}", dir.display()))?;
     // A recording directory can also contain user files. Check every output before
     // deleting any of them: common host names like "server" can be source directories.
+    let display = |path: &Path| crate::output::strip_verbatim_prefix(path.to_path_buf());
     let refuse = |path: &Path| {
-        format!("--record: refusing to replace {} outside a previous tear recording; choose a fresh directory", path.display())
+        format!(
+            "--record: refusing to replace {} outside a previous tear recording; choose a fresh directory",
+            display(path).display()
+        )
     };
     let existing = |path: &Path| match std::fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta.file_type())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("--record {}: {e}", path.display())),
+        Err(e) => Err(format!("--record {}: {e}", display(path).display())),
     };
     let manifest = dir.join("manifest.json");
     let previous = match existing(&manifest)? {
@@ -109,14 +102,16 @@ pub fn prepare_dir(dir: &Path, hosts: &[String]) -> Result<PathBuf, String> {
         }
     }
     for path in host_dirs {
-        std::fs::remove_dir_all(&path).map_err(|e| format!("--record {}: {e}", path.display()))?;
+        std::fs::remove_dir_all(&path)
+            .map_err(|e| format!("--record {}: {e}", display(&path).display()))?;
     }
     if player_type.is_some() {
-        std::fs::remove_file(&player).map_err(|e| format!("--record {}: {e}", player.display()))?;
+        std::fs::remove_file(&player)
+            .map_err(|e| format!("--record {}: {e}", display(&player).display()))?;
     }
     if previous.is_some() {
         std::fs::remove_file(&manifest)
-            .map_err(|e| format!("--record {}: {e}", manifest.display()))?;
+            .map_err(|e| format!("--record {}: {e}", display(&manifest).display()))?;
     }
     Ok(dir)
 }
@@ -817,9 +812,10 @@ pub fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), String> {
         m.insert("failedStep".to_owned(), json!(k));
     }
     let manifest = &manifest;
+    let display_dir = crate::output::strip_verbatim_prefix(dir.to_path_buf());
     let text = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("manifest.json"), text + "\n")
-        .map_err(|e| format!("{}: {e}", dir.join("manifest.json").display()))?;
+        .map_err(|e| format!("{}: {e}", display_dir.join("manifest.json").display()))?;
     let frames: serde_json::Map<String, Value> = series(dir, manifest, None)
         .into_iter()
         .filter_map(|(a, frames)| {
@@ -835,7 +831,7 @@ pub fn write_manifest(dir: &Path, manifest: &Value) -> Result<(), String> {
         dir.join("index.html"),
         VIEWER.replacen(DATA_SLOT, &embedded, 1),
     )
-    .map_err(|e| format!("{}: {e}", dir.join("index.html").display()))
+    .map_err(|e| format!("{}: {e}", display_dir.join("index.html").display()))
 }
 
 /// v as JSON safe inside an HTML script: no < at all (</script>, <!--, <script), and no line
@@ -1041,7 +1037,11 @@ mod tests {
         let hosts = ["server".to_owned()];
         std::fs::create_dir(dir.join("server")).unwrap();
         std::fs::write(dir.join("server/main.ts"), "my app").unwrap();
-        assert!(prepare_dir(dir, &hosts).is_err());
+        let err = prepare_dir(dir, &hosts).unwrap_err();
+        assert!(
+            !err.contains(r"\\?\"),
+            "prepare_dir refusal leaked verbatim prefix: {err}"
+        );
 
         // A previous recording of a different host doesn't own server/ either.
         let prior = json!({
@@ -1049,7 +1049,11 @@ mod tests {
             "hosts": ["other"], "steps": [], "replayToken": "tpbt1_example"
         });
         write_manifest(dir, &prior).unwrap();
-        assert!(prepare_dir(dir, &hosts).is_err());
+        let err = prepare_dir(dir, &hosts).unwrap_err();
+        assert!(
+            !err.contains(r"\\?\"),
+            "prepare_dir refusal leaked verbatim prefix: {err}"
+        );
         assert_eq!(read_manifest(dir).unwrap(), prior);
         assert!(dir.join("index.html").is_file());
         assert!(dir.join("server/main.ts").is_file());
@@ -1070,6 +1074,7 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("notes.txt"), "mine").unwrap();
         let got = prepare_dir(&dir, &["tui".to_owned()]).unwrap();
+        assert_eq!(got, std::fs::canonicalize(&dir).unwrap());
         assert!(!got.join("tui").exists() && !got.join("manifest.json").exists());
         assert!(got.join("notes.txt").exists());
         let e = prepare_dir(&dir.join("notes.txt"), &[]).unwrap_err();

@@ -6,7 +6,7 @@ use crate::export_cmd::{
     reject_native_target, ExportOpts, RecordingManifest, Runner,
 };
 use crate::file_safety::{atomic_write, exclusive_lock, lock_sibling_path, resolve_path_identity};
-use crate::output::{CliError, CliResult, GlobalFlags, Outcome, Verdict};
+use crate::output::{strip_verbatim_prefix, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
@@ -263,10 +263,10 @@ impl PinsManifest {
             if let Some(previous) = seen.insert(key, pin.id.as_str()) {
                 return Err(CliError::new(format!(
                     "duplicate resolved output path {} for pins {:?} and {:?} in {}",
-                    out_path.display(),
+                    strip_verbatim_prefix(out_path).display(),
                     previous,
                     pin.id,
-                    manifest_path.display()
+                    strip_verbatim_prefix(manifest_path.to_path_buf()).display()
                 )));
             }
         }
@@ -452,17 +452,6 @@ fn duplicate_output_key(path: &Path, case_fold: bool) -> CliResult<PathBuf> {
     }
 }
 
-fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path
-    }
-}
-
 fn manifest_dir_of(pins_path: &Path) -> CliResult<PathBuf> {
     let cwd = std::env::current_dir()
         .map_err(|e| CliError::new(format!("failed reading current directory: {e}")))?;
@@ -472,7 +461,7 @@ fn manifest_dir_of(pins_path: &Path) -> CliResult<PathBuf> {
         cwd.join(pins_path)
     };
     let parent = abs.parent().unwrap_or(cwd.as_path());
-    Ok(strip_verbatim_prefix(canonicalize_best_effort(parent)))
+    Ok(canonicalize_best_effort(parent))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -1729,12 +1718,20 @@ mod tests {
     #[test]
     fn strip_verbatim_and_nonexistent_base_dir() {
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\repo\file.ts")),
+            crate::output::strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\repo\file.ts")),
             PathBuf::from(r"C:\repo\file.ts")
         );
         assert_eq!(
-            strip_verbatim_prefix(PathBuf::from(r"\\?\UNC\srv\share\file.ts")),
+            crate::output::strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\UNC\srv\share\file.ts"
+            )),
             PathBuf::from(r"\\srv\share\file.ts")
+        );
+        assert_eq!(
+            crate::output::strip_windows_verbatim_prefix(PathBuf::from(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file.ts"
+            )),
+            PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\file.ts")
         );
 
         let tmp = tempfile::tempdir().unwrap();

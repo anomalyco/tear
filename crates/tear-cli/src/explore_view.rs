@@ -6,7 +6,7 @@
 //! expanding a choice steps the parked trial, and jumping to a branch closes the trial and
 //! replays the path to the node's parent on the same host process.
 
-use crate::output::{CliError, CliResult, Outcome, Verdict};
+use crate::output::{strip_verbatim_prefix, CliError, CliResult, Outcome, Verdict};
 use crate::recording::{collect_artifacts, inside, read_frames, FRAME_SERIES};
 use crate::system_cmd::{data_dir, SystemFile};
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
@@ -2382,15 +2382,19 @@ pub fn run(opts: &ExploreOpts) -> CliResult<Outcome> {
             .file
             .as_ref()
             .ok_or_else(|| CliError::new("tear view --explore needs a file or --host"))?;
-        let canonical = fs::canonicalize(file)
-            .map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
-        let canonical_str = canonical.to_string_lossy().into_owned();
+        let (canonical, canonical_str, display_canonical) = resolve_explore_target(file)?;
         let name = canonical
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
         if crate::test_targets::is_system_file(&canonical) {
-            explore_system(opts, &canonical, &canonical_str, &cache_root)?
+            explore_system(
+                opts,
+                &canonical,
+                &display_canonical,
+                &canonical_str,
+                &cache_root,
+            )?
         } else if name == "Cargo.toml" || canonical.is_dir() {
             let (command, source) = crate_command(&canonical, opts.test.as_deref())?;
             explore_test(
@@ -2591,10 +2595,22 @@ fn explore_test(
     Ok((meta, DriverKind::Test(driver), root))
 }
 
+/// Resolves a target file for `tear view --explore`, keeping the native canonical path and
+/// its string identity (so `--explore --cache` root IDs stay stable on Windows) beside a
+/// verbatim-stripped display path for `TreeMeta.system`.
+fn resolve_explore_target(file: &Path) -> CliResult<(PathBuf, String, PathBuf)> {
+    let canonical =
+        fs::canonicalize(file).map_err(|e| CliError::new(format!("{}: {e}", file.display())))?;
+    let identity = canonical.to_string_lossy().into_owned();
+    let display = strip_verbatim_prefix(canonical.clone());
+    Ok((canonical, identity, display))
+}
+
 /// One system or component: its hosts, their driver, and the root of its tree.
 fn explore_system(
     opts: &ExploreOpts,
     canonical: &Path,
+    display_canonical: &Path,
     identity: &str,
     cache_root: &Path,
 ) -> CliResult<(TreeMeta, DriverKind, Option<StoredNode>)> {
@@ -2614,7 +2630,7 @@ fn explore_system(
     let meta = TreeMeta {
         root_id: root_id.clone(),
         test_id: system_file.id().to_owned(),
-        system: canonical.to_string_lossy().into_owned(),
+        system: display_canonical.to_string_lossy().into_owned(),
         seed: opts.seed,
         schedule: "default".to_owned(),
         hosts: system_file.host_names(),
@@ -2700,7 +2716,7 @@ fn crate_command(path: &Path, wanted: Option<&str>) -> CliResult<(HostCommand, S
     if bins.is_empty() {
         return Err(CliError::new(format!(
             "{}: no binary to run as a host",
-            host.manifest().display()
+            strip_verbatim_prefix(host.manifest().to_path_buf()).display()
         )));
     }
     if bins.len() == 1 {
@@ -2725,7 +2741,7 @@ fn crate_command(path: &Path, wanted: Option<&str>) -> CliResult<(HostCommand, S
         .ok_or_else(|| {
             CliError::new(format!(
                 "{}: no host binary serves a test",
-                host.manifest().display()
+                strip_verbatim_prefix(host.manifest().to_path_buf()).display()
             ))
         })
 }
@@ -4040,5 +4056,83 @@ mod tests {
                 "test_id={test_id:?}"
             );
         }
+    }
+
+    #[test]
+    fn explore_cache_preserves_native_canonical_root_id_with_stripped_display_system() {
+        let target_dir = std::env::current_exe()
+            .expect("current test exe")
+            .parent()
+            .expect("target dir")
+            .to_path_buf();
+        let cache = tempfile::tempdir_in(target_dir).unwrap();
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let old_identity = fs::canonicalize(&file)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let old_root_id = compute_root_id(&old_identity, "demo", 7);
+        let old_meta = TreeMeta {
+            root_id: old_root_id.clone(),
+            test_id: "demo".to_owned(),
+            system: old_identity,
+            seed: 7,
+            schedule: "default".to_owned(),
+            hosts: vec!["host".to_owned()],
+            depth: 1,
+        };
+        let mut seeded = TreeStore::open(old_meta, cache.path()).unwrap();
+        seeded.insert_node(StoredNode {
+            node_id: old_root_id.clone(),
+            parent_id: None,
+            depth: 0,
+            status: "ready".to_owned(),
+            action: None,
+            label: "root".to_owned(),
+            choice_index: None,
+            clock_ns: "0".to_owned(),
+            clock_jump_ms: 0,
+            frame_url: None,
+            frames: BTreeMap::new(),
+            state: None,
+            snapshot: Some(json!({})),
+            state_digest: String::new(),
+            state_diff: vec![],
+            available_choices: vec![],
+            explored_child_ids: vec![],
+            ahead: AheadSummary {
+                states: 0,
+                deepest: 0,
+                nearest_failure: None,
+            },
+            failure: None,
+            replay_token: None,
+            step_frame: None,
+        });
+        drop(seeded);
+
+        // Call the real production target resolver so regressing it to strip `\\?\` before
+        // hashing immediately breaks cache continuity on Windows.
+        let (_, resolved_identity, display_canonical) = resolve_explore_target(&file).unwrap();
+        let display_system = display_canonical.to_string_lossy().into_owned();
+        assert!(
+            !display_system.starts_with(r"\\?\"),
+            "display system leaked verbatim prefix: {display_system}"
+        );
+        let reopened_meta = TreeMeta {
+            root_id: compute_root_id(&resolved_identity, "demo", 7),
+            test_id: "demo".to_owned(),
+            system: display_system,
+            seed: 7,
+            schedule: "default".to_owned(),
+            hosts: vec!["host".to_owned()],
+            depth: 1,
+        };
+        let reopened = TreeStore::open(reopened_meta, cache.path()).unwrap();
+        assert!(
+            reopened.contains(&old_root_id),
+            "reopening cache via resolve_explore_target must find the pre-seeded root"
+        );
     }
 }

@@ -4,8 +4,8 @@
 
 use crate::file_safety::{atomic_write, resolve_path_identity};
 use crate::output::{
-    shell_flag_word, shell_word, shell_word_posix, CliError, CliResult, GlobalFlags, Outcome,
-    Verdict,
+    shell_flag_word, shell_word, shell_word_posix, strip_verbatim_prefix, CliError, CliResult,
+    GlobalFlags, Outcome, Verdict,
 };
 use crate::ts_worker::{MbtCliResolver, TsFileWorker};
 use serde_json::{json, Value};
@@ -1285,6 +1285,7 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
 
     for item in &prepared {
         let pin = item.pin;
+        let display_out = strip_verbatim_prefix(item.out_file.clone());
         if check_only {
             if !item.matches_disk {
                 let status = if item.existing.is_none() {
@@ -1293,13 +1294,13 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
                     "out-of-date"
                 };
                 let diff = match item.existing.as_deref() {
-                    None => format!("  MISSING: {}", item.out_file.display()),
-                    Some(disk) => format_first_diff(&item.out_file, disk, &item.code),
+                    None => format!("  MISSING: {}", display_out.display()),
+                    Some(disk) => format_first_diff(&display_out, disk, &item.code),
                 };
                 drift_lines.push(diff.clone());
                 drifted.push(json!({
                     "id": pin.id,
-                    "outPath": item.out_file.to_string_lossy(),
+                    "outPath": display_out.to_string_lossy(),
                     "status": status,
                     "diff": diff,
                 }));
@@ -1317,15 +1318,19 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             "file": pin.file,
             "testId": item.test_id,
             "steps": item.steps,
-            "outPath": item.out_file.to_string_lossy(),
+            "outPath": display_out.to_string_lossy(),
             "upToDate": item.matches_disk,
         }));
     }
 
+    let display_out_dir = strip_verbatim_prefix(out_dir.clone());
+    let display_pins_path = strip_verbatim_prefix(pins_path.clone());
     let mut pruned: Vec<PathBuf> = Vec::new();
     if prune && out_dir.exists() {
         let mut entries: Vec<PathBuf> = fs::read_dir(&out_dir)
-            .map_err(|e| CliError::new(format!("failed reading {}: {e}", out_dir.display())))?
+            .map_err(|e| {
+                CliError::new(format!("failed reading {}: {e}", display_out_dir.display()))
+            })?
             .filter_map(|e| e.ok().map(|de| de.path()))
             .collect();
         entries.sort();
@@ -1338,19 +1343,20 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
                 continue;
             }
             if is_tear_exported_file(&path) {
+                let display_path = strip_verbatim_prefix(path.clone());
                 if check_only {
-                    let msg = format!("  STALE:   {}", path.display());
+                    let msg = format!("  STALE:   {}", display_path.display());
                     drift_lines.push(msg.clone());
                     drifted.push(json!({
-                        "outPath": path.to_string_lossy(),
+                        "outPath": display_path.to_string_lossy(),
                         "status": "stale",
                         "diff": msg,
                     }));
                 } else {
                     fs::remove_file(&path).map_err(|e| {
-                        CliError::new(format!("failed pruning {}: {e}", path.display()))
+                        CliError::new(format!("failed pruning {}: {e}", display_path.display()))
                     })?;
-                    pruned.push(path);
+                    pruned.push(display_path);
                 }
             }
         }
@@ -1374,8 +1380,8 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
                 verdict: Verdict::Fail,
                 human,
                 json: json!({
-                    "pinsPath": pins_path.to_string_lossy(),
-                    "outDir": out_dir.to_string_lossy(),
+                    "pinsPath": display_pins_path.to_string_lossy(),
+                    "outDir": display_out_dir.to_string_lossy(),
                     "runner": runner.as_str(),
                     "check": true,
                     "count": manifest.pins.len(),
@@ -1393,8 +1399,8 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
             verdict: Verdict::Pass,
             human,
             json: json!({
-                "pinsPath": pins_path.to_string_lossy(),
-                "outDir": out_dir.to_string_lossy(),
+                "pinsPath": display_pins_path.to_string_lossy(),
+                "outDir": display_out_dir.to_string_lossy(),
                 "runner": runner.as_str(),
                 "check": true,
                 "count": manifest.pins.len(),
@@ -1407,7 +1413,7 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
     let mut human = format!(
         "exported {} pin(s) to {} ({} written, {} unchanged, {})",
         manifest.pins.len(),
-        out_dir.display(),
+        display_out_dir.display(),
         written_count,
         unchanged_count,
         runner.as_str()
@@ -1419,8 +1425,8 @@ fn run_pins_export(args: &[String], flags: &GlobalFlags) -> CliResult<Outcome> {
         verdict: Verdict::Pass,
         human,
         json: json!({
-            "pinsPath": pins_path.to_string_lossy(),
-            "outDir": out_dir.to_string_lossy(),
+            "pinsPath": display_pins_path.to_string_lossy(),
+            "outDir": display_out_dir.to_string_lossy(),
             "runner": runner.as_str(),
             "check": false,
             "count": manifest.pins.len(),
@@ -1600,6 +1606,8 @@ pub(crate) fn relative_import_path(
         None => cwd,
     };
 
+    let base_dir = strip_verbatim_prefix(base_dir);
+    let target = strip_verbatim_prefix(target);
     Ok(posix_relative(&base_dir, &target))
 }
 
@@ -2627,6 +2635,133 @@ mod tests {
             ),
             "file://srv/share/app.tear.ts"
         );
+    }
+
+    #[test]
+    fn canonicalize_best_effort_keeps_native_identity_while_relative_import_strips_verbatim() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let native_manifest = fs::canonicalize(manifest_dir).unwrap();
+        assert_eq!(canonicalize_best_effort(manifest_dir), native_manifest);
+
+        let missing_child = manifest_dir.join("nonexistent-sub").join("out.test.ts");
+        assert_eq!(
+            canonicalize_best_effort(&missing_child),
+            native_manifest.join("nonexistent-sub").join("out.test.ts")
+        );
+
+        let target = manifest_dir.join("src").join("output.rs");
+        let out_file = manifest_dir
+            .join("nonexistent-out")
+            .join("nested")
+            .join("repro.test.ts");
+        let rel = relative_import_path(&target, Some(&out_file)).unwrap();
+        assert_eq!(rel, "../../src/output.rs");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trailing_dot_verbatim_dir_is_isolated_in_export_locks_and_recording() {
+        let target_dir = std::env::current_exe()
+            .expect("current test exe")
+            .parent()
+            .expect("target dir")
+            .to_path_buf();
+        let base = tempfile::tempdir_in(target_dir).unwrap();
+        let base_canon = fs::canonicalize(base.path()).unwrap();
+        let plain_dir = base_canon.join("demo");
+        let dotted_dir = base_canon.join("demo.");
+        struct DottedCleanup(PathBuf);
+        impl Drop for DottedCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DottedCleanup(dotted_dir.clone());
+
+        fs::create_dir_all(plain_dir.join("out")).unwrap();
+        fs::create_dir_all(dotted_dir.join("out")).unwrap();
+        fs::create_dir_all(plain_dir.join("rec/tui")).unwrap();
+        fs::create_dir_all(dotted_dir.join("rec")).unwrap();
+
+        let generated_header = format!("{}foo\n", crate::pin_cmd::GENERATED_HEADER_PREFIX);
+        let plain_stale = plain_dir.join("out/plain.dst.test.ts");
+        let dotted_stale = dotted_dir.join("out/dotted.dst.test.ts");
+        fs::write(&plain_stale, &generated_header).unwrap();
+        fs::write(&dotted_stale, &generated_header).unwrap();
+        fs::write(plain_dir.join("rec/tui/keep.txt"), "plain").unwrap();
+
+        let dotted_pins = dotted_dir.join("tear.pins.json");
+        fs::write(
+            &dotted_pins,
+            r#"{"version":1,"runner":"vitest","outDir":"out","pins":[]}"#,
+        )
+        .unwrap();
+
+        // 1. canonicalize_best_effort and lock_sibling_path keep the trailing-dot identity.
+        assert_eq!(canonicalize_best_effort(&dotted_dir), dotted_dir);
+        assert_ne!(canonicalize_best_effort(&dotted_dir), plain_dir);
+        let lock_path = crate::file_safety::lock_sibling_path(&dotted_pins).unwrap();
+        assert_eq!(lock_path, dotted_dir.join(".tear.pins.json.lock"));
+        assert_ne!(lock_path, plain_dir.join(".tear.pins.json.lock"));
+
+        // 2. export --pins --check --prune flags ONLY dotted_dir/out, never plain_dir/out.
+        let flags = GlobalFlags::default();
+        let check_args = vec![
+            "--pins".to_owned(),
+            dotted_pins.to_string_lossy().into_owned(),
+            "--check".to_owned(),
+            "--prune".to_owned(),
+        ];
+        match command(&check_args, &flags).unwrap() {
+            Outcome::Result {
+                verdict,
+                human,
+                json,
+            } => {
+                assert_eq!(verdict, Verdict::Fail);
+                assert!(!human.contains(r"\\?\"), "human leaked verbatim: {human}");
+                let drifted = json["drifted"].as_array().unwrap();
+                assert_eq!(drifted.len(), 1, "{json}");
+                assert!(
+                    drifted[0]["outPath"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("dotted.dst.test.ts"),
+                    "{json}"
+                );
+                assert!(
+                    !drifted[0]["outPath"].as_str().unwrap().starts_with(r"\\?\"),
+                    "{json}"
+                );
+            }
+            _ => panic!("expected Outcome::Result"),
+        }
+
+        // 3. export --pins --prune deletes ONLY dotted_dir/out/dotted.dst.test.ts, leaving
+        //    plain_dir/out/plain.dst.test.ts intact.
+        let prune_args = vec![
+            "--pins".to_owned(),
+            dotted_pins.to_string_lossy().into_owned(),
+            "--prune".to_owned(),
+        ];
+        match command(&prune_args, &flags).unwrap() {
+            Outcome::Result { verdict, .. } => assert_eq!(verdict, Verdict::Pass),
+            _ => panic!("expected Outcome::Result"),
+        }
+        assert!(
+            plain_stale.is_file(),
+            "plain_dir/out/plain.dst.test.ts must NOT be pruned"
+        );
+        assert!(
+            !dotted_stale.exists(),
+            "dotted_dir/out/dotted.dst.test.ts must be pruned"
+        );
+
+        // 4. recording::prepare_dir on dotted_dir/rec keeps plain_dir/rec untouched.
+        let prepared =
+            crate::recording::prepare_dir(&dotted_dir.join("rec"), &["tui".to_owned()]).unwrap();
+        assert_eq!(prepared, dotted_dir.join("rec"));
+        assert!(plain_dir.join("rec/tui/keep.txt").is_file());
     }
 
     #[test]

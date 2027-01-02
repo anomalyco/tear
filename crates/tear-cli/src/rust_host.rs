@@ -1,7 +1,9 @@
 //! Rust crates as `tear test` targets: a crate that depends on `tear-host` is built, and
 //! its binary runs as the test's host.
 
-use crate::output::{err, CliError, CliResult};
+use crate::output::{
+    err, strip_verbatim_if_equivalent, strip_verbatim_prefix, CliError, CliResult,
+};
 use crate::ts_worker::display_path;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -32,18 +34,19 @@ impl CrateHost {
         };
         let manifest = fs::canonicalize(&manifest)
             .map_err(|e| CliError::new(format!("{}: {e}", manifest.display())))?;
+        let display_manifest = strip_verbatim_prefix(manifest.clone());
         let raw = fs::read_to_string(&manifest)
-            .map_err(|e| CliError::new(format!("{}: {e}", manifest.display())))?;
+            .map_err(|e| CliError::new(format!("{}: {e}", display_manifest.display())))?;
         if !depends_on_tear_host(&raw) {
             return Err(CliError::new(format!(
                 "{}: not a test crate (it must depend on tear-host)",
-                manifest.display()
+                display_manifest.display()
             )));
         }
         if package_name(&raw).is_none() {
             return Err(CliError::new(format!(
                 "{}: no [package] name",
-                manifest.display()
+                display_manifest.display()
             )));
         }
         let bin_names = bin_names(&raw);
@@ -82,12 +85,12 @@ impl CrateHost {
             let missing: Vec<String> = expected
                 .iter()
                 .filter(|p| !p.is_file())
-                .map(|p| p.display().to_string())
+                .map(|p| strip_verbatim_prefix(p.clone()).display().to_string())
                 .collect();
             if !missing.is_empty() {
                 return Err(CliError::new(format!(
                     "--no-build: {} has no built binary ({}); build it with cargo build",
-                    self.manifest.display(),
+                    strip_verbatim_prefix(self.manifest.clone()).display(),
                     missing.join(", ")
                 )));
             }
@@ -102,7 +105,7 @@ impl CrateHost {
         if built.is_empty() {
             return Err(CliError::new(format!(
                 "{}: no binary to run as a host",
-                self.manifest.display()
+                strip_verbatim_prefix(self.manifest.clone()).display()
             )));
         }
         let wanted: Vec<PathBuf> = built
@@ -257,7 +260,19 @@ fn bins_are_fresh(manifest: &Path, bins: &[PathBuf]) -> bool {
 fn bins_are_fresh_in(manifest: &Path, target_dir: &Path, bins: &[PathBuf]) -> bool {
     let dir = manifest.parent().unwrap_or_else(|| Path::new("."));
     // Cargo writes its outputs under the target dir as given, so that is what its list names.
-    let listed = |p: &Path| p.starts_with(target_dir);
+    // On Windows, cargo's dep-info may spell the same canonical directory without `\\?\`. Only
+    // accept the stripped spelling when it resolves back to the exact same canonical directory
+    // (avoiding trailing-dot aliasing) and never follow symlinks on individual `.d` entries.
+    let target_dir_alias = {
+        let stripped = strip_verbatim_if_equivalent(target_dir.to_path_buf());
+        (stripped != target_dir).then_some(stripped)
+    };
+    let listed = |p: &Path| {
+        p.starts_with(target_dir)
+            || target_dir_alias
+                .as_deref()
+                .is_some_and(|alias| p.starts_with(alias))
+    };
     // The walk of a listed directory meets canonical paths, though, and `CARGO_TARGET_DIR` may
     // reach the target dir through a symlink (`/tmp` on macOS), or be one: it stops at the
     // target dir under either spelling. Only that directory: a listed input directory can sit
@@ -270,6 +285,16 @@ fn bins_are_fresh_in(manifest: &Path, target_dir: &Path, bins: &[PathBuf]) -> bo
     let names_target =
         |p: &Path| is_target(p) || fs::canonicalize(p).is_ok_and(|real| is_target(&real));
     let input = |p: &Path| !listed(p) && !names_target(p);
+    let dir_alias = {
+        let stripped = strip_verbatim_if_equivalent(dir.to_path_buf());
+        (stripped != dir).then_some(stripped)
+    };
+    let in_crate = |p: &Path| {
+        p.starts_with(dir)
+            || dir_alias
+                .as_deref()
+                .is_some_and(|alias| p.starts_with(alias))
+    };
     // Cargo's list leaves out the manifest, and a build script's inputs when it names none:
     // cargo then reruns it for any change in the package, so the crate's `src/` is watched.
     // The lockfile is not: a touch that keeps its content builds nothing, so the binary would
@@ -284,7 +309,7 @@ fn bins_are_fresh_in(manifest: &Path, target_dir: &Path, bins: &[PathBuf]) -> bo
             return false;
         };
         let read = dep_info_paths(&dep_info);
-        read.iter().any(|p| p.starts_with(dir) && input(p))
+        read.iter().any(|p| in_crate(p) && input(p))
             && read
                 .iter()
                 .chain(&own)
@@ -394,7 +419,7 @@ fn build_manifest_bins(manifest: &Path, target_dir: &Path) -> CliResult<Vec<Path
     if !out.status.success() {
         return Err(CliError::new(format!(
             "cargo build failed for {}: {}",
-            manifest.display(),
+            strip_verbatim_prefix(manifest.to_path_buf()).display(),
             out.status
         )));
     }
@@ -1099,5 +1124,238 @@ mod tests {
         let explicit =
             "[package]\nname = \"x\"\n\n[[bin]]\nname = \"host\"\npath = \"src/main.rs\"\n";
         assert_eq!(bin_names(explicit), vec!["host".to_owned()]);
+    }
+
+    #[test]
+    fn crate_host_load_strips_verbatim_prefix_in_display_and_errors_while_keeping_native_manifest()
+    {
+        let non_host_err = CrateHost::load(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap_err();
+        assert!(
+            non_host_err.message.contains("not a test crate"),
+            "{}",
+            non_host_err.message
+        );
+        assert!(
+            !non_host_err.message.contains(r"\\?\"),
+            "error leaked verbatim prefix: {}",
+            non_host_err.message
+        );
+
+        let target_dir = std::env::current_exe()
+            .expect("current test exe")
+            .parent()
+            .expect("target dir")
+            .to_path_buf();
+        let dir = tempfile::tempdir_in(target_dir).unwrap();
+        let manifest_path = dir.path().join("Cargo.toml");
+        fs::write(
+            &manifest_path,
+            "[package]\nname = \"tear-verbatim-no-build-probe\"\nversion = \"0.1.0\"\n\n[dependencies]\ntear-host = \"0.1\"\n",
+        )
+        .unwrap();
+
+        let mut host = CrateHost::load(dir.path()).unwrap();
+        assert_eq!(host.manifest(), fs::canonicalize(&manifest_path).unwrap());
+        assert!(
+            !host.display().starts_with(r"\\?\"),
+            "display leaked verbatim prefix: {}",
+            host.display()
+        );
+        let no_build_err = host.build(true).unwrap_err();
+        assert!(
+            !no_build_err.message.contains(r"\\?\"),
+            "--no-build error leaked verbatim prefix: {}",
+            no_build_err.message
+        );
+    }
+
+    #[test]
+    fn bins_are_fresh_in_matches_canonical_manifest_against_stripped_dep_info_paths() {
+        let escape_dep = |p: &Path| p.to_string_lossy().replace(' ', "\\ ");
+        let target_dir = std::env::current_exe()
+            .expect("current test exe")
+            .parent()
+            .expect("target dir")
+            .to_path_buf();
+        let base = tempfile::tempdir_in(target_dir).unwrap();
+        let crate_dir = base.path().join("crate a");
+        let other_dir = base.path().join("crate b");
+        fs::create_dir_all(crate_dir.join("src")).unwrap();
+        fs::create_dir_all(other_dir.join("src")).unwrap();
+
+        let manifest_raw = crate_dir.join("Cargo.toml");
+        let src_raw = crate_dir.join("src/main.rs");
+        fs::write(&manifest_raw, "[package]\nname = \"a\"\n").unwrap();
+        fs::write(&src_raw, "fn main() {}\n").unwrap();
+
+        let other_manifest_raw = other_dir.join("Cargo.toml");
+        fs::write(&other_manifest_raw, "[package]\nname = \"b\"\n").unwrap();
+        fs::write(other_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let manifest_canon = fs::canonicalize(&manifest_raw).unwrap();
+        let other_manifest_canon = fs::canonicalize(&other_manifest_raw).unwrap();
+        let src_canon = fs::canonicalize(&src_raw).unwrap();
+        let src_stripped = strip_verbatim_prefix(src_canon.clone());
+
+        let shared_target = fs::canonicalize(base.path()).unwrap().join("target");
+        let bin_dir = shared_target.join("debug");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("a");
+        let future = SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::write(&bin, "").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&bin)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(future))
+            .unwrap();
+
+        // Both stripped (typical Cargo Windows `.d`) and verbatim `.d` spellings are fresh for
+        // `crate a`, while `crate b` pointing at the same binary name must still rebuild.
+        for listed_src in [&src_stripped, &src_canon] {
+            fs::write(
+                bin.with_extension("d"),
+                format!("{}: {}\n", escape_dep(&bin), escape_dep(listed_src)),
+            )
+            .unwrap();
+            assert!(
+                bins_are_fresh_in(&manifest_canon, &shared_target, std::slice::from_ref(&bin)),
+                "expected fresh for listed_src={}",
+                listed_src.display()
+            );
+            assert!(
+                !bins_are_fresh_in(
+                    &other_manifest_canon,
+                    &shared_target,
+                    std::slice::from_ref(&bin)
+                ),
+                "another crate sharing the binary name must still rebuild"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_another_crates_dep_info_does_not_claim_its_binary() {
+        use std::os::unix::fs::symlink;
+        let escape_dep = |p: &Path| p.to_string_lossy().replace(' ', "\\ ");
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let crate_a = root.join("crate_a");
+        let crate_b = root.join("crate_b");
+        let a_manifest = write_at(&crate_a.join("Cargo.toml"), "", at(100));
+        let a_src = write_at(&crate_a.join("src/main.rs"), "", at(100));
+        let b_manifest = write_at(&crate_b.join("Cargo.toml"), "", at(100));
+        let b_shared = write_at(&crate_b.join("src/shared.rs"), "", at(100));
+        let a_link = crate_a.join("src/shared.rs");
+        symlink(&b_shared, &a_link).unwrap();
+        // Creating the symlink updates `crate_a/src`'s directory mtime on POSIX; restore it so
+        // `crate_a`'s own `src/` stays older than the built binary at `at(300)`.
+        set_mtime(&crate_a.join("src"), at(100));
+
+        let target_dir = root.join("target");
+        let bin = write_at(&target_dir.join("debug/host"), "", at(300));
+        write_at(
+            &bin.with_extension("d"),
+            &format!(
+                "{}: {} {}\n",
+                escape_dep(&bin),
+                escape_dep(&a_src),
+                escape_dep(&a_link)
+            ),
+            at(300),
+        );
+        assert!(bins_are_fresh_in(
+            &a_manifest,
+            &target_dir,
+            std::slice::from_ref(&bin)
+        ));
+        assert!(
+            !bins_are_fresh_in(&b_manifest, &target_dir, std::slice::from_ref(&bin)),
+            "a symlink inside crate A pointing into crate B must not make A's binary look fresh for B"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trailing_dot_crate_dir_does_not_alias_plain_crate_in_freshness_check() {
+        let escape_dep = |p: &Path| p.to_string_lossy().replace(' ', "\\ ");
+        let target_dir = std::env::current_exe()
+            .expect("current test exe")
+            .parent()
+            .expect("target dir")
+            .to_path_buf();
+        let base = tempfile::tempdir_in(target_dir).unwrap();
+        let base_canon = fs::canonicalize(base.path()).unwrap();
+        let plain_dir = base_canon.join("demo");
+        let dotted_dir = base_canon.join("demo.");
+        struct DottedCleanup(PathBuf);
+        impl Drop for DottedCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DottedCleanup(dotted_dir.clone());
+        fs::create_dir_all(plain_dir.join("src")).unwrap();
+        fs::create_dir_all(dotted_dir.join("src")).unwrap();
+        let plain_manifest = plain_dir.join("Cargo.toml");
+        let plain_src = plain_dir.join("src/main.rs");
+        let dotted_manifest = dotted_dir.join("Cargo.toml");
+        let dotted_src = dotted_dir.join("src/main.rs");
+        fs::write(&plain_manifest, "[package]\nname = \"host\"\n").unwrap();
+        fs::write(&plain_src, "fn main() {}\n").unwrap();
+        fs::write(&dotted_manifest, "[package]\nname = \"host\"\n").unwrap();
+        fs::write(&dotted_src, "fn main() {}\n").unwrap();
+
+        let shared_target = base_canon.join("target");
+        fs::create_dir_all(shared_target.join("debug")).unwrap();
+        let bin = shared_target.join("debug/host");
+        let future = SystemTime::now() + std::time::Duration::from_secs(60);
+        fs::write(&bin, "").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&bin)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(future))
+            .unwrap();
+
+        // Binary built from `demo` (plain spelling in `.d`) must NOT be treated as fresh for `demo.`.
+        let plain_src_stripped = strip_verbatim_prefix(plain_src);
+        fs::write(
+            bin.with_extension("d"),
+            format!(
+                "{}: {}\n",
+                escape_dep(&bin),
+                escape_dep(&plain_src_stripped)
+            ),
+        )
+        .unwrap();
+        assert!(bins_are_fresh_in(
+            &plain_manifest,
+            &shared_target,
+            std::slice::from_ref(&bin)
+        ));
+        assert!(
+            !bins_are_fresh_in(&dotted_manifest, &shared_target, std::slice::from_ref(&bin)),
+            "demo. must not reuse a binary whose .d only lists plain demo"
+        );
+
+        // Even when `.d` contains the non-verbatim spelling `demo.\src\main.rs` (which Win32
+        // resolves to `demo\src\main.rs`), `demo.` must NOT treat it as fresh via an unverified
+        // stripped directory alias.
+        let dotted_src_stripped = strip_verbatim_prefix(dotted_src);
+        fs::write(
+            bin.with_extension("d"),
+            format!(
+                "{}: {}\n",
+                escape_dep(&bin),
+                escape_dep(&dotted_src_stripped)
+            ),
+        )
+        .unwrap();
+        assert!(
+            !bins_are_fresh_in(&dotted_manifest, &shared_target, std::slice::from_ref(&bin)),
+            "demo. must not match non-verbatim demo.\\src\\main.rs without equivalence"
+        );
     }
 }

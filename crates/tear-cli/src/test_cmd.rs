@@ -1213,10 +1213,11 @@ fn record(
     let series = crate::recording::series(dir, &manifest, None);
     let frames = stamp_steps(&mut manifest, &series);
     crate::recording::write_manifest(dir, &manifest).map_err(CliError::new)?;
+    let display_dir = crate::output::strip_verbatim_prefix(dir.to_path_buf());
     Ok(json!({
-        "dir": dir,
-        "manifest": dir.join("manifest.json"),
-        "index": dir.join("index.html"),
+        "dir": display_dir,
+        "manifest": display_dir.join("manifest.json"),
+        "index": display_dir.join("index.html"),
         "replayToken": token,
         "steps": manifest["steps"].as_array().map_or(0, Vec::len),
         "frames": frames,

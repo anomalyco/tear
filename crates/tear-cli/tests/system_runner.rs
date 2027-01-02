@@ -1477,21 +1477,37 @@ fn record_writes_each_hosts_frames_a_manifest_and_a_player_without_changing_the_
     for k in ["totalSteps", "lastToken", "failure"] {
         assert_eq!(r[k], plain[k], "{k}: --record changed the run");
     }
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut rec = std::fs::canonicalize(&rec).unwrap();
-    #[cfg(windows)]
-    {
-        let s = rec.to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            if !rest.starts_with("UNC\\") {
-                rec = PathBuf::from(rest);
+    let rec = std::fs::canonicalize(&rec).unwrap();
+    let display_rec = {
+        #[cfg(windows)]
+        {
+            let s = rec.to_string_lossy();
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                let bytes = rest.as_bytes();
+                if bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(br"UNC\") {
+                    PathBuf::from(format!(r"\\{}", &rest[4..]))
+                } else if bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && bytes[2] == b'\\'
+                {
+                    PathBuf::from(rest)
+                } else {
+                    rec.clone()
+                }
+            } else {
+                rec.clone()
             }
         }
-    }
-    assert_eq!(r["recording"]["dir"], rec.to_str().unwrap());
+        #[cfg(not(windows))]
+        {
+            rec.clone()
+        }
+    };
+    assert_eq!(r["recording"]["dir"], display_rec.to_str().unwrap());
     assert_eq!(
         r["recording"]["manifest"],
-        rec.join("manifest.json").to_str().unwrap()
+        display_rec.join("manifest.json").to_str().unwrap()
     );
     assert_eq!(r["recording"]["replayToken"], r["lastToken"]);
 
@@ -1613,7 +1629,7 @@ fn record_writes_each_hosts_frames_a_manifest_and_a_player_without_changing_the_
     // The human report says where it went and how to play it.
     let (code, out, _) = tear_out(p.path(), &["test", NOTES, "--runs", "1", "--record", "rec"]);
     assert_eq!(code, 0, "{out}");
-    let dir = rec.to_str().unwrap();
+    let dir = display_rec.to_str().unwrap();
     assert!(
         out.contains(&format!("  recording: {dir}  (view: tear view {dir}  |  video: tear view {dir} --video out.mp4)")),
         "{out}"

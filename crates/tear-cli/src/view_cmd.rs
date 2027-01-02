@@ -1,7 +1,7 @@
 //! `tear view <DIR>`: plays a recording `tear test --record <DIR>` made: serves its player over
 //! HTTP, summarizes it (`--info`), or exports it to an MP4 video with `ffmpeg` (`--video`).
 
-use crate::output::{CliError, CliResult, GlobalFlags, Outcome, Verdict};
+use crate::output::{strip_verbatim_prefix, CliError, CliResult, GlobalFlags, Outcome, Verdict};
 use crate::recording::{
     inside, jump_text, read_manifest, series, timeline, Frame, CLOCK_JUMP_PAUSE_MS, FRAME_MS,
     MAX_PACING_MS,
@@ -423,10 +423,11 @@ fn info_human(r: &Value) -> String {
 fn serve(o: &ViewOpts) -> CliResult<Outcome> {
     let dir = std::fs::canonicalize(&o.dir)
         .map_err(|e| CliError::new(format!("{}: {e}", o.dir.display())))?;
+    let display_dir = strip_verbatim_prefix(dir.clone());
     if !dir.join("index.html").is_file() {
         return Err(CliError::new(format!(
             "{}: no index.html; record again with tear test <FILE> --record {}",
-            dir.display(),
+            display_dir.display(),
             o.dir.display()
         )));
     }
@@ -442,7 +443,7 @@ fn serve(o: &ViewOpts) -> CliResult<Outcome> {
         let _ = writeln!(
             out,
             "tear view: serving {} at {url}  (Ctrl-C to stop)",
-            dir.display()
+            display_dir.display()
         );
         let _ = out.flush();
     }
@@ -666,6 +667,7 @@ fn video(o: &ViewOpts, m: &Value, out: &Path) -> CliResult<Outcome> {
     }
     let dir = std::fs::canonicalize(&o.dir)
         .map_err(|e| CliError::new(format!("{}: {e}", o.dir.display())))?;
+    let display_dir = strip_verbatim_prefix(dir.clone());
     let frames: Vec<Vec<Frame>> = all.iter().map(|(_, f)| f.clone()).collect();
     let moments = timeline(&frames, o.frame_ms, o.jump_pause_ms);
     let work =
@@ -704,7 +706,7 @@ fn video(o: &ViewOpts, m: &Value, out: &Path) -> CliResult<Outcome> {
                     .ok_or_else(|| {
                         CliError::new(format!(
                             "{}: frame {} isn't a file inside the recording",
-                            dir.display(),
+                            display_dir.display(),
                             f.file
                         ))
                     })
@@ -1126,6 +1128,36 @@ mod tests {
         ] {
             assert_eq!(output_arg(Path::new(out)), Path::new(arg), "{out}");
         }
+    }
+
+    #[test]
+    fn serve_missing_index_does_not_leak_verbatim_prefix() {
+        let target_dir = std::env::current_exe()
+            .expect("current test exe")
+            .parent()
+            .expect("target dir")
+            .to_path_buf();
+        let empty = tempfile::tempdir_in(target_dir).unwrap();
+        let opts = ViewOpts {
+            dir: empty.path().to_path_buf(),
+            port: 0,
+            open: false,
+            info: false,
+            video: None,
+            frame_ms: FRAME_MS,
+            jump_pause_ms: CLOCK_JUMP_PAUSE_MS,
+            node: None,
+        };
+        let err = match serve(&opts) {
+            Ok(_) => panic!("expected missing index.html error"),
+            Err(err) => err,
+        };
+        assert!(err.message.contains("no index.html"), "{}", err.message);
+        assert!(
+            !err.message.contains(r"\\?\"),
+            "serve error leaked verbatim prefix: {}",
+            err.message
+        );
     }
 
     #[test]
