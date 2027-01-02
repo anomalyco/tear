@@ -381,6 +381,7 @@ export class GatedStorage implements DurableObjectStorage {
 
   /** Resolves once every operation queued before it has completed (they complete in order). */
   #barrier(): Promise<void> {
+    this.#live();
     const o = this.#o;
     const gen = this.#gen;
     o.gate.storage += 1;
@@ -396,7 +397,6 @@ export class GatedStorage implements DurableObjectStorage {
   }
 
   sync(): Promise<void> {
-    this.#live();
     return this.#barrier();
   }
 
@@ -501,6 +501,7 @@ export class GatedStorage implements DurableObjectStorage {
       const db = o.store.db;
       // Flush any pending ops before creating the savepoint so they belong to the outer scope.
       if (o.ops.length > 0) await this.#barrier();
+      this.#live();
       const { alarmChanged } = o.tx;
       db.run(`savepoint ${sp}`);
       try {
