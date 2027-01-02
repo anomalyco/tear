@@ -81,8 +81,11 @@ impl SystemAdapter for Sockets {
 }
 
 /// Opens the sockets, holds both links while `before` runs, evicts `s`, releases the links, and has
-/// `s` send on both sockets again. Returns what was delivered.
-fn evict(evicted: Option<Value>, before: &[Value]) -> Vec<(String, String, String)> {
+/// `s` send on both sockets again. Returns what was delivered, or why the trial failed.
+fn try_evict(
+    evicted: Option<Value>,
+    before: &[Value],
+) -> Result<Vec<(String, String, String)>, String> {
     let link = |kind: &str, link: &str| json!({ "env": { "kind": kind, "link": link } });
     let mut steps = vec![
         json!({ "c": "ws-open" }),
@@ -111,9 +114,15 @@ fn evict(evicted: Option<Value>, before: &[Value]) -> Vec<(String, String, Strin
         delivered: Vec::new(),
     };
     let report = drive_system(explore_system(&system, &config), &mut sockets);
-    assert!(report.failure.is_none(), "{:?}", report.failure);
+    if let Some(failure) = report.failure {
+        return Err(format!("{failure:?}"));
+    }
     sockets.delivered.retain(|(_, _, kind)| kind != "ws-accept");
-    sockets.delivered
+    Ok(sockets.delivered)
+}
+
+fn evict(evicted: Option<Value>, before: &[Value]) -> Vec<(String, String, String)> {
+    try_evict(evicted, before).expect("the trial passes")
 }
 
 fn d(to: &str, conn: &str, kind: &str) -> (String, String, String) {
@@ -144,4 +153,20 @@ fn a_reset_in_flight_to_an_evicted_node_still_ends_a_connection_it_keeps() {
     let cut = [json!({ "env": { "kind": "cut", "between": ["c", "s"] } })];
     let delivered = evict(Some(json!({ "kept": ["c/0"] })), &cut);
     assert_eq!(delivered[0], d("s", "c/0", "reset"));
+}
+
+#[test]
+fn an_evict_result_that_names_no_list_of_connections_is_a_protocol_error() {
+    for result in [
+        Value::Null,
+        json!({}),
+        json!([["c/0"]]),
+        json!({ "kept": "c/0" }),
+        json!({ "kept": ["c/0", 1] }),
+        json!({ "kept": [], "more": 1 }),
+    ] {
+        let failure = try_evict(Some(result.clone()), &[]).expect_err("a protocol error");
+        let message = "protocol: the result of `evict` must be { kept: string[] }, got ";
+        assert!(failure.contains(message), "{result}: {failure}");
+    }
 }

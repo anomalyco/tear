@@ -10,7 +10,7 @@ import { Rig, T0 } from "./helpers.ts";
 
 const OBJECT = "do:Room/a";
 const BUSY = ["timer", "interval", "signal", "waitUntil", "handler", "fetch", "reading", "blocked", "alarm never done", "stub socket", "/live", "/request"];
-const IDLE = ["nothing", "cleared timer", "done waitUntil", "own promise", "unread", "later alarm"];
+const IDLE = ["nothing", "cleared timer", "done waitUntil", "own promise", "unread", "unread, nothing sent", "partly read", "later alarm"];
 
 let rig: Rig;
 afterEach(async () => {
@@ -37,7 +37,7 @@ describe.each(["builtins", "effect"])("on the %s runtime", (name) => {
     for (const { conn, from } of rig.payments) {
       if (work === "fetch") break;
       rig.sendFrom({ conn, from: "payments", to: from, kind: "response", status: 200, headers: {}, stream: true });
-      rig.sendFrom({ conn, from: "payments", to: from, kind: "chunk", body: { text: "part" } });
+      if (work !== "unread, nothing sent") rig.sendFrom({ conn, from: "payments", to: from, kind: "chunk", body: { text: "part" } });
     }
     if (work === "alarm never done") await rig.timers(OBJECT, T0);
     await rig.run();

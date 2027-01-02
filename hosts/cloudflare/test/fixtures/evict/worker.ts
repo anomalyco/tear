@@ -47,11 +47,14 @@ export class Room {
       }
       case "abort": {
         try { ctx.abort("planned"); } catch {}
+        ctx.waitUntil(Promise.reject(new Error("planned")));
         return never();
       }
       case "cleared timer": return clearTimeout(setTimeout(late, 1000));
       case "done waitUntil": return ctx.waitUntil(Promise.reject(new Error("planned")));
       case "own promise": return void never().then(late);
+      case "partly read": return void pay().then((res) => (this.kept = res.body!.getReader()).read());
+      case "unread, nothing sent":
       case "unread": return void pay().then((res) => (this.kept = res));
       case "later alarm": return ctx.storage.setAlarm(Date.now() + 1000);
     }

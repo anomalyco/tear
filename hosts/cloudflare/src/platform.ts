@@ -1018,7 +1018,7 @@ export class CloudflarePlatform implements PlatformAdapter {
 
   /** Counts `p` as the work of the object's instance `gen` until it settles; one reset meanwhile has none. */
   private work(d: DoNode, gen: number, p: Promise<unknown>): void {
-    if (gen !== d.generation) return;
+    if (gen !== d.generation) return void p.catch(() => {});
     d.working.add(p);
     const done = () => d.working.delete(p);
     void p.then(done, done);
