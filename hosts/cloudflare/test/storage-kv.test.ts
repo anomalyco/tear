@@ -37,10 +37,13 @@ describe("what an app sees", () => {
     ["put undefined", ["u", true]],
     ["undefined key", ["u", "u"]],
     ["put an object", "TypeError: Failed to execute 'put' on 'SyncKvStorage': parameter 2 is not of type 'Value'."],
+    ["put nothing", "TypeError: Failed to execute 'put' on 'SyncKvStorage': parameter 1 is not of type 'string'."],
     // workerd's message is "Illegal invocation".
     ["detached method", expect.stringMatching(/^TypeError: /)],
     ["list", ["abcd", "b", "bc", "cd", "ab", "dc", "cb", ""]],
     ["list limit 0", "TypeError: List limit must be positive."],
+    ["list limit over 32 bits", "TypeError: Value out of range. Must be between -2147483648 and 2147483647 (inclusive)."],
+    ["list iterator", [false, true, true]],
     ["list limit Infinity", "TypeError: List limit must be positive."],
     ["list start and startAfter", "TypeError: list() cannot be called with both start and startAfter values."],
     ["write while listing", "aa,bnew,dd,enew"],
@@ -102,11 +105,13 @@ describe("output sent after a write", () => {
 test("a class declared without SQLite storage, then renamed, has workerd's error for kv", async () => {
   const wrangler = join(dir, "wrangler.json");
   const bindings = ["Fid", "Bare"].map((c) => ({ name: c.toUpperCase(), class_name: c }));
-  const migrations = [{ new_classes: ["Old", "Bare"] }, { deleted_classes: ["Bare"], new_sqlite_classes: ["New"] }, { renamed_classes: [{ from: "New", to: "Bare" }] }, { renamed_classes: [{ from: "Old", to: "Fid" }] }];
+  const migrations = [{ new_classes: ["Old", "Bare", "Over"] }, { deleted_classes: ["Bare"], new_sqlite_classes: ["New", "Newer"] }, { renamed_classes: [{ from: "New", to: "Bare" }, { from: "Newer", to: "Over" }] }, { renamed_classes: [{ from: "Old", to: "Fid" }] }];
   writeFileSync(wrangler, JSON.stringify({ main: new URL("worker.ts", FIDELITY).pathname, durable_objects: { bindings }, migrations }));
   await open({ wrangler });
   expect(rig.platform.wrangler.legacyClasses).toEqual(["Fid"]);
-  const c = rig.send("/fid/x/kv-then-notify");
-  await rig.run();
-  expect(rig.response(c)).toMatchObject({ status: 500, text: expect.stringContaining("The storage.kv (synchronous KV) API is only available for SQLite-backed Durable Objects, but this object's namespace is not declared to use SQLite.") });
+  for (const call of ["put", "list"]) {
+    const c = rig.send(`/fid/x/kv-bad-argument?call=${call}`);
+    await rig.run();
+    expect(rig.response(c)).toMatchObject({ status: 500, text: expect.stringContaining("The storage.kv (synchronous KV) API is only available for SQLite-backed Durable Objects, but this object's namespace is not declared to use SQLite.") });
+  }
 });
