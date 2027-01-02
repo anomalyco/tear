@@ -38,6 +38,7 @@ const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 const SECURITY_IMPERSONATION: u32 = 2;
 const TOKEN_PRIMARY: u32 = 1;
 const ERROR_SUCCESS: u32 = 0;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 
 #[repr(C)]
@@ -391,6 +392,52 @@ fn try_enable_privilege(tok: *mut c_void, name: &[u8]) -> bool {
     ok != 0 && unsafe { GetLastError() } == ERROR_SUCCESS
 }
 
+fn spawn_child_cpua_with_token(
+    tok: *mut c_void,
+    app: Option<&Path>,
+    exe_for_cmd: &Path,
+    creation_flags: u32,
+    env_ptr: *mut c_void,
+) -> Result<u32, u32> {
+    let app_acp = app.map(|p| encode_acp_nul(p.as_os_str()));
+    let mut cmd = child_cmdline(exe_for_cmd);
+    let mut si: StartupInfoA = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoA>() as u32;
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+
+    let ok = unsafe {
+        CreateProcessAsUserA(
+            tok,
+            app_acp.as_ref().map_or(std::ptr::null(), |b| b.as_ptr()),
+            cmd.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            creation_flags,
+            env_ptr,
+            std::ptr::null(),
+            &mut si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(unsafe { GetLastError() });
+    }
+
+    let w = unsafe { WaitForSingleObject(pi.process, 15_000) };
+    assert_eq!(
+        w, WAIT_OBJECT_0,
+        "timed out waiting for CreateProcessAsUserA child"
+    );
+    let mut exit_code = 0u32;
+    unsafe {
+        GetExitCodeProcess(pi.process, &mut exit_code);
+        CloseHandle(pi.thread);
+        CloseHandle(pi.process);
+    }
+    Ok(exit_code)
+}
+
 fn spawn_child_cpua(
     exe_for_cmd: &Path,
     creation_flags: u32,
@@ -437,48 +484,26 @@ fn spawn_child_cpua(
         return (priv_enabled, Err(unsafe { GetLastError() }));
     }
 
-    let mut cmd = child_cmdline(exe_for_cmd);
-    let mut si: StartupInfoA = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<StartupInfoA>() as u32;
-    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+    let res = spawn_child_cpua_with_token(prim_tok, None, exe_for_cmd, creation_flags, env_ptr);
+    unsafe { CloseHandle(prim_tok) };
+    (priv_enabled, res)
+}
 
+fn set_env_a(name: &str, val: Option<&str>) {
+    let k = CString::new(name).unwrap();
+    let v = val.map(|s| CString::new(s).unwrap());
+    // SAFETY: valid NUL-terminated ASCII env key/value (or NULL to unset).
     let ok = unsafe {
-        CreateProcessAsUserA(
-            prim_tok,
-            std::ptr::null(),
-            cmd.as_mut_ptr(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            0,
-            creation_flags,
-            env_ptr,
-            std::ptr::null(),
-            &mut si,
-            &mut pi,
+        SetEnvironmentVariableA(
+            k.as_ptr().cast(),
+            v.as_ref().map_or(std::ptr::null(), |s| s.as_ptr().cast()),
         )
     };
-    let err = if ok == 0 {
+    assert!(
+        ok != 0,
+        "SetEnvironmentVariableA({name}) failed with GetLastError={}",
         unsafe { GetLastError() }
-    } else {
-        0
-    };
-    unsafe { CloseHandle(prim_tok) };
-    if ok == 0 {
-        return (priv_enabled, Err(err));
-    }
-
-    let w = unsafe { WaitForSingleObject(pi.process, 15_000) };
-    assert_eq!(
-        w, WAIT_OBJECT_0,
-        "timed out waiting for CreateProcessAsUserA child"
     );
-    let mut exit_code = 0u32;
-    unsafe {
-        GetExitCodeProcess(pi.process, &mut exit_code);
-        CloseHandle(pi.thread);
-        CloseHandle(pi.process);
-    }
-    (priv_enabled, Ok(exit_code))
 }
 
 fn run_child_probe() {
@@ -489,8 +514,9 @@ fn run_child_probe() {
     let marker = get_env_a("TEAR_TEST_MARKER").unwrap_or_default();
     let tz = get_env_a("TZ").unwrap_or_default();
     let has_shm = get_env_a("TEAR_SHM_PATH").is_some();
+    let has_timer_mode = get_env_a("TEAR_TIMER_MODE").is_some();
     let report = format!(
-        "loaded={loaded}\nfiletime={ft}\npid={pid}\nmarker={marker}\ntz={tz}\nhas_shm={has_shm}\n"
+        "loaded={loaded}\nfiletime={ft}\npid={pid}\nmarker={marker}\ntz={tz}\nhas_shm={has_shm}\nhas_timer_mode={has_timer_mode}\n"
     );
     fs::write(&out_path, report).expect("write child probe report");
 }
@@ -514,22 +540,47 @@ fn run_parent_probe() {
     let mut extra = String::new();
     match case.as_str() {
         "null_env_inherit" => {
-            let role_k = CString::new("TEAR_PROBE_ROLE").unwrap();
-            let role_v = CString::new("child").unwrap();
-            unsafe { SetEnvironmentVariableA(role_k.as_ptr().cast(), role_v.as_ptr().cast()) };
+            // Clear TEAR_TIMER_MODE (which DetEnv sets by default), TEAR_SEED, and TZDIR so
+            // build_env_with_shm(NULL, ...) genuinely takes its zero-copy inherit fast path
+            // (returning NULL instead of materializing a CREATE_UNICODE_ENVIRONMENT block).
+            set_env_a("TEAR_TIMER_MODE", None);
+            set_env_a("TEAR_SEED", None);
+            set_env_a("TZDIR", None);
+            set_env_a("TEAR_PROBE_ROLE", Some("child"));
+            set_env_a("TEAR_TEST_MARKER", Some("inherit_fast_path"));
+            for absent in ["TEAR_TIMER_MODE", "TEAR_SEED", "TZDIR", "TEAR_NET_STRICT"] {
+                assert!(
+                    get_env_a(absent).is_none(),
+                    "null_env_inherit precondition: {absent} must be unset to hit fast path"
+                );
+            }
+            for required in [
+                "TEAR_SHM_PATH",
+                "TZ",
+                "LC_ALL",
+                "LANG",
+                "OPENSSL_ia32cap",
+                "OPENSSL_armcap",
+                "SWIFT_DETERMINISTIC_HASHING",
+            ] {
+                assert!(
+                    get_env_a(required).is_some(),
+                    "null_env_inherit precondition: {required} must be present to hit fast path"
+                );
+            }
             let (code, _) = spawn_child_cpa(None, &exe, 0, std::ptr::null_mut(), None);
             assert_eq!(code, 0, "child exited with {code}");
         }
         "null_env_materialize_unicode" => {
-            // Unset TEAR_SHM_PATH in parent process env so build_env_with_shm must materialize a
-            // UTF-16 env block and set CREATE_UNICODE_ENVIRONMENT on CreateProcessA!
-            let role_k = CString::new("TEAR_PROBE_ROLE").unwrap();
-            let role_v = CString::new("child").unwrap();
-            let shm_k = CString::new("TEAR_SHM_PATH").unwrap();
-            unsafe {
-                SetEnvironmentVariableA(role_k.as_ptr().cast(), role_v.as_ptr().cast());
-                SetEnvironmentVariableA(shm_k.as_ptr().cast(), std::ptr::null());
-            }
+            // Unset TEAR_SHM_PATH in parent process env (while TEAR_TIMER_MODE=off remains set)
+            // so build_env_with_shm must materialize a UTF-16 env block with
+            // CREATE_UNICODE_ENVIRONMENT on CreateProcessA and strip TEAR_TIMER_MODE.
+            set_env_a("TEAR_PROBE_ROLE", Some("child"));
+            set_env_a("TEAR_SHM_PATH", None);
+            assert!(
+                get_env_a("TEAR_TIMER_MODE").is_some(),
+                "null_env_materialize_unicode precondition: TEAR_TIMER_MODE should be present"
+            );
             let (code, _) = spawn_child_cpa(None, &exe, 0, std::ptr::null_mut(), None);
             assert_eq!(code, 0, "child exited with {code}");
         }
@@ -622,6 +673,49 @@ fn run_parent_probe() {
             assert_eq!(code, 0, "child exited with {code}");
             extra = format!("prev_suspend={prev_suspend}\n");
         }
+        "as_user_null_token_ansi_env" => {
+            // 1. First verify a failing CreateProcessAsUserA preserves GetLastError() and resets
+            //    t_in_create_process so subsequent calls on the same thread still inject.
+            let missing_exe = exe.with_file_name("tear_nonexistent_cpua_probe.exe");
+            let mut fail_env = build_ansi_env_block(&[
+                ("TEAR_TEST_MARKER", "should_not_run"),
+                ("SYSTEMROOT", &sysroot),
+            ]);
+            let fail_err = spawn_child_cpua_with_token(
+                std::ptr::null_mut(),
+                Some(&missing_exe),
+                &missing_exe,
+                0,
+                fail_env.as_mut_ptr().cast(),
+            )
+            .expect_err("nonexistent CreateProcessAsUserA target must fail");
+            assert_eq!(
+                fail_err, ERROR_FILE_NOT_FOUND,
+                "CreateProcessAsUserA must preserve ERROR_FILE_NOT_FOUND (2), got {fail_err}"
+            );
+
+            // 2. Now pass hToken = NULL, which succeeds on all Windows accounts without requiring
+            //    SeAssignPrimaryTokenPrivilege, deterministically testing the full injection path.
+            let mut env_buf = build_ansi_env_block(&[
+                ("TEAR_TEST_MARKER", "as_user_null_tok"),
+                ("SYSTEMROOT", &sysroot),
+                ("TEAR_PROBE_OUT", &out_path),
+                ("TEAR_PROBE_ROLE", "child"),
+            ]);
+            let code = spawn_child_cpua_with_token(
+                std::ptr::null_mut(),
+                None,
+                &exe,
+                0,
+                env_buf.as_mut_ptr().cast(),
+            )
+            .expect("CreateProcessAsUserA(NULL, ...) must succeed");
+            assert_eq!(
+                code, 0,
+                "CreateProcessAsUserA(NULL) child exited with {code}"
+            );
+            extra = format!("cpua_fail_err={fail_err}\n");
+        }
         "as_user_ansi_env" => {
             let mut env_buf = build_ansi_env_block(&[
                 ("TEAR_TEST_MARKER", "as_user_ansi"),
@@ -668,6 +762,7 @@ struct ProbeResult {
     child_marker: String,
     child_tz: String,
     child_has_shm: bool,
+    child_has_timer_mode: bool,
     execve_delta: u64,
     parent_raw: String,
     stderr: String,
@@ -721,6 +816,24 @@ fn run_case(case: &str, alt_exe: Option<&Path>) -> ProbeResult {
     ];
     let mut cmd = det_env.new_command(&exe, &args);
     det_env.apply_to_command(&mut cmd);
+    for ambient_policy in [
+        "TEAR_NET_STRICT",
+        "TEAR_ALLOW_LOOPBACK_PORTS",
+        "TEAR_SWITCH_PORT",
+        "TEAR_UDP_SWITCH_PORT",
+        "TEAR_UDP_PORT",
+        "TEAR_LINK_PORT",
+        "TEAR_UNIX_SWITCH",
+        "TEAR_DATA_DIR",
+        "TEAR_SHARED_DIR",
+        "TEAR_NET_PASSTHROUGH_EXT",
+        "TEAR_HOOKS_OFF",
+        "TEAR_HOOKS_ON",
+        "TEAR_OSSL_MODE",
+        "TEAR_SINGLE_WORKER",
+    ] {
+        cmd.env_remove(ambient_policy);
+    }
     cmd.env("TEAR_PROBE_ROLE", "parent")
         .env("TEAR_PROBE_CASE", case)
         .env("TEAR_PROBE_OUT", &child_out)
@@ -753,6 +866,7 @@ fn run_case(case: &str, alt_exe: Option<&Path>) -> ProbeResult {
             child_marker: String::new(),
             child_tz: String::new(),
             child_has_shm: false,
+            child_has_timer_mode: false,
             execve_delta: execve_after - execve_before,
             parent_raw,
             stderr,
@@ -768,6 +882,7 @@ fn run_case(case: &str, alt_exe: Option<&Path>) -> ProbeResult {
         child_marker: parse_kv(&child_raw, "marker"),
         child_tz: parse_kv(&child_raw, "tz"),
         child_has_shm: parse_kv(&child_raw, "has_shm") == "true",
+        child_has_timer_mode: parse_kv(&child_raw, "has_timer_mode") == "true",
         execve_delta: execve_after - execve_before,
         parent_raw,
         stderr,
@@ -790,7 +905,15 @@ fn create_process_a_null_env_injects_child_and_propagates_shm() {
         r.child_pid, 4243,
         "child must get next shared SHM vpid (no double injection)"
     );
+    assert_eq!(
+        r.child_marker, "inherit_fast_path",
+        "child must inherit parent environment on the env=NULL fast path"
+    );
     assert!(r.child_has_shm, "child must inherit TEAR_SHM_PATH");
+    assert!(
+        !r.child_has_timer_mode,
+        "TEAR_TIMER_MODE was cleared before spawn to keep build_env_with_shm on the fast path"
+    );
     assert_eq!(
         r.execve_delta, 1,
         "CreateProcessA must count exactly 1 execve (no kernel32->kernelbase double fire)"
@@ -820,6 +943,10 @@ fn create_process_a_null_env_materializes_unicode_env_when_shm_missing() {
     assert!(
         r.child_has_shm,
         "build_env_with_shm must re-inject TEAR_SHM_PATH"
+    );
+    assert!(
+        !r.child_has_timer_mode,
+        "materialized Unicode env block must strip ambient TEAR_TIMER_MODE"
     );
     assert_eq!(r.child_tz, "UTC");
     assert_eq!(r.execve_delta, 1);
@@ -968,6 +1095,44 @@ fn create_process_a_preserves_create_suspended() {
 }
 
 #[test]
+fn create_process_as_user_a_null_token_injects_child_and_resets_guard_after_error() {
+    let r = run_case("as_user_null_token_ansi_env", None);
+    assert_eq!(
+        parse_kv(&r.parent_raw, "cpua_fail_err"),
+        ERROR_FILE_NOT_FOUND.to_string(),
+        "failing CreateProcessAsUserA must preserve ERROR_FILE_NOT_FOUND"
+    );
+    assert_eq!(
+        r.execve_delta, 2,
+        "both the failing and succeeding CreateProcessAsUserA calls must be counted once each"
+    );
+    assert!(
+        r.stderr.contains("CreateProcessAsUserA=2"),
+        "TEAR_DET_SUMMARY must record CreateProcessAsUserA=2 (got stderr: {})",
+        r.stderr
+    );
+    assert!(
+        !r.stderr.contains("CreateProcessAsUserW=")
+            && !r.stderr.contains("CreateProcessW=")
+            && !r.stderr.contains("CreateProcessA="),
+        "CreateProcessAsUserA must not reenter other CreateProcess* hooks (got stderr: {})",
+        r.stderr
+    );
+    assert!(
+        r.child_loaded,
+        "CreateProcessAsUserA(NULL, ...) child must unconditionally load tear_det.dll"
+    );
+    assert_eq!(
+        r.child_ft, EXPECTED_FILETIME,
+        "CreateProcessAsUserA(NULL, ...) child must observe virtual clock"
+    );
+    assert_eq!(r.child_pid, 4243);
+    assert_eq!(r.child_marker, "as_user_null_tok");
+    assert_eq!(r.child_tz, "UTC");
+    assert!(r.child_has_shm);
+}
+
+#[test]
 fn create_process_as_user_a_hook_runs_and_injects_or_preserves_error() {
     let r = run_case("as_user_ansi_env", None);
     assert_eq!(
@@ -1019,48 +1184,4 @@ fn create_process_as_user_a_hook_runs_and_injects_or_preserves_error() {
             "unexpected CreateProcessAsUserA error: {cpua_result}"
         );
     }
-}
-
-#[test]
-fn hook_enum_and_name_table_stay_in_sync() {
-    const WIN_C: &str = include_str!("../c/windows/tear_det.c");
-    let enum_start = WIN_C
-        .find("H_NtQuerySystemTime,")
-        .expect("find H_ enum start");
-    let enum_end = WIN_C[enum_start..].find("H_COUNT").expect("find H_COUNT");
-    let enum_items: Vec<&str> = WIN_C[enum_start..enum_start + enum_end]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let names_start = WIN_C
-        .find("static const char *names[H_COUNT] = {")
-        .expect("find names[H_COUNT]");
-    let names_body = &WIN_C[names_start..];
-    let brace_open = names_body.find('{').unwrap() + 1;
-    let brace_close = names_body[brace_open..].find("};").unwrap() + brace_open;
-    let name_items: Vec<&str> = names_body[brace_open..brace_close]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    assert_eq!(
-        enum_items.len(),
-        name_items.len(),
-        "H_* enum count ({}) must match hook_name() names[H_COUNT] ({})",
-        enum_items.len(),
-        name_items.len()
-    );
-    let idx_cpa = enum_items
-        .iter()
-        .position(|&x| x == "H_CreateProcessA")
-        .expect("H_CreateProcessA in enum");
-    assert_eq!(name_items[idx_cpa], r#""CreateProcessA""#);
-    let idx_cpua = enum_items
-        .iter()
-        .position(|&x| x == "H_CreateProcessAsUserA")
-        .expect("H_CreateProcessAsUserA in enum");
-    assert_eq!(name_items[idx_cpua], r#""CreateProcessAsUserA""#);
 }

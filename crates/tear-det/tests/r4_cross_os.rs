@@ -420,12 +420,25 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
         let passthrough_pos = body
             .find("if (is_passthrough_mode())")
             .unwrap_or_else(|| panic!("{fn_sig} missing is_passthrough_mode() guard"));
+        let reenter_pos = body
+            .find("if (t_in_create_process)")
+            .unwrap_or_else(|| panic!("{fn_sig} missing t_in_create_process reentrancy guard"));
         let execve_pos = body
             .find("cnt_execve")
             .unwrap_or_else(|| panic!("{fn_sig} missing cnt_execve"));
         assert!(
-            passthrough_pos < execve_pos,
-            "{fn_sig} must check is_passthrough_mode() before incrementing cnt_execve"
+            passthrough_pos < reenter_pos && reenter_pos < execve_pos,
+            "{fn_sig} must check is_passthrough_mode() and t_in_create_process before incrementing cnt_execve"
+        );
+        assert_eq!(
+            body.matches("t_in_create_process = 1;").count(),
+            2,
+            "{fn_sig} must set t_in_create_process = 1 around both skip and main Real_CreateProcess* calls"
+        );
+        assert_eq!(
+            body.matches("t_in_create_process = 0;").count(),
+            2,
+            "{fn_sig} must reset t_in_create_process = 0 after both skip and main Real_CreateProcess* calls"
         );
         assert!(
             body.contains(inherit_arg),
@@ -462,6 +475,49 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
             "Windows hook table missing {hook_entry}"
         );
     }
+}
+
+#[test]
+fn windows_hook_enum_and_name_table_stay_in_sync() {
+    let enum_start = WIN_C
+        .find("H_NtQuerySystemTime,")
+        .expect("find H_ enum start");
+    let enum_end = WIN_C[enum_start..].find("H_COUNT").expect("find H_COUNT");
+    let enum_items: Vec<&str> = WIN_C[enum_start..enum_start + enum_end]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let names_start = WIN_C
+        .find("static const char *names[H_COUNT] = {")
+        .expect("find names[H_COUNT]");
+    let names_body = &WIN_C[names_start..];
+    let brace_open = names_body.find('{').unwrap() + 1;
+    let brace_close = names_body[brace_open..].find("};").unwrap() + brace_open;
+    let name_items: Vec<&str> = names_body[brace_open..brace_close]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    assert_eq!(
+        enum_items.len(),
+        name_items.len(),
+        "H_* enum count ({}) must match hook_name() names[H_COUNT] ({})",
+        enum_items.len(),
+        name_items.len()
+    );
+    let idx_cpa = enum_items
+        .iter()
+        .position(|&x| x == "H_CreateProcessA")
+        .expect("H_CreateProcessA in enum");
+    assert_eq!(name_items[idx_cpa], r#""CreateProcessA""#);
+    let idx_cpua = enum_items
+        .iter()
+        .position(|&x| x == "H_CreateProcessAsUserA")
+        .expect("H_CreateProcessAsUserA in enum");
+    assert_eq!(name_items[idx_cpua], r#""CreateProcessAsUserA""#);
 }
 
 // Source-level checks for the ambient env guard mirrored into the macOS and Windows shims.

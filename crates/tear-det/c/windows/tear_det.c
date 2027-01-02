@@ -2791,10 +2791,10 @@ static int should_skip_child_inject(LPCWSTR app, LPCWSTR cmd, LPVOID env, DWORD 
 }
 static int should_skip_child_inject_a(LPCSTR app, LPCSTR cmd, LPVOID env, DWORD fl) {
     if (env_block_has_no_preload(env, fl)) return 1;
-    char exe_a[MAX_PATH * 2];
+    char exe_a[MAX_PATH * 4];
     extract_argv0_a(app, cmd, exe_a, sizeof exe_a);
     if (!exe_a[0]) return 0;
-    wchar_t exe_w[MAX_PATH * 2];
+    wchar_t exe_w[MAX_PATH * 4];
     int n = MultiByteToWideChar(CP_ACP, 0, exe_a, -1, exe_w, (int)(sizeof(exe_w) / sizeof(exe_w[0])));
     if (n <= 0) return 0;
     return exe_matches_skip_target_w(exe_w);
@@ -2853,16 +2853,25 @@ static void finish_child_process_inject(const PROCESS_INFORMATION *local_pi, DWO
         CloseHandle(local_pi->hProcess);
     }
 }
+static __declspec(thread) int t_in_create_process;
 DECL(BOOL, CreateProcessW, (LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta, BOOL inh, DWORD fl,
                             LPVOID env, LPCWSTR cwd, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi)) {
     if (is_passthrough_mode()) {
+        return Real_CreateProcessW(app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+    }
+    if (t_in_create_process) {
         return Real_CreateProcessW(app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
     }
     COUNT(H_CreateProcessW);
     InterlockedIncrement64((volatile LONG64 *)&g_shm->cnt_execve);
     if (should_skip_child_inject(app, cmd, env, fl)) {
         COUNT(H_CHILD_SKIP);
-        return Real_CreateProcessW(app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+        t_in_create_process = 1;
+        BOOL ok = Real_CreateProcessW(app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+        DWORD err = ok ? 0 : GetLastError();
+        t_in_create_process = 0;
+        if (!ok) SetLastError(err);
+        return ok;
     }
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
@@ -2874,8 +2883,10 @@ DECL(BOOL, CreateProcessW, (LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, L
         SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    t_in_create_process = 1;
     BOOL ok = Real_CreateProcessW(app, cmd, pa, ta, inh, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
+    t_in_create_process = 0;
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
     if (!ok) { SetLastError(err); return FALSE; }
     finish_child_process_inject(&local_pi, fl, pi);
@@ -2886,11 +2897,19 @@ DECL(BOOL, CreateProcessA, (LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa, LPS
     if (is_passthrough_mode()) {
         return Real_CreateProcessA(app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
     }
+    if (t_in_create_process) {
+        return Real_CreateProcessA(app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+    }
     COUNT(H_CreateProcessA);
     InterlockedIncrement64((volatile LONG64 *)&g_shm->cnt_execve);
     if (should_skip_child_inject_a(app, cmd, env, fl)) {
         COUNT(H_CHILD_SKIP);
-        return Real_CreateProcessA(app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+        t_in_create_process = 1;
+        BOOL ok = Real_CreateProcessA(app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+        DWORD err = ok ? 0 : GetLastError();
+        t_in_create_process = 0;
+        if (!ok) SetLastError(err);
+        return ok;
     }
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
@@ -2902,8 +2921,10 @@ DECL(BOOL, CreateProcessA, (LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa, LPS
         SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    t_in_create_process = 1;
     BOOL ok = Real_CreateProcessA(app, cmd, pa, ta, inh, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
+    t_in_create_process = 0;
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
     if (!ok) { SetLastError(err); return FALSE; }
     finish_child_process_inject(&local_pi, fl, pi);
@@ -2914,11 +2935,19 @@ DECL(BOOL, CreateProcessAsUserW, (HANDLE tok, LPCWSTR app, LPWSTR cmd, LPSECURIT
     if (is_passthrough_mode()) {
         return Real_CreateProcessAsUserW(tok, app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
     }
+    if (t_in_create_process) {
+        return Real_CreateProcessAsUserW(tok, app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+    }
     COUNT(H_CreateProcessAsUserW);
     InterlockedIncrement64((volatile LONG64 *)&g_shm->cnt_execve);
     if (should_skip_child_inject(app, cmd, env, fl)) {
         COUNT(H_CHILD_SKIP);
-        return Real_CreateProcessAsUserW(tok, app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+        t_in_create_process = 1;
+        BOOL ok = Real_CreateProcessAsUserW(tok, app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+        DWORD err = ok ? 0 : GetLastError();
+        t_in_create_process = 0;
+        if (!ok) SetLastError(err);
+        return ok;
     }
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
@@ -2930,8 +2959,10 @@ DECL(BOOL, CreateProcessAsUserW, (HANDLE tok, LPCWSTR app, LPWSTR cmd, LPSECURIT
         SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    t_in_create_process = 1;
     BOOL ok = Real_CreateProcessAsUserW(tok, app, cmd, pa, ta, inh, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
+    t_in_create_process = 0;
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
     if (!ok) { SetLastError(err); return FALSE; }
     finish_child_process_inject(&local_pi, fl, pi);
@@ -2942,11 +2973,19 @@ DECL(BOOL, CreateProcessAsUserA, (HANDLE tok, LPCSTR app, LPSTR cmd, LPSECURITY_
     if (is_passthrough_mode()) {
         return Real_CreateProcessAsUserA(tok, app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
     }
+    if (t_in_create_process) {
+        return Real_CreateProcessAsUserA(tok, app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+    }
     COUNT(H_CreateProcessAsUserA);
     InterlockedIncrement64((volatile LONG64 *)&g_shm->cnt_execve);
     if (should_skip_child_inject_a(app, cmd, env, fl)) {
         COUNT(H_CHILD_SKIP);
-        return Real_CreateProcessAsUserA(tok, app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+        t_in_create_process = 1;
+        BOOL ok = Real_CreateProcessAsUserA(tok, app, cmd, pa, ta, inh, fl, env, cwd, si, pi);
+        DWORD err = ok ? 0 : GetLastError();
+        t_in_create_process = 0;
+        if (!ok) SetLastError(err);
+        return ok;
     }
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
@@ -2958,8 +2997,10 @@ DECL(BOOL, CreateProcessAsUserA, (HANDLE tok, LPCSTR app, LPSTR cmd, LPSECURITY_
         SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    t_in_create_process = 1;
     BOOL ok = Real_CreateProcessAsUserA(tok, app, cmd, pa, ta, inh, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
+    t_in_create_process = 0;
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
     if (!ok) { SetLastError(err); return FALSE; }
     finish_child_process_inject(&local_pi, fl, pi);
@@ -2970,11 +3011,19 @@ DECL(BOOL, CreateProcessWithTokenW, (HANDLE tok, DWORD logon_fl, LPCWSTR app, LP
     if (is_passthrough_mode()) {
         return Real_CreateProcessWithTokenW(tok, logon_fl, app, cmd, fl, env, cwd, si, pi);
     }
+    if (t_in_create_process) {
+        return Real_CreateProcessWithTokenW(tok, logon_fl, app, cmd, fl, env, cwd, si, pi);
+    }
     COUNT(H_CreateProcessWithTokenW);
     InterlockedIncrement64((volatile LONG64 *)&g_shm->cnt_execve);
     if (should_skip_child_inject(app, cmd, env, fl)) {
         COUNT(H_CHILD_SKIP);
-        return Real_CreateProcessWithTokenW(tok, logon_fl, app, cmd, fl, env, cwd, si, pi);
+        t_in_create_process = 1;
+        BOOL ok = Real_CreateProcessWithTokenW(tok, logon_fl, app, cmd, fl, env, cwd, si, pi);
+        DWORD err = ok ? 0 : GetLastError();
+        t_in_create_process = 0;
+        if (!ok) SetLastError(err);
+        return ok;
     }
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
@@ -2986,8 +3035,10 @@ DECL(BOOL, CreateProcessWithTokenW, (HANDLE tok, DWORD logon_fl, LPCWSTR app, LP
         SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    t_in_create_process = 1;
     BOOL ok = Real_CreateProcessWithTokenW(tok, logon_fl, app, cmd, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
+    t_in_create_process = 0;
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
     if (!ok) { SetLastError(err); return FALSE; }
     finish_child_process_inject(&local_pi, fl, pi);
@@ -2998,11 +3049,19 @@ DECL(BOOL, CreateProcessWithLogonW, (LPCWSTR user, LPCWSTR domain, LPCWSTR pass,
     if (is_passthrough_mode()) {
         return Real_CreateProcessWithLogonW(user, domain, pass, logon_fl, app, cmd, fl, env, cwd, si, pi);
     }
+    if (t_in_create_process) {
+        return Real_CreateProcessWithLogonW(user, domain, pass, logon_fl, app, cmd, fl, env, cwd, si, pi);
+    }
     COUNT(H_CreateProcessWithLogonW);
     InterlockedIncrement64((volatile LONG64 *)&g_shm->cnt_execve);
     if (should_skip_child_inject(app, cmd, env, fl)) {
         COUNT(H_CHILD_SKIP);
-        return Real_CreateProcessWithLogonW(user, domain, pass, logon_fl, app, cmd, fl, env, cwd, si, pi);
+        t_in_create_process = 1;
+        BOOL ok = Real_CreateProcessWithLogonW(user, domain, pass, logon_fl, app, cmd, fl, env, cwd, si, pi);
+        DWORD err = ok ? 0 : GetLastError();
+        t_in_create_process = 0;
+        if (!ok) SetLastError(err);
+        return ok;
     }
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
@@ -3014,8 +3073,10 @@ DECL(BOOL, CreateProcessWithLogonW, (LPCWSTR user, LPCWSTR domain, LPCWSTR pass,
         SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
+    t_in_create_process = 1;
     BOOL ok = Real_CreateProcessWithLogonW(user, domain, pass, logon_fl, app, cmd, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
+    t_in_create_process = 0;
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
     if (!ok) { SetLastError(err); return FALSE; }
     finish_child_process_inject(&local_pi, fl, pi);
