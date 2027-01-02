@@ -445,6 +445,106 @@ describe("a config error's line", () => {
     expect(failure("wrangler.jsonc", jsonc.replaceAll("\n", "\r"))).toBe(expected);
   });
 
+  /** The sections that name bindings, in the order `wranglerConfig` reads them: the key of the name, and what else an entry needs. */
+  const SECTIONS: Record<string, { key: string; rest: Record<string, string> }> = {
+    "durable_objects.bindings": { key: "name", rest: { class_name: "Box" } },
+    vars: { key: "", rest: {} },
+    kv_namespaces: { key: "binding", rest: {} },
+    d1_databases: { key: "binding", rest: {} },
+    r2_buckets: { key: "binding", rest: {} },
+    "queues.producers": { key: "binding", rest: { queue: "jobs" } },
+    services: { key: "binding", rest: { service: "api" } },
+    workflows: { key: "binding", rest: {} },
+  };
+  /** A section, the name it gives a binding, and the comment after the name. */
+  type Entry = readonly [section: string, binding: string, comment?: string];
+
+  /** A wrangler.toml with `entries` in that order, each name on a line of its own. */
+  function tomlOf(entries: readonly Entry[]): string {
+    const blocks = entries.map(([section, binding, comment = ""]) => {
+      const { key, rest } = SECTIONS[section]!;
+      if (section === "vars") return `[vars]\n${JSON.stringify(binding)} = "text" # ${comment}\n`;
+      return `[[${section}]]\n${Object.entries(rest).map(([k, v]) => `${k} = "${v}"\n`).join("")}${key} = "${binding}" # ${comment}\n`;
+    });
+    return `main = "w.ts"\n${blocks.join("")}`;
+  }
+
+  /** The same as a wrangler.jsonc. A section's entries are together, where its first is. */
+  function jsoncOf(entries: readonly Entry[]): string {
+    const sections = [...new Set(entries.map(([section]) => section))].map((section) => {
+      const { key, rest } = SECTIONS[section]!;
+      const own = entries.filter(([s]) => s === section);
+      if (section === "vars") return `"vars": {\n${own.map(([, binding, comment = ""]) => `${JSON.stringify(binding)}: "text", // ${comment}\n`).join("")}}`;
+      const tables = own.map(([, binding, comment = ""]) => `{\n${Object.entries(rest).map(([k, v]) => `"${k}": "${v}",\n`).join("")}"${key}": "${binding}", // ${comment}\n}`);
+      const [outer, inner] = section.split(".");
+      return inner === undefined ? `"${outer}": [${tables.join(", ")}]` : `"${outer}": { "${inner}": [${tables.join(", ")}] }`;
+    });
+    return `{\n"main": "w.ts",\n${sections.join(",\n")}\n}\n`;
+  }
+
+  const FORMATS = [
+    ["wrangler.toml", tomlOf],
+    ["wrangler.jsonc", jsoncOf],
+  ] as const;
+  const names = Object.keys(SECTIONS);
+  /** Every two sections in both orders, and each one twice. Two vars can't have the same name. */
+  const pairs = names.flatMap((a) => names.map((b) => [a, b] as const)).filter(([a, b]) => a !== "vars" || b !== "vars");
+
+  for (const [file, text] of FORMATS) {
+    test(`is the later one's for a name declared twice, whatever order ${file} has its sections in`, () => {
+      expect(pairs).toHaveLength(63);
+      for (const [first, second] of pairs) {
+        const config = text([[first, "A"], ["r2_buckets", "B"], [second, "A", "HERE"]]);
+        expect([first, second, failure(file, config)]).toEqual([first, second, `${file} line ${here(config)}: binding A is declared twice`]);
+      }
+    });
+
+    test(`is the earliest repeat's in ${file} when names are repeated more than once`, () => {
+      // B is the first to be repeated, by a section that is read after the one that repeats A.
+      const two = text([["services", "A"], ["workflows", "B"], ["r2_buckets", "B", "HERE"], ["kv_namespaces", "A"]]);
+      expect(failure(file, two)).toBe(`${file} line ${here(two)}: binding B is declared twice`);
+      const thrice = text([["workflows", "A"], ["r2_buckets", "A", "HERE"], ["durable_objects.bindings", "A"]]);
+      expect(failure(file, thrice)).toBe(`${file} line ${here(thrice)}: binding A is declared twice`);
+    });
+
+    test(`accepts an empty binding name in every section in ${file}, and reports a repeated empty name at the later line`, () => {
+      for (const section of names) {
+        const path = join(tempDir(), file);
+        writeFileSync(path, text([[section, ""]]));
+        expect(() => loadWrangler(path)).not.toThrow();
+      }
+      for (const [first, second] of pairs) {
+        const config = text([[first, ""], [second, "", "HERE"]]);
+        expect([first, second, failure(file, config)]).toEqual([first, second, `${file} line ${here(config)}: binding  is declared twice`]);
+      }
+    });
+  }
+
+  test("is the one line of a name declared twice on it, and the later one's when a name is a key every object has", () => {
+    const entry = '[{ "binding": "A" }]';
+    expect(failure("wrangler.json", `{ "main": "w.ts", "r2_buckets": ${entry}, "kv_namespaces": ${entry} }`)).toBe("wrangler.json line 1: binding A is declared twice");
+    expect(failure("wrangler.toml", 'main = "w.ts"\nr2_buckets = [{ binding = "A" }, { binding = "A" }]\n')).toBe("wrangler.toml line 2: binding A is declared twice");
+    for (const name of ["__proto__", "constructor", "toString"]) {
+      const jsonc = jsoncOf([["r2_buckets", name], ["vars", name, "HERE"]]);
+      expect(failure("wrangler.jsonc", jsonc)).toBe(`wrangler.jsonc line ${here(jsonc)}: binding ${name} is declared twice`);
+      expect(() => wranglerConfig(parseToml(tomlOf([["r2_buckets", name]])), "/")).not.toThrow();
+    }
+  });
+
+  test("is left out for a repeated name in an object that no file was read from", () => {
+    const a = [{ binding: "A" }];
+    const b = [{ binding: "B" }];
+    const load = (config: Record<string, JsonValue>) => () => wranglerConfig({ main: "w.ts", ...config }, "/");
+    expect(load({ r2_buckets: a, kv_namespaces: a })).toThrow(new TomlError("binding A is declared twice", null));
+    // Without lines, the first repeat is in the order the sections are read.
+    expect(load({ workflows: [...b, ...b], r2_buckets: a, kv_namespaces: a })).toThrow(new TomlError("binding A is declared twice", null));
+    expect(wranglerConfig({ main: "w.ts", r2_buckets: [{ binding: "" }] }, "/").r2Buckets).toEqual([{ binding: "", bucketName: null }]);
+    expect(load({ vars: { "": "text" }, r2_buckets: [{ binding: "" }] })).toThrow(new TomlError("binding  is declared twice", null));
+    // A line that is known is given, though it's the only one.
+    const parsed = parseToml('main = "w.ts"\n[[kv_namespaces]]\nbinding = "A"\n');
+    expect(load({ ...parsed, r2_buckets: a })).toThrow(new TomlError("binding A is declared twice", 3));
+  });
+
   test("is left out when nothing in the file is at fault, or there is no file", () => {
     expect(failure("wrangler.toml", '\nname = "a"\n')).toBe('wrangler.toml: needs main = "<entry module>"');
     expect(failure("wrangler.jsonc", '\n{\n  "name": "a"\n}')).toBe('wrangler.jsonc: needs main = "<entry module>"');
@@ -580,6 +680,47 @@ describe("cloudflare() duplicate binding names", () => {
     for (const { body, name } of sections) {
       expect(() => wranglerConfig(parseToml(`main = "w.ts"\n${body}`), "/")).toThrow(`binding ${name} is declared twice`);
     }
+  });
+
+  test("same-line duplicates and numeric inline vars keys report the earliest repeat by source offset", () => {
+    const dir = tempDir();
+    const json = join(dir, "wrangler.json");
+    writeFileSync(json, '{"main":"w.ts","vars":{"B":1,"A":2},"r2_buckets":[{"binding":"B"}],"kv_namespaces":[{"binding":"A"}]}');
+    expect(() => loadWrangler(json)).toThrow("wrangler.json line 1: binding B is declared twice");
+
+    const toml = join(dir, "wrangler.toml");
+    writeFileSync(toml, 'main = "w.ts"\nvars = { "B" = 1, "0" = 2 }\nkv_namespaces = [{ binding = "B" }, { binding = "0" }]\n');
+    expect(() => loadWrangler(toml)).toThrow("wrangler.toml line 3: binding B is declared twice");
+  });
+
+  test("CRLF multiline TOML strings trim the opening CRLF for empty and duplicate binding names", () => {
+    for (const q of ['"""', "'''"]) {
+      expect(wranglerConfig(parseToml(`main = "w.ts"\r\n[[r2_buckets]]\r\nbinding = ${q}\r\n${q}\r\n`), "/").r2Buckets).toEqual([
+        { binding: "", bucketName: null },
+      ]);
+      expect(() =>
+        wranglerConfig(parseToml(`main = "w.ts"\r\n[[kv_namespaces]]\r\nbinding = ""\r\n[[r2_buckets]]\r\nbinding = ${q}\r\n${q}\r\n`), "/"),
+      ).toThrow("wrangler.toml line 5: binding  is declared twice");
+      expect(() =>
+        wranglerConfig(parseToml(`main = "w.ts"\r\n[[kv_namespaces]]\r\nbinding = "A"\r\n[[r2_buckets]]\r\nbinding = ${q}\r\nA${q}\r\n`), "/"),
+      ).toThrow("wrangler.toml line 5: binding A is declared twice");
+    }
+  });
+
+  test("reads a Durable Object binding name getter only once", () => {
+    let reads = 0;
+    const entry = {
+      get name() {
+        return ++reads === 1 ? "BOX" : "OTHER";
+      },
+      class_name: "Box",
+    };
+    const cfg = wranglerConfig(
+      { main: "w.ts", durable_objects: { bindings: [entry] }, vars: { OTHER: "ok" } } as unknown as Record<string, JsonValue>,
+      "/",
+    );
+    expect(reads).toBe(1);
+    expect(cfg.durableObjects).toEqual([{ name: "BOX", className: "Box" }]);
   });
 });
 

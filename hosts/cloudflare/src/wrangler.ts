@@ -21,30 +21,41 @@ export class TomlError extends Error {
   }
 }
 
+/** A source location: 1-based line and 0-based character offset for file-order tie-breaking. */
+interface Loc {
+  readonly line: number;
+  readonly offset: number;
+}
+
 /** Where a parsed table and its keys are in the file. The whole file is a table with no line of its own. */
 interface Lines {
-  readonly table: number | null;
-  readonly keys: Map<string, number>;
+  readonly table: Loc | null;
+  readonly keys: Map<string, Loc>;
 }
 
 /** The lines of the tables both parsers made, for `wranglerConfig`'s errors. */
 const LINES = new WeakMap<object, Lines>();
 
+/** The location of `table`'s `key`, or of `table` when it has no such key, if one is known. */
+function locOf(table: JsonTable, key?: string): Loc | null {
+  const lines = LINES.get(table);
+  return (key === undefined ? undefined : lines?.keys.get(key)) ?? lines?.table ?? null;
+}
+
 /** An error about `table`'s `key`, or about `table` when it has no such key. It names a line only if one is known. */
 function errorAt(message: string, table: JsonTable, key?: string): TomlError {
-  const lines = LINES.get(table);
-  return new TomlError(message, (key === undefined ? undefined : lines?.keys.get(key)) ?? lines?.table ?? null);
+  return new TomlError(message, locOf(table, key)?.line ?? null);
 }
 
 /** Parses the TOML subset wrangler files use. */
 export function parseToml(text: string): TomlTable {
   let i = 0;
-  const newTable = (at: number | null): TomlTable => {
+  const newTable = (at: Loc | null): TomlTable => {
     const t: TomlTable = {};
     LINES.set(t, { table: at, keys: new Map() });
     return t;
   };
-  const setKey = (t: TomlTable, k: string, v: TomlValue, at: number) => {
+  const setKey = (t: TomlTable, k: string, v: TomlValue, at: Loc) => {
     t[k] = v;
     LINES.get(t)!.keys.set(k, at);
   };
@@ -56,6 +67,7 @@ export function parseToml(text: string): TomlTable {
     for (; counted < i; counted++) if (text[counted] === "\n") lines++;
     return lines;
   };
+  const loc = (): Loc => ({ line: line(), offset: i });
   const fail = (msg: string): never => {
     throw new TomlError(msg, line());
   };
@@ -91,7 +103,8 @@ export function parseToml(text: string): TomlTable {
     const q = text[i]!;
     if (text.startsWith(q.repeat(3), i)) {
       i += 3;
-      if (text[i] === "\n") i++;
+      if (text[i] === "\r" && text[i + 1] === "\n") i += 2;
+      else if (text[i] === "\n") i++;
       const end = text.indexOf(q.repeat(3), i);
       if (end === -1) fail("unterminated multi-line string");
       const raw = text.slice(i, end);
@@ -140,7 +153,7 @@ export function parseToml(text: string): TomlTable {
       }
     }
     if (c === "{") {
-      const out = newTable(line());
+      const out = newTable(loc());
       i++;
       skip(false);
       if (text[i] === "}") {
@@ -148,7 +161,8 @@ export function parseToml(text: string): TomlTable {
         return out;
       }
       for (;;) {
-        const at = line();
+        skip(false);
+        const at = loc();
         const k = key();
         if (text[i] !== "=") fail("expected = in an inline table");
         i++;
@@ -169,7 +183,7 @@ export function parseToml(text: string): TomlTable {
     return Number(m[0].replaceAll("_", ""));
   };
 
-  const assign = (table: TomlTable, path: string[], v: TomlValue, at: number) => {
+  const assign = (table: TomlTable, path: string[], v: TomlValue, at: Loc) => {
     let t = table;
     for (const p of path.slice(0, -1)) {
       const next = t[p];
@@ -185,7 +199,7 @@ export function parseToml(text: string): TomlTable {
     setKey(t, last, v, at);
   };
 
-  const tableAt = (path: string[], arrayOfTables: boolean, at: number): TomlTable => {
+  const tableAt = (path: string[], arrayOfTables: boolean, at: Loc): TomlTable => {
     let t = root;
     path.forEach((p, n) => {
       const isLast = n === path.length - 1;
@@ -209,7 +223,7 @@ export function parseToml(text: string): TomlTable {
   for (;;) {
     skip(true);
     if (i >= text.length) return root;
-    const at = line();
+    const at = loc();
     if (text.startsWith("[[", i)) {
       i += 2;
       const k = key();
@@ -397,12 +411,12 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     throw errorAt('needs main = "<entry module>"', toml, "main");
   }
   const name = notNull(toml, "name");
-  const names = new Set<string>();
-  /** The name of a binding, which no other binding has. */
+  /** Every binding's name and source location, in the order the sections are read here. */
+  const declared: { readonly binding: string; readonly loc: Loc | null }[] = [];
+  /** The name of a binding. Empty names are accepted, matching Wrangler and workerd. */
   const bindingName = (t: JsonTable, what: string, key = "binding"): string => {
     const binding = str(t, key, what);
-    if (names.has(binding)) throw errorAt(`binding ${binding} is declared twice`, t, key);
-    names.add(binding);
+    declared.push({ binding, loc: locOf(t, key) });
     return binding;
   };
   const dos = notNull(toml, "durable_objects");
@@ -412,18 +426,21 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
   const durableObjects = raw.map((b) => {
     const needs = "each durable_objects binding needs name and class_name";
     if (!isTable(b)) throw errorAt(needs, objects, "bindings");
+    const binding = b["name"];
     const className = b["class_name"];
-    if (typeof b["name"] !== "string") throw errorAt(needs, b, "name");
+    if (typeof binding !== "string") throw errorAt(needs, b, "name");
     if (typeof className !== "string") throw errorAt(needs, b, "class_name");
-    if (notNull(b, "script_name", `binding ${b["name"]}: script_name`) !== undefined) throw errorAt(`binding ${b["name"]}: classes from another script aren't supported`, b, "script_name");
-    return { name: bindingName(b, "durable_objects binding", "name"), className };
+    if (notNull(b, "script_name", `binding ${binding}: script_name`) !== undefined) {
+      throw errorAt(`binding ${binding}: classes from another script aren't supported`, b, "script_name");
+    }
+    declared.push({ binding, loc: locOf(b, "name") });
+    return { name: binding, className };
   });
   const vars: Record<string, JsonValue> = {};
   const v = notNull(toml, "vars");
   if (isTable(v)) {
     for (const [k, x] of Object.entries(v)) {
-      if (names.has(k)) throw errorAt(`binding ${k} is declared twice`, v, k);
-      names.add(k);
+      declared.push({ binding: k, loc: locOf(v, k) });
       Object.defineProperty(vars, k, { value: x, writable: true, enumerable: true, configurable: true });
     }
   }
@@ -433,11 +450,7 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     databaseName: optStr(t, "database_name", "d1_databases entry"),
     databaseId: optStr(t, "database_id", "d1_databases entry"),
   }));
-  const r2Buckets = tables(toml, "r2_buckets").map((t) => {
-    const binding = bindingName(t, "r2_buckets entry");
-    if (binding === "") throw errorAt("each r2_buckets entry needs binding", t, "binding");
-    return { binding, bucketName: optStr(t, "bucket_name", "r2_buckets entry") };
-  });
+  const r2Buckets = tables(toml, "r2_buckets").map((t) => ({ binding: bindingName(t, "r2_buckets entry"), bucketName: optStr(t, "bucket_name", "r2_buckets entry") }));
   const q = notNull(toml, "queues");
   const queues = isTable(q) ? q : {};
   const queueProducers = tables(queues, "producers", "queues.producers").map((t) => ({ binding: bindingName(t, "queues.producers entry"), queue: str(t, "queue", "queues.producers entry") }));
@@ -465,6 +478,13 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     environment: optStr(t, "environment", "services entry"),
   }));
   const workflows = tables(toml, "workflows").map((t) => bindingName(t, "workflows entry"));
+  // The file can have its sections in any order, so the second of a name is found by source offset.
+  // What has no source location goes first, so that the error names a line if it can.
+  const names = new Set<string>();
+  for (const { binding, loc } of declared.sort((a, b) => (a.loc?.offset ?? -1) - (b.loc?.offset ?? -1))) {
+    if (names.has(binding)) throw new TomlError(`binding ${binding} is declared twice`, loc?.line ?? null);
+    names.add(binding);
+  }
   const rawFlags = toml["compatibility_flags"];
   const compatibilityFlags: string[] = [];
   if (rawFlags !== undefined) {
@@ -509,7 +529,7 @@ function noteJsonLines(json: string, root: JsonValue): void {
           : parent.value !== null && typeof parent.value === "object" && Object.hasOwn(parent.value, parent.at!)
             ? (parent.value as JsonTable)[parent.at!]
             : undefined;
-      if (c === "{" && isTable(value)) LINES.set(value, { table: open.length === 0 ? null : line, keys: new Map() });
+      if (c === "{" && isTable(value)) LINES.set(value, { table: open.length === 0 ? null : { line, offset: i }, keys: new Map() });
       open.push({ value, at: c === "{" ? null : 0 });
     } else if (c === "}" || c === "]") open.pop();
     else if (c === "," && parent !== undefined) parent.at = typeof parent.at === "number" ? parent.at + 1 : null;
@@ -518,7 +538,7 @@ function noteJsonLines(json: string, root: JsonValue): void {
       while (json[i] !== '"') i += json[i] === "\\" ? 2 : 1;
       if (parent?.at !== null) continue;
       parent.at = JSON.parse(json.slice(start, i + 1)) as string;
-      if (isTable(parent.value)) LINES.get(parent.value)?.keys.set(parent.at, line);
+      if (isTable(parent.value)) LINES.get(parent.value)?.keys.set(parent.at, { line, offset: start });
     }
   }
 }
