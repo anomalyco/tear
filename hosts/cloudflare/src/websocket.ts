@@ -126,6 +126,8 @@ export class SocketEnd {
   private unanswered = false;
   /** Its connection ended without a close by the app or the platform: `send()` and `close()` do nothing. */
   private gone = false;
+  /** The last event a listener's throw stopped (`throwStops`). */
+  private stopped: Event | null = null;
   private localAttachment: unknown = null;
   /** For the end a Worker holds: `accept()` was called, so incoming frames go to its listeners. */
   accepted = false;
@@ -228,7 +230,10 @@ export class SocketEnd {
           void Promise.resolve(result).then(undefined, rejected);
         }
       } catch (err) {
-        if (this.throwStops) ev.stopImmediatePropagation();
+        if (this.throwStops) {
+          ev.stopImmediatePropagation();
+          this.stopped = ev;
+        }
         this.listenerFailed(err);
       }
     };
@@ -428,23 +433,31 @@ export class SocketEnd {
    * The peer closed: `close` listeners run, each behind a wrapper that can keep a throw.
    * `unanswered`: the platform sends no close back, so the app can still send, and close it.
    * A lost connection (1006) changes `readyState` only after them, as on workerd, where the app's
-   * `close()` in the event still counts, except on a stub's socket (`stub`).
+   * `close()` in the event still counts, except on a stub's socket (`stub`). A throw that stops the
+   * event (`throwStops`) leaves `readyState` alone, unless the app closed it there.
    */
   closed(code: number, reason: string, wasClean: boolean, unanswered = false, stub = false): void {
     const lost = code === 1006;
-    if (lost && stub && !this.done) this.gone = true;
+    const { done } = this;
+    if (lost && stub) this.lost();
     if (!lost) this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
     this.unanswered = unanswered;
     const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };
     Object.assign(ev, { code, reason, wasClean });
     native.dispatchEvent.call(this.app, ev);
-    if (lost && !this.done) this.gone = true;
-    if (lost) this.readyState = this.gone ? READY_CLOSING : READY_CLOSED;
+    if (!lost) return;
+    this.lost();
+    if (this.stopped !== ev || this.done !== done) this.readyState = this.gone ? READY_CLOSING : READY_CLOSED;
+  }
+
+  /** Its connection is gone: from now on `send()` and `close()` do nothing, unless it was closed already. */
+  lost(): void {
+    if (!this.done) this.gone = true;
   }
 
   /** A listener threw `err`, which ends the connection: `error` listeners run, as workerd's. */
   errored(err: unknown): void {
-    if (!this.done) this.gone = true;
+    this.lost();
     this.readyState = READY_CLOSED;
     native.dispatchEvent.call(this.app, new ErrorEvent("error", { message: `Uncaught ${String(err)}`, error: err }));
   }

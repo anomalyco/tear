@@ -1021,6 +1021,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     const reason = aborted ?? "evicted";
     d.generation += 1;
     d.failed = null;
+    d.losing = null;
     d.alarmFired = false;
     if (d.writes.issued > d.writes.confirmed) d.lost.push([d.writes.confirmed + 1, d.writes.issued]);
     d.writes.confirmed = d.writes.issued;
@@ -2106,6 +2107,8 @@ export class CloudflarePlatform implements PlatformAdapter {
       // workerd stops listing it after the handler's first turn, even if the handler goes on.
       if (s.unanswered === true) s.unlisted = true;
       d.losing = null;
+      // Nor does the app's close() of a lost one count after that turn.
+      if (ev.kind === "ws-close" && ev.code === 1006) ws.lost();
       return;
     }
     await this.wake(t, d);
