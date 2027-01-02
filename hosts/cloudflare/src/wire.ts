@@ -10,7 +10,7 @@
 import { harmlessRejections, isHarmlessRejection } from "@tear/host/builtins";
 import { SystemFailure, handshakeHeaders, headerMapOf, headerOf, protocolsOf, raw, webHeaders } from "@tear/host/system";
 import type { Body, Message, WireMessage } from "@tear/host/system";
-import { PlatformResponse, type TearWebSocket, webSocketOf } from "./websocket.ts";
+import { PlatformResponse, type SocketEnd, webSocketOf } from "./websocket.ts";
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const encoder = new TextEncoder();
@@ -147,7 +147,7 @@ export interface WireOptions {
    */
   readonly upgrade?: (conn: string, to: string, res: Response) => boolean;
   /** An outbound `ws-open` was accepted: the WebSocket end the caller's response carries. */
-  readonly accepted?: (conn: string, to: string, protocol: string | null) => TearWebSocket;
+  readonly accepted?: (conn: string, to: string, protocol: string | null) => SocketEnd;
   /** The node's closed wire this one replaces: its numbers go on, and its connections stay closed. */
   readonly replaces?: Wire;
 }
@@ -162,7 +162,7 @@ export class Wire {
    * Outbound WebSockets the peer accepted: the end the caller holds, by connection. One stays until
    * both sides closed it, or it's reset; `closedBy` is who did first.
    */
-  readonly sockets = new Map<string, { to: string; end: TearWebSocket; closedBy?: "app" | "peer" }>();
+  readonly sockets = new Map<string, { to: string; end: SocketEnd; closedBy?: "app" | "peer" }>();
   /** Inbound connections not closed yet (awaiting a response, or streaming one), and who opened them. */
   private readonly inbound = new Map<string, Inbound>();
   /** Local work in flight (reading a body): the node isn't quiet until it settles. */
@@ -465,7 +465,7 @@ export class Wire {
       const end = this.opts.accepted?.(msg.conn, out.to, msg.protocol);
       if (end === undefined) throw new SystemFailure("protocol", `${this.node} got a ws-accept on ${msg.conn} but takes no WebSockets`);
       this.sockets.set(msg.conn, { to: out.to, end });
-      out.resolve(new PlatformResponse(null, { status: 101, headers: msg.protocol === null ? {} : { "sec-websocket-protocol": msg.protocol }, webSocket: end }));
+      out.resolve(new PlatformResponse(null, { status: 101, headers: msg.protocol === null ? {} : { "sec-websocket-protocol": msg.protocol }, webSocket: end.app }));
       return;
     }
     if (msg.kind === "response") {
@@ -571,7 +571,7 @@ export class Wire {
   }
 
   /** Hands an outbound WebSocket over to the platform (a Worker proxying it): the wire no longer reads it. */
-  release(conn: string): { to: string; end: TearWebSocket } | null {
+  release(conn: string): { to: string; end: SocketEnd } | null {
     const sock = this.sockets.get(conn);
     if (sock === undefined || sock.closedBy !== undefined) return null;
     this.sockets.delete(conn);

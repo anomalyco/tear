@@ -77,6 +77,9 @@ export class WebSocketRequestResponsePair {
   }
 }
 
+/** The native methods, whatever the app's socket says. */
+const native = EventTarget.prototype;
+
 /** A listener as `addEventListener` takes it (there is no DOM lib here, so the pair is spelled out). */
 type SocketListener = EventListener | EventListenerObject;
 
@@ -97,18 +100,16 @@ function defineConstants(target: object, constants: Record<string, number>): voi
 }
 
 /**
- * The sockets whose connection ended without a close by the app or the platform: `send()` and
- * `close()` do nothing on them. Kept here, where nothing the app puts on a socket can replace it.
+ * One end of a WebSocket as the platform holds it. The app gets `app`, which keeps this in a private
+ * field, so a property the app puts on its socket is only its own, whatever the name.
  */
-const gone = new WeakSet<TearWebSocket>();
-
-/** One end of a WebSocket. */
-export class TearWebSocket extends EventTarget {
+export class SocketEnd {
+  readonly app = new TearWebSocket(this);
   readyState = READY_CONNECTING;
   url: string | null = null;
   protocol: string | null = null;
   /** The other end of its `WebSocketPair`, if it came from one. */
-  partner: TearWebSocket | null = null;
+  partner: SocketEnd | null = null;
   /** Set by `ctx.acceptWebSocket`: the tags, and that the platform owns it (hibernation). */
   hibernatable: { readonly tags: readonly string[]; readonly owner: unknown } | null = null;
   /** The connection the platform bound it to. */
@@ -123,9 +124,9 @@ export class TearWebSocket extends EventTarget {
   readonly throwStops = defaults.throwStops;
   /** The peer closed it and the platform left the answer to the app, which can still send and close. Also a hibernatable one that's lost. */
   private unanswered = false;
+  /** Its connection ended without a close by the app or the platform: `send()` and `close()` do nothing. */
+  private gone = false;
   private localAttachment: unknown = null;
-  /** Tags assigned by a host before hibernation takes over (`Object.assign` in the agents SDK). */
-  private assignedTags: string[] = [];
   /** For the end a Worker holds: `accept()` was called, so incoming frames go to its listeners. */
   accepted = false;
   /**
@@ -136,11 +137,6 @@ export class TearWebSocket extends EventTarget {
   private readonly registered = new Map<SocketListener, RegisteredListener[]>();
   /** The values of `onopen`, `onmessage`, `onclose` and `onerror`, by event type; none is `null`. */
   private readonly handlers = new Map<string, object>();
-  // Types only: the accessors are on the prototype (the static block below), and a field would hide them.
-  declare onopen: ((event: Event) => unknown) | null;
-  declare onmessage: ((event: MessageEvent) => unknown) | null;
-  declare onclose: ((event: Event & { code: number; reason: string; wasClean: boolean }) => unknown) | null;
-  declare onerror: ((event: ErrorEvent) => unknown) | null;
   /**
    * The one listener behind those properties: it's registered like any other, so a handler keeps its
    * place among the listeners when it's replaced, and what it throws goes where theirs does.
@@ -158,39 +154,9 @@ export class TearWebSocket extends EventTarget {
    */
   reportListenerError: ((err: unknown) => void) | null = null;
 
-  static readonly CONNECTING = READY_CONNECTING;
-  static readonly OPEN = READY_OPEN;
-  static readonly CLOSING = READY_CLOSING;
-  static readonly CLOSED = READY_CLOSED;
-
   readonly role: "pair" | "proxy" | "hibernated";
 
-  static {
-    const { CONNECTING, OPEN, CLOSING, CLOSED } = this;
-    defineConstants(this.prototype, { CONNECTING, OPEN, CLOSING, CLOSED, ...READY_STATES });
-    for (const type of ["open", "message", "close", "error"]) {
-      Object.defineProperty(this.prototype, `on${type}`, {
-        configurable: true,
-        enumerable: true,
-        get(this: TearWebSocket): object | null {
-          return this.handlers.get(type) ?? null;
-        },
-        // As workerd's: an object that isn't a function is kept but never called, and a primitive is `null`.
-        set(this: TearWebSocket, value: unknown) {
-          if (typeof value === "function" || (typeof value === "object" && value !== null)) {
-            this.handlers.set(type, value);
-            this.addEventListener(type, this.runHandler);
-          } else {
-            this.handlers.delete(type);
-            this.removeEventListener(type, this.runHandler);
-          }
-        },
-      });
-    }
-  }
-
   constructor(role: "pair" | "proxy" | "hibernated") {
-    super();
     this.role = role;
   }
 
@@ -203,18 +169,19 @@ export class TearWebSocket extends EventTarget {
     if (type === "arraybuffer" || type === "blob") this.binary = type;
   }
 
-  get tags(): string[] {
-    // A live socket carries tags as an ordinary property, like workerd: keep the array identity.
-    return this.hibernatable !== null ? [...this.hibernatable.tags] : this.assignedTags;
+  handler(type: string): object | null {
+    return this.handlers.get(type) ?? null;
   }
 
-  /**
-   * A host may enrich the server end with connection fields before it accepts it (`WebSockets` in
-   * the agents SDK does `Object.assign(server, { tags })`). The native socket takes an own property;
-   * this one must stay assignable through the hibernation-aware getter above.
-   */
-  set tags(tags: string[]) {
-    this.assignedTags = tags;
+  /** As workerd's: an object that isn't a function is kept but never called, and a primitive is `null`. */
+  setHandler(type: string, value: unknown): void {
+    if (typeof value === "function" || (typeof value === "object" && value !== null)) {
+      this.handlers.set(type, value);
+      this.addEventListener(type, this.runHandler);
+    } else {
+      this.handlers.delete(type);
+      this.removeEventListener(type, this.runHandler);
+    }
   }
 
   /**
@@ -227,7 +194,7 @@ export class TearWebSocket extends EventTarget {
    * says: an earlier abort listener that dispatches or stops the abort event sees native timing,
    * since no removal is replayed on this side.
    */
-  override addEventListener(type: string, listener: SocketListener | null, options?: boolean | AddEventListenerOptions): void {
+  addEventListener(type: string, listener: SocketListener | null, options?: boolean | AddEventListenerOptions): void {
     if (listener === null) return;
     const capture = typeof options === "boolean" ? options : options?.capture === true;
     const optionsObject = typeof options === "object" ? options : undefined;
@@ -243,7 +210,7 @@ export class TearWebSocket extends EventTarget {
       const old = entries[found]!;
       if (old.live && old.signal?.aborted !== true) return;
       this.drop(old);
-      super.removeEventListener(old.type, old.wrapped, old.capture);
+      native.removeEventListener.call(this.app, old.type, old.wrapped, old.capture);
     }
     let entry: RegisteredListener | null = null;
     const wrapped: EventListener = (ev) => {
@@ -255,7 +222,7 @@ export class TearWebSocket extends EventTarget {
       // the name of the event that invoked the listener.
       const rejected = this.listenerRejecter();
       try {
-        const result: unknown = typeof listener === "function" ? listener.call(this, ev) : listener.handleEvent(ev);
+        const result: unknown = typeof listener === "function" ? listener.call(this.app, ev) : listener.handleEvent(ev);
         if (result !== null && (typeof result === "object" || typeof result === "function") && typeof (result as PromiseLike<unknown>).then === "function") {
           // An async listener: its rejection is Bun's uncaught one unless it goes where a throw does.
           void Promise.resolve(result).then(undefined, rejected);
@@ -282,17 +249,17 @@ export class TearWebSocket extends EventTarget {
         if (entry !== null) this.drop(entry);
       }, { once: true });
     }
-    super.addEventListener(type, wrapped, optionsObject === undefined ? capture : optionsObject);
+    native.addEventListener.call(this.app, type, wrapped, optionsObject === undefined ? capture : optionsObject);
   }
 
-  override removeEventListener(type: string, listener: SocketListener | null, options?: boolean | Bun.EventListenerOptions): void {
+  removeEventListener(type: string, listener: SocketListener | null, options?: boolean | Bun.EventListenerOptions): void {
     if (listener === null) return;
     const capture = typeof options === "boolean" ? options : options?.capture === true;
     const entries = this.registered.get(listener);
     const entry = entries?.find((e) => e.type === type && e.capture === capture);
     if (entry === undefined) return;
     this.drop(entry);
-    super.removeEventListener(type, entry.wrapped, capture);
+    native.removeEventListener.call(this.app, type, entry.wrapped, capture);
   }
 
   /**
@@ -310,12 +277,12 @@ export class TearWebSocket extends EventTarget {
   }
 
   /** The app's own dispatch: what a listener throws is thrown here (`throwStops`), or only reported. */
-  override dispatchEvent(ev: Event): boolean {
+  dispatchEvent(ev: Event): boolean {
     const outer = this.listenerErrors;
     const threw: unknown[] = [];
     this.listenerErrors = this.throwStops ? threw : null;
     try {
-      const result = super.dispatchEvent(ev);
+      const result = native.dispatchEvent.call(this.app, ev);
       if (threw.length > 0) throw threw[0];
       return result;
     } finally {
@@ -404,7 +371,7 @@ export class TearWebSocket extends EventTarget {
   }
 
   send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
-    if (gone.has(this)) return;
+    if (this.gone) return;
     if (this.done) throw new TypeError("Can't call WebSocket send() after close().");
     if (data instanceof Blob) {
       const waiting = { reading: data };
@@ -422,7 +389,7 @@ export class TearWebSocket extends EventTarget {
   close(code?: number, reason?: string): void {
     if (code !== undefined) validateCloseCode(code);
     else if (reason !== undefined) throw new DOMException("If you specify a WebSocket close reason, you must also specify a code.", "InvalidAccessError");
-    if (this.done || gone.has(this)) return;
+    if (this.done || this.gone) return;
     this.readyState = this.unanswered ? READY_CLOSED : READY_CLOSING;
     this.pending.push({ close: [code ?? NO_CLOSE_CODE, reason ?? ""] });
     this.flush();
@@ -440,22 +407,21 @@ export class TearWebSocket extends EventTarget {
   }
 
   /**
-   * The peer closed `ws`, a hibernatable one, or its connection was lost. It can't survive an eviction
+   * The peer closed it, a hibernatable one, or its connection was lost. It can't survive an eviction
    * now, so the platform forgets it and it keeps its attachment itself. `unanswered`: the app can still send, and close it.
-   * Static, and it reads the attachment itself: PartyServer puts its own attachment methods on the socket.
    */
-  static closedByPeer(ws: TearWebSocket, unanswered: boolean): void {
-    ws.localAttachment = ws.sink?.attachment?.get() ?? null;
-    if (ws.sink !== null) ws.sink = { send: ws.sink.send, close: ws.sink.close };
-    ws.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
-    ws.unanswered = unanswered;
+  closedByPeer(unanswered: boolean): void {
+    this.localAttachment = this.sink?.attachment?.get() ?? null;
+    if (this.sink !== null) this.sink = { send: this.sink.send, close: this.sink.close };
+    this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
+    this.unanswered = unanswered;
   }
 
   /** An incoming frame: its `message` listeners run, each behind a wrapper that can keep a throw. */
   receive(body: Body): void {
     const data = frameData(body);
     const ev = new MessageEvent("message", { data: typeof data !== "string" && this.binary === "blob" ? new Blob([data]) : data });
-    super.dispatchEvent(ev);
+    native.dispatchEvent.call(this.app, ev);
   }
 
   /**
@@ -466,21 +432,126 @@ export class TearWebSocket extends EventTarget {
    */
   closed(code: number, reason: string, wasClean: boolean, unanswered = false, stub = false): void {
     const lost = code === 1006;
-    if (lost && stub && !this.done) gone.add(this);
+    if (lost && stub && !this.done) this.gone = true;
     if (!lost) this.readyState = unanswered ? READY_CLOSING : READY_CLOSED;
     this.unanswered = unanswered;
     const ev = new Event("close") as Event & { code: number; reason: string; wasClean: boolean };
     Object.assign(ev, { code, reason, wasClean });
-    super.dispatchEvent(ev);
-    if (lost && !this.done) gone.add(this);
-    if (lost) this.readyState = gone.has(this) ? READY_CLOSING : READY_CLOSED;
+    native.dispatchEvent.call(this.app, ev);
+    if (lost && !this.done) this.gone = true;
+    if (lost) this.readyState = this.gone ? READY_CLOSING : READY_CLOSED;
   }
 
   /** A listener threw `err`, which ends the connection: `error` listeners run, as workerd's. */
   errored(err: unknown): void {
-    if (!this.done) gone.add(this);
+    if (!this.done) this.gone = true;
     this.readyState = READY_CLOSED;
-    super.dispatchEvent(new ErrorEvent("error", { message: `Uncaught ${String(err)}`, error: err }));
+    native.dispatchEvent.call(this.app, new ErrorEvent("error", { message: `Uncaught ${String(err)}`, error: err }));
+  }
+}
+
+/** The WebSocket an app has. */
+export class TearWebSocket extends EventTarget {
+  static readonly CONNECTING = READY_CONNECTING;
+  static readonly OPEN = READY_OPEN;
+  static readonly CLOSING = READY_CLOSING;
+  static readonly CLOSED = READY_CLOSED;
+
+  // Types only: the accessors are on the prototype (the static block below), and a field would hide them.
+  declare onopen: ((event: Event) => unknown) | null;
+  declare onmessage: ((event: MessageEvent) => unknown) | null;
+  declare onclose: ((event: Event & { code: number; reason: string; wasClean: boolean }) => unknown) | null;
+  declare onerror: ((event: ErrorEvent) => unknown) | null;
+
+  readonly #end: SocketEnd;
+
+  static {
+    const { CONNECTING, OPEN, CLOSING, CLOSED } = this;
+    defineConstants(this.prototype, { CONNECTING, OPEN, CLOSING, CLOSED, ...READY_STATES });
+    for (const name of ["readyState", "url", "protocol"]) Object.defineProperty(this.prototype, name, { enumerable: true });
+    for (const type of ["open", "message", "close", "error"]) {
+      Object.defineProperty(this.prototype, `on${type}`, {
+        configurable: true,
+        enumerable: true,
+        get(this: TearWebSocket): object | null {
+          return this.#end.handler(type);
+        },
+        set(this: TearWebSocket, value: unknown) {
+          this.#end.setHandler(type, value);
+        },
+      });
+    }
+  }
+
+  constructor(end: SocketEnd) {
+    super();
+    this.#end = end;
+  }
+
+  /** The platform's side of `ws`, or `null` if it isn't a socket (nor is a `Proxy` of one, as on workerd). */
+  static end(ws: unknown): SocketEnd | null {
+    return typeof ws === "object" && ws !== null && #end in ws ? ws.#end : null;
+  }
+
+  get readyState(): number {
+    return this.#end.readyState;
+  }
+
+  get url(): string | null {
+    return this.#end.url;
+  }
+
+  get protocol(): string | null {
+    return this.#end.protocol;
+  }
+
+  get binaryType(): BinaryType {
+    return this.#end.binaryType;
+  }
+
+  set binaryType(type: BinaryType) {
+    this.#end.binaryType = type;
+  }
+
+  get tags(): string[] {
+    return [...(this.#end.hibernatable?.tags ?? [])];
+  }
+
+  /** workerd's socket has no `tags`, so one the app assigns is its own (`Object.assign(server, { tags })` in the agents SDK). */
+  set tags(value: string[]) {
+    Object.defineProperty(this, "tags", { value, writable: true, enumerable: true, configurable: true });
+  }
+
+  override addEventListener(...args: Parameters<SocketEnd["addEventListener"]>): void {
+    this.#end.addEventListener(...args);
+  }
+
+  override removeEventListener(...args: Parameters<SocketEnd["removeEventListener"]>): void {
+    this.#end.removeEventListener(...args);
+  }
+
+  override dispatchEvent(ev: Event): boolean {
+    return this.#end.dispatchEvent(ev);
+  }
+
+  accept(options?: { allowHalfOpen?: boolean } | null): void {
+    this.#end.accept(options);
+  }
+
+  send(data: string | ArrayBuffer | ArrayBufferView | Blob): void {
+    this.#end.send(data);
+  }
+
+  close(code?: number, reason?: string): void {
+    this.#end.close(code, reason);
+  }
+
+  serializeAttachment(value: unknown): void {
+    this.#end.serializeAttachment(value);
+  }
+
+  deserializeAttachment(): unknown {
+    return this.#end.deserializeAttachment();
   }
 }
 
@@ -489,12 +560,12 @@ export class WebSocketPair {
   readonly 0: TearWebSocket;
   readonly 1: TearWebSocket;
   constructor() {
-    const client = new TearWebSocket("pair");
-    const server = new TearWebSocket("pair");
+    const client = new SocketEnd("pair");
+    const server = new SocketEnd("pair");
     client.partner = server;
     server.partner = client;
-    this[0] = client;
-    this[1] = server;
+    this[0] = client.app;
+    this[1] = server.app;
   }
   *[Symbol.iterator](): IterableIterator<TearWebSocket> {
     yield this[0];
@@ -517,9 +588,8 @@ export class PlatformResponse extends BaseResponse {
 }
 
 /** The WebSocket a response carries (`webSocket` in its init), if any. */
-export function webSocketOf(res: Response): TearWebSocket | null {
-  const ws = (res as { webSocket?: unknown }).webSocket;
-  return ws instanceof TearWebSocket ? ws : null;
+export function webSocketOf(res: Response): SocketEnd | null {
+  return TearWebSocket.end((res as { webSocket?: unknown }).webSocket);
 }
 
 /** Deterministic in-memory Cloudflare Cache API (`caches.default` / `caches.open(name)`, T72). */

@@ -97,7 +97,7 @@ import {
   makeState,
 } from "./state.ts";
 import { DoStore, StorageFile, storageDir, storagePath } from "./storage.ts";
-import { TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
+import { SocketEnd, TearWebSocket, WebSocketRequestResponsePair, frameData, installPlatformGlobals, uninstallPlatformGlobals, webSocketOf } from "./websocket.ts";
 import { Wire, bytesOf, errorMessage } from "./wire.ts";
 import { type WranglerConfig, compatible, duplicateBindingName, loadWrangler } from "./wrangler.ts";
 
@@ -281,7 +281,7 @@ interface SocketOwner {
   /** Its WebSockets, by connection. An object's hibernatable ones outlive the instance. */
   readonly sockets: Map<string, SocketState>;
   /** The socket objects the running code holds, by connection. */
-  wrappers: Map<string, TearWebSocket>;
+  wrappers: Map<string, SocketEnd>;
 }
 
 interface DoNode extends SocketOwner {
@@ -1268,7 +1268,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       send: (m) => this.sendFrom(t, node, m),
       upgrade: (conn, to, res) => (node === this.workerNode ? this.proxyUpgrade(t, conn, to, res) : this.acceptUpgrade(t, d()!, conn, to, res)),
       accepted: (conn, _to, protocol) => {
-        const end = new TearWebSocket("proxy");
+        const end = new SocketEnd("proxy");
         end.protocol = protocol;
         end.bind(conn, {
           send: (body) => (node === this.workerNode ? t.worker : d()!.wire).sendFrame(conn, body),
@@ -1627,8 +1627,9 @@ export class CloudflarePlatform implements PlatformAdapter {
       fail: (err) => {
         d.failed ??= { err };
       },
-      acceptWebSocket: (ws, tags) => {
-        if (!(ws instanceof TearWebSocket) || ws.role !== "pair") throw new TypeError("acceptWebSocket() takes the server end of a WebSocketPair");
+      acceptWebSocket: (socket, tags) => {
+        const ws = TearWebSocket.end(socket);
+        if (ws?.role !== "pair") throw new TypeError("acceptWebSocket() takes the server end of a WebSocketPair");
         // An end accepted with ws.accept() (or before) can't also be accepted for hibernation.
         if (ws.hibernatable !== null || ws.accepted || ws.bound) throw new TypeError("this WebSocket was already accepted");
         if (tags.length > 10) throw new Error("A WebSocket can have at most 10 tags.");
@@ -1637,9 +1638,10 @@ export class CloudflarePlatform implements PlatformAdapter {
       getWebSockets: (tag) =>
         [...d.sockets.values(), ...(d.losing === null ? [] : [d.losing])]
           .filter((s) => s.live !== true && (s.closing !== true || s === d.losing) && s.unlisted !== true && (tag === undefined || s.tags.includes(tag)))
-          .map((s) => this.socketFor(t, d, s)),
-      getTags: (ws) => {
-        if (!(ws instanceof TearWebSocket)) throw new TypeError("getTags() takes a WebSocket");
+          .map((s) => this.socketFor(t, d, s).app),
+      getTags: (socket) => {
+        const ws = TearWebSocket.end(socket);
+        if (ws === null) throw new TypeError("getTags() takes a WebSocket");
         if (ws.hibernatable !== null) return [...ws.hibernatable.tags];
         const s = ws.conn === null ? undefined : d.sockets.get(ws.conn);
         if (s === undefined) throw new TypeError("getTags() takes a WebSocket this object accepted");
@@ -1691,10 +1693,10 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   /** The socket object the object's current instance holds for `s` (made once per instance). */
-  private socketFor(t: Trial, d: DoNode, s: SocketState): TearWebSocket {
+  private socketFor(t: Trial, d: DoNode, s: SocketState): SocketEnd {
     const have = d.wrappers.get(s.conn);
     if (have !== undefined) return have;
-    const ws = new TearWebSocket("hibernated");
+    const ws = new SocketEnd("hibernated");
     ws.hibernatable = { tags: [...s.tags], owner: d };
     ws.url = s.url;
     ws.protocol = s.protocol;
@@ -1703,7 +1705,7 @@ export class CloudflarePlatform implements PlatformAdapter {
     return ws;
   }
 
-  private bindSocket(t: Trial, d: DoNode, ws: TearWebSocket, s: SocketState): void {
+  private bindSocket(t: Trial, d: DoNode, ws: SocketEnd, s: SocketState): void {
     ws.bind(s.conn, {
       send: (body) => {
         if (d.sockets.has(s.conn)) this.doSend(t, d, { conn: s.conn, from: d.name, to: s.peer, kind: "ws-message", body });
@@ -1756,7 +1758,7 @@ export class CloudflarePlatform implements PlatformAdapter {
    * Accepts a live socket and binds it to its connection: `o`'s running code holds it, so there is
    * no attachment store, and it never hibernates or persists.
    */
-  private acceptLive(t: Trial, o: SocketOwner, conn: string, peer: string, ws: TearWebSocket): void {
+  private acceptLive(t: Trial, o: SocketOwner, conn: string, peer: string, ws: SocketEnd): void {
     const s: SocketState = { conn, peer, tags: [], url: ws.url, protocol: ws.protocol, live: true };
     o.sockets.set(conn, s);
     o.wrappers.set(conn, ws);
@@ -1849,7 +1851,7 @@ export class CloudflarePlatform implements PlatformAdapter {
   }
 
   /** A live socket's listener threw `err`: its connection ends without a close, and it gets an `error` event. */
-  private async endThrown(t: Trial, o: SocketOwner, s: SocketState, ws: TearWebSocket, err: unknown): Promise<void> {
+  private async endThrown(t: Trial, o: SocketOwner, s: SocketState, ws: SocketEnd, err: unknown): Promise<void> {
     o.sockets.delete(s.conn);
     o.wrappers.delete(s.conn);
     (t.dos.get(o.name)?.wire ?? t.worker).markClosed(s.conn);
@@ -1924,7 +1926,7 @@ export class CloudflarePlatform implements PlatformAdapter {
    * here too. The socket keeps this reporter after the call, so an async listener that rejects
    * later is still this event's failure. Returns what they threw.
    */
-  private async liveCall(t: Trial, o: SocketOwner, name: string, ws: TearWebSocket, run: () => void): Promise<unknown[]> {
+  private async liveCall(t: Trial, o: SocketOwner, name: string, ws: SocketEnd, run: () => void): Promise<unknown[]> {
     const failed = (err: unknown) => t.events.push({ node: o.name, name: `${name}.failed`, tNs: t.clock.nowNs(), data: String(err) });
     const ran = await this.invoke<void>(() =>
       t.runtime.run(
@@ -2065,7 +2067,7 @@ export class CloudflarePlatform implements PlatformAdapter {
         // until it calls ws.close(), or until the object is evicted or reset.
         const peerFirst = s.closing !== true && ev.wasClean;
         // The app sees a lost connection as it does such a close, but nothing it sends leaves any more.
-        TearWebSocket.closedByPeer(ws, s.closing !== true);
+        ws.closedByPeer(s.closing !== true);
         d.store.removeSocket(s.conn);
         if (peerFirst) {
           s.unanswered = true;
@@ -2080,11 +2082,11 @@ export class CloudflarePlatform implements PlatformAdapter {
         (inst) =>
           ev.kind === "ws-message"
             ? inst.kind === "effect"
-              ? inst.wiring.webSocketMessage?.(ws, ev.data)
-              : inst.object.webSocketMessage?.(ws, ev.data)
+              ? inst.wiring.webSocketMessage?.(ws.app, ev.data)
+              : inst.object.webSocketMessage?.(ws.app, ev.data)
             : inst.kind === "effect"
-              ? inst.wiring.webSocketClose?.(ws, ev.code, ev.reason, ev.wasClean)
-              : inst.object.webSocketClose?.(ws, ev.code, ev.reason, ev.wasClean),
+              ? inst.wiring.webSocketClose?.(ws.app, ev.code, ev.reason, ev.wasClean)
+              : inst.object.webSocketClose?.(ws.app, ev.code, ev.reason, ev.wasClean),
         after,
         ev.kind === "ws-message" ? ws : undefined,
       );
@@ -2169,7 +2171,7 @@ export class CloudflarePlatform implements PlatformAdapter {
    * Runs one of the object's other handlers (WebSocket events); a throw is recorded, not fatal.
    * `after` runs once the handler is done, whether it returned or threw.
    */
-  private async call(t: Trial, d: DoNode, name: string, run: (inst: DoInstance) => unknown, after?: () => void, wsForError?: TearWebSocket): Promise<void> {
+  private async call(t: Trial, d: DoNode, name: string, run: (inst: DoInstance) => unknown, after?: () => void, wsForError?: SocketEnd): Promise<void> {
     const inst = d.instance!;
     const now = t.clock.nowNs();
     const ran = await this.invoke<unknown>(() =>
@@ -2187,7 +2189,7 @@ export class CloudflarePlatform implements PlatformAdapter {
           const hasErr = cur.kind === "effect" ? cur.wiring.webSocketError !== undefined : typeof cur.object.webSocketError === "function";
           if (hasErr) {
             const p = this.call(t, d, "webSocketError", (i) =>
-              i.kind === "effect" ? i.wiring.webSocketError?.(wsForError, err) : i.object.webSocketError?.(wsForError, err),
+              i.kind === "effect" ? i.wiring.webSocketError?.(wsForError.app, err) : i.object.webSocketError?.(wsForError.app, err),
             );
             d.pendingCalls.add(p);
             void p.finally(() => d.pendingCalls.delete(p));
@@ -2225,7 +2227,7 @@ export class CloudflarePlatform implements PlatformAdapter {
    * reset while they ran): the platform's answering close goes out, unless a listener sent one, then
    * the socket is gone.
    */
-  private answerClose(t: Trial, o: SocketOwner, s: SocketState, ws: TearWebSocket | null): void {
+  private answerClose(t: Trial, o: SocketOwner, s: SocketState, ws: SocketEnd | null): void {
     if (o.sockets.get(s.conn) !== s || s.answering === undefined) return;
     if (s.closing !== true) {
       s.closing = true;

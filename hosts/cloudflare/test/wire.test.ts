@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { SystemFailure, type Message, type WireMessage } from "@tear/host/system";
 import { Wire, bodyOf, bytesOf } from "../src/index.ts";
-import { TearWebSocket } from "../src/websocket.ts";
+import { SocketEnd } from "../src/websocket.ts";
 
 test("an outbound WebSocket's close is sent and heard once, and a lost connection isn't answered", () => {
   const closed = { kind: "ws-close", code: 4001, reason: "bye" } as const;
@@ -14,7 +14,7 @@ test("an outbound WebSocket's close is sent and heard once, and a lost connectio
     [true, [{ kind: "reset", reason: "gone" }], ["1006 false 2"], ["ws-close"]],
   ] as const) {
     const sent: Message[] = [];
-    const end = new TearWebSocket("proxy");
+    const end = new SocketEnd("proxy");
     const wire = new Wire({ node: "n", urls: {}, send: (m) => sent.push(m), accepted: () => end });
     void wire.request("peer", "http://peer/", { headers: { Upgrade: "websocket" } });
     const from = { conn: sent.pop()!.conn, from: "peer", to: "n", seq: 1n };
@@ -132,7 +132,7 @@ describe("B2: the wire's crossing messages and AbortSignal", () => {
       node: "n",
       urls: URLS,
       send: (m) => sent.push(m),
-      accepted: () => new TearWebSocket("pair"),
+      accepted: () => new SocketEnd("pair"),
     });
     const opening = wire.fetch("http://payments.tear.test/ws", { headers: { upgrade: "websocket" } });
     expect(sent).toEqual([
