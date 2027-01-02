@@ -43,7 +43,7 @@ fn c_find_target_cmdline(raw: &str) -> Option<String> {
     let found = ptr as usize;
     let byte_len = wide.len() * std::mem::size_of::<u16>();
     assert!(
-        found >= start && found < start + byte_len && (found - start) % 2 == 0,
+        found >= start && found < start + byte_len && (found - start).is_multiple_of(2),
         "C parser returned out-of-bounds or misaligned pointer for {raw:?}"
     );
     let offset = (found - start) / 2;
@@ -586,6 +586,42 @@ fn c_parser_handles_ucrt_edge_cases_and_invalid_prefixes() {
     assert_eq!(
         c_find_target_cmdline(r#"tear_launch.exe --shm "unclosed -- node -v"#),
         None
+    );
+}
+
+#[test]
+fn c_parser_rejects_overlong_unknown_option_token_truncation() {
+    // Unknown option token longer than tok[32]'s 31-code-unit capacity hits the `truncated` path
+    // and must return NULL without matching any shorter known flag prefix.
+    let overlong_flag = format!("--{}", "x".repeat(40));
+    assert!(overlong_flag.encode_utf16().count() > 31);
+    let raw = format!("tear_launch.exe {overlong_flag} -- node -v");
+    assert_eq!(c_find_target_cmdline(&raw), None);
+
+    // Also cover a >31-code-unit token starting with a valid flag name (`--no-aslr...`)
+    // and one with backslashes/quotes that exceed the 31-code-unit buffer.
+    let overlong_prefix = format!("--no-aslr-{}", "y".repeat(32));
+    let raw_prefix = format!("tear_launch.exe {overlong_prefix} -- node -v");
+    assert_eq!(c_find_target_cmdline(&raw_prefix), None);
+
+    let overlong_quoted = format!("\"\\\\{}\"", "z".repeat(40));
+    let raw_quoted = format!("tear_launch.exe {overlong_quoted} -- node -v");
+    assert_eq!(c_find_target_cmdline(&raw_quoted), None);
+}
+
+#[test]
+fn c_parser_preserves_non_bmp_surrogate_pairs_in_options_and_target() {
+    // U+1F680 (🚀) encodes as a UTF-16 surrogate pair (0xD83D 0xDE80).
+    let raw = r#""D:\🚀 -- dir\tear_launch.exe" --dll "C:\🚀\tear -- det\tear_det.dll" --shm "D:\🚀\foo -- bar\test.shm" -- node.exe -e "console.log('🚀 -- ok')" -- "a 🚀 b""#;
+    let expected_target = r#"node.exe -e "console.log('🚀 -- ok')" -- "a 🚀 b""#;
+
+    let found = c_find_target_cmdline(raw);
+    assert_eq!(found.as_deref(), Some(expected_target));
+
+    let parsed = win_parse_argv(found.as_deref().unwrap());
+    assert_eq!(
+        parsed,
+        vec!["node.exe", "-e", "console.log('🚀 -- ok')", "--", "a 🚀 b",]
     );
 }
 
