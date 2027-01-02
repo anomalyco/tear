@@ -6,6 +6,7 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { js } from "../../src/js/index.ts";
 import { builtins } from "../../src/builtins/index.ts";
@@ -108,7 +109,7 @@ describe("js(): traffic between turns in a host process started with the preload
   test.skipIf(process.platform === "win32")("a leaked callback's fetch, node:net, node:tls and node:dns fail the next request", async () => {
     const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
     const { rawNet } = await import("../../src/js/index.ts");
-    const fifo = "/tmp/opencode/tear-out-of-turn.fifo";
+    const fifo = join(tmpdir(), "tear-out-of-turn.fifo");
     fs.rmSync(fifo, { force: true });
     rawNet.spawnSync!(["mkfifo", fifo]);
     const writer = fs.openSync(fifo, fs.constants.O_RDWR);

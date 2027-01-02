@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   ChoiceAtom,
   FailureFile,
@@ -298,7 +300,7 @@ describe("a generator that throws", () => {
     const token = encodeToken(3n, new PlainTape([new ChoiceAtom(501n, 1001n, 0n)]));
     expect(caught(() => property(broken, fails).check({ env: { ...ENV, PBT_REPLAY: token } }))).toBe(bad);
 
-    const failureDir = mkdtempSync("/tmp/opencode/tear-pbt-generator-throws-");
+    const failureDir = mkdtempSync(join(tmpdir(), "tear-pbt-generator-throws-"));
     try {
       const origin = { property: "default", operator: "assertion", verdict: "assertionFailed" } as const;
       const recordedAt = "2026-01-01T00:00:00.000Z";

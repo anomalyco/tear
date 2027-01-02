@@ -1,4 +1,6 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { TokenDecodeError, decodeToken, encodeToken, reencodeToken } from "../src/core/token.ts";
 import { ChoiceAtom, SpanKind } from "../src/engine/atom.ts";
@@ -91,7 +93,7 @@ describe("FailureDatabase & sanitizeTestId", () => {
   });
 
   test("reads and writes the failure file the core decides on", () => {
-    const tmpDir = mkdtempSync("/tmp/opencode/tear-pbt-db-test-");
+    const tmpDir = mkdtempSync(join(tmpdir(), "tear-pbt-db-test-"));
     try {
       const file = new FailureFile("math-suite", tmpDir);
       expect(file.load()).toEqual([]);
@@ -115,7 +117,7 @@ describe("FailureDatabase & sanitizeTestId", () => {
   });
 
   test("keeps the simplest witness per origin and prunes it once fixed", () => {
-    const tmpDir = mkdtempSync("/tmp/opencode/tear-pbt-db-test-");
+    const tmpDir = mkdtempSync(join(tmpdir(), "tear-pbt-db-test-"));
     try {
       const file = new FailureFile("db-lifecycle", tmpDir);
       const run = (bound: number, seed: bigint): unknown =>

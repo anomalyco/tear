@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, spyOn, test } from "bun:test";
 import { encodeToken } from "../src/core/token.ts";
@@ -64,7 +65,7 @@ function checkSharedFileOrder(): void {
     recordedAt: gen.constant(""),
   });
   property(gen.array(sharedEntry, { minLength: 1, maxLength: 6 }), (entries) => {
-    const dir = mkdtempSync("/tmp/opencode/tear-pbt-shared-order-");
+    const dir = mkdtempSync(join(tmpdir(), "tear-pbt-shared-order-"));
     try {
       const file = new FailureFile("shared-order", dir);
       expect(file.save(entries)).toBe(file.path!);
@@ -82,7 +83,7 @@ function checkSharedFileOrder(): void {
 
 describe("FailureFile degrades like the Rust and Swift stores", () => {
   test("load skips lines that aren't whole entries", () => {
-    const dir = mkdtempSync("/tmp/opencode/tear-pbt-db-resilience-");
+    const dir = mkdtempSync(join(tmpdir(), "tear-pbt-db-resilience-"));
     try {
       const file = new FailureFile("resilient", dir);
       const partial = { ...entry, recordedAt: undefined };
@@ -98,7 +99,7 @@ describe("FailureFile degrades like the Rust and Swift stores", () => {
   });
 
   test("load warns for a file it can't read, but not for a missing one", () => {
-    const dir = mkdtempSync("/tmp/opencode/tear-pbt-db-resilience-");
+    const dir = mkdtempSync(join(tmpdir(), "tear-pbt-db-resilience-"));
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
       expect(new FailureFile("absent", dir).load()).toEqual([]);
@@ -117,7 +118,7 @@ describe("FailureFile degrades like the Rust and Swift stores", () => {
   });
 
   test("save returns null and warns when the directory can't be written", () => {
-    const dir = mkdtempSync("/tmp/opencode/tear-pbt-db-resilience-");
+    const dir = mkdtempSync(join(tmpdir(), "tear-pbt-db-resilience-"));
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
       // A file where the directory should be: mkdir fails as on a read-only file system.
@@ -135,7 +136,7 @@ describe("FailureFile degrades like the Rust and Swift stores", () => {
   });
 
   test("an unwritable failure directory still reports the property failure", () => {
-    const dir = mkdtempSync("/tmp/opencode/tear-pbt-db-resilience-");
+    const dir = mkdtempSync(join(tmpdir(), "tear-pbt-db-resilience-"));
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const blocked = join(dir, "blocked");
@@ -161,7 +162,7 @@ describe("FailureFile degrades like the Rust and Swift stores", () => {
 
 describe("FailureFile removes and orders what it writes", () => {
   test("save([]) removes the file, and warns and returns null when it can't", () => {
-    const dir = mkdtempSync("/tmp/opencode/tear-pbt-db-resilience-");
+    const dir = mkdtempSync(join(tmpdir(), "tear-pbt-db-resilience-"));
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
       const file = new FailureFile("removed", dir);
@@ -185,7 +186,7 @@ describe("FailureFile removes and orders what it writes", () => {
   });
 
   test("save writes entries sorted by origin (§8.1.3)", () => {
-    const dir = mkdtempSync("/tmp/opencode/tear-pbt-db-resilience-");
+    const dir = mkdtempSync(join(tmpdir(), "tear-pbt-db-resilience-"));
     try {
       const file = new FailureFile("sorted", dir);
       const withOrigin = (
@@ -221,7 +222,7 @@ describe("FailureFile removes and orders what it writes", () => {
   });
 
   test("save orders non-ASCII test ids by UTF-8 bytes, not UTF-16 code units (§8.1.3)", () => {
-    const dir = mkdtempSync("/tmp/opencode/tear-pbt-db-unicode-");
+    const dir = mkdtempSync(join(tmpdir(), "tear-pbt-db-unicode-"));
     try {
       const file = new FailureFile("unicode-order", dir);
       const withId = (testId: string): FailureDbEntry => ({
@@ -265,7 +266,7 @@ describe("the saved failure order is a total order on origin", () => {
       recordedAt: gen.string({ maxLength: 8, charset: "ascii_printable" }),
     });
     property(gen.array(entryGen, { minLength: 0, maxLength: 8 }), (entries) => {
-      const dir = mkdtempSync("/tmp/opencode/tear-pbt-order-");
+      const dir = mkdtempSync(join(tmpdir(), "tear-pbt-order-"));
       try {
         const file = new FailureFile("order-property", dir);
         expect(file.save(entries)).toBe(file.path!);

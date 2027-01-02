@@ -1,4 +1,6 @@
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { describe, expect, test } from "bun:test";
 import {
@@ -287,7 +289,7 @@ describe("Public API, environment variables, async properties & failure DB lifec
   });
 
   test("persists failing witness to .tear-failures, replays first on rerun, and prunes once fixed", () => {
-    const tmpDir = mkdtempSync("/tmp/opencode/tear-pbt-e2e-");
+    const tmpDir = mkdtempSync(join(tmpdir(), "tear-pbt-e2e-"));
     try {
       let bugActive = true;
       const runSuite = () => {
