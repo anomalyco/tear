@@ -25,6 +25,8 @@ export {
   type InputGate,
   type SqlCursor,
   type SqlStorage,
+  type SyncKvListOptions,
+  type SyncKvStorage,
   gateOpen,
 } from "./state.ts";
 export {

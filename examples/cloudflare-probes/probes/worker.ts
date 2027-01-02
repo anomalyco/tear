@@ -374,6 +374,21 @@ export class Probe implements DurableObject {
             return { committed: false, ...errorOf(error) }
           }
         }
+        case "syncKv": {
+          // storage.kv sees a put not awaited, and its own writes are undone with a transactionSync.
+          const { kv } = storage
+          void storage.put("b", o.value)
+          const before = kv.get("b") ?? null
+          kv.put(o.key, [o.value])
+          try {
+            storage.transactionSync(() => {
+              kv.delete(o.key)
+              kv.put("d", "syncKv")
+              if (o.fail) throw new Error("planned failure")
+            })
+          } catch {}
+          return { before, entries: [...kv.list({ reverse: true })].filter(([k]) => !k.startsWith("_")) }
+        }
         case "setAlarm": {
           const now = Date.now()
           await storage.put("_alarmSetAt", now)

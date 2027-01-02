@@ -44,6 +44,7 @@ describe("Durable Object storage", () => {
     store = new DoStore(join(dir, "do.sqlite"));
     object = {
       store,
+      legacyStorage: false,
       gate: { storage: 0, blocks: 0, transactions: 0 },
       writes: { issued: 0, confirmed: 0 },
       kick: () => {},
