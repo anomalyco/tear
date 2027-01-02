@@ -28,6 +28,37 @@ function replyWith(out: Message[]): SystemReply {
   };
 }
 
+test("a message sent on a cut connection reaches nobody, even while a hold keeps the reset from its sender", () => {
+  const sw = new ReplaySwitch({
+    epochNs: 0n,
+    horizonNs: 1_000_000_000n,
+    hosts: [
+      { name: "c", nodes: ["c"] },
+      { name: "s", nodes: ["s"] },
+    ],
+    services: [],
+    links: { c: ["s"] },
+  });
+  /** Sends `m`, if any, and returns what arrives. */
+  const run = (m?: Message) => {
+    if (m !== undefined) sw.absorb(m.from, m.from, replyWith([m]));
+    const got: string[] = [];
+    for (let item = sw.ready()[0]; item !== undefined; item = sw.ready()[0]) {
+      const { node, msg } = sw.take(item);
+      got.push(`${node} ${msg?.kind}`);
+    }
+    return got;
+  };
+  run({ conn: "c/0", from: "c", to: "s", kind: "ws-open", url: "http://s.tear.test/", protocols: [] });
+  run({ conn: "c/0", from: "s", to: "c", kind: "ws-accept", protocol: null });
+  sw.hold("s", "c");
+  sw.cut("c", "s");
+  expect(run()).toEqual(["s reset"]);
+  expect(run({ conn: "c/0", from: "c", to: "s", kind: "ws-message", body: { text: "hi" } })).toEqual([]);
+  sw.release("s", "c");
+  expect(run()).toEqual(["c reset"]);
+});
+
 describe("ReplaySwitch service headers", () => {
   test("openCalls normalizes request headers and decodes JSON bodies when Content-Type has mixed case", () => {
     const sw = makeSwitch();
