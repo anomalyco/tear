@@ -254,6 +254,15 @@ fn preload_list(shim: &str, parent: Option<&str>) -> String {
     entries.join(":")
 }
 
+#[cfg(target_os = "windows")]
+fn append_windows_batch_cmd(cmd: &mut Command, payload: &str) {
+    use std::os::windows::process::CommandExt;
+
+    cmd.arg(crate::win_batch::cmd_exe_path());
+    cmd.args(["/E:ON", "/V:OFF", "/D", "/S", "/C"]);
+    cmd.raw_arg(format!("\"{payload}\""));
+}
+
 impl DetEnv {
     /// Builds [`DetEnv`] from `cfg` and an optional backing `shm_path`.
     pub fn build(cfg: &DetConfig, shm_path: Option<&Path>) -> Self {
@@ -536,32 +545,63 @@ impl DetEnv {
         }
         #[cfg(target_os = "windows")]
         {
-            if let Some((launcher, dll, shm)) = &self.win_launcher {
-                let mut cmd = Command::new(launcher);
-                cmd.arg("--dll").arg(dll);
-                if let Some(shm_p) = shm {
-                    cmd.arg("--shm").arg(shm_p);
-                }
-                cmd.arg("--").arg(program.as_ref());
-                cmd.args(&self.prepend_args);
-                cmd.args(args);
-                return cmd;
-            }
             let det_dll = self
                 .env
                 .iter()
                 .find(|(k, _)| k == "TEAR_DET_LIB")
                 .map(|(_, v)| v.as_str());
-            if let Some(dll) = det_dll {
-                if let Some(launch_bin) = crate::tear_launch_path() {
-                    let mut cmd = Command::new(launch_bin);
-                    cmd.arg("--dll").arg(dll);
-                    cmd.arg("--");
-                    cmd.arg(program.as_ref());
-                    cmd.args(&self.prepend_args);
-                    cmd.args(args);
-                    return cmd;
+            let launch_plan = if let Some((launcher, dll, shm)) = &self.win_launcher {
+                Some((
+                    launcher.clone(),
+                    Some(dll.as_os_str().to_os_string()),
+                    shm.clone(),
+                ))
+            } else if det_dll.is_some() || self.sandbox.disable_aslr {
+                crate::tear_launch_path()
+                    .map(|launch_bin| (launch_bin, det_dll.map(std::ffi::OsString::from), None))
+            } else {
+                None
+            };
+
+            if let Some((launcher, dll, shm)) = launch_plan {
+                let program_path = program.as_ref();
+                let mut cmd = Command::new(launcher);
+                if let Some(dll_path) = dll {
+                    cmd.arg("--dll").arg(dll_path);
                 }
+                if let Some(shm_p) = shm {
+                    cmd.arg("--shm").arg(shm_p);
+                }
+                if self.sandbox.disable_aslr {
+                    cmd.arg("--no-aslr");
+                }
+                cmd.arg("--");
+                if crate::win_batch::is_windows_batch_script(program_path) {
+                    let mut all_args: Vec<String> = self.prepend_args.clone();
+                    all_args.extend(
+                        args.into_iter()
+                            .map(|a| a.as_ref().to_string_lossy().into_owned()),
+                    );
+                    match crate::win_batch::build_escaped_batch_payload(program_path, &all_args) {
+                        Ok(payload) => {
+                            append_windows_batch_cmd(&mut cmd, &payload);
+                            return cmd;
+                        }
+                        Err(_) => {
+                            // Never pass a `.bat`/`.cmd` directly to `tear_launch.exe` as plain
+                            // exe argv: let `std::process::Command` reject invalid batch inputs
+                            // (`\r`/`\n` in args or `"`, `^`, `%`, trailing `\` in script path)
+                            // at spawn time instead.
+                            let mut direct = Command::new(program_path);
+                            direct.args(&all_args);
+                            return direct;
+                        }
+                    }
+                }
+                cmd.arg(program_path);
+                cmd.args(&self.prepend_args);
+                cmd.args(args);
+                return cmd;
             }
         }
         let mut cmd = Command::new(program.as_ref());
@@ -802,5 +842,183 @@ mod tests {
                 "{engine:?} must not emit TEAR_SINGLE_WORKER"
             );
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_new_command_wires_preload_and_no_aslr_combinations() {
+        let launcher = crate::tear_launch_path().expect("tear_launch.exe must be available");
+        let dll = crate::libtear_det_path().expect("tear_det.dll must be available");
+        let shm = Path::new(r"C:\tear\test.shm");
+        let prog = Path::new("my-target.exe");
+        let user_args = vec!["--flag".to_owned(), "val".to_owned()];
+
+        let collect_args = |cmd: &Command| -> Vec<String> {
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // 1. preload=true, disable_aslr=true (default) -> --dll + --shm + --no-aslr
+        let cfg = DetConfig::for_engine(EngineKind::Generic, 7);
+        assert!(cfg.enable_preload && cfg.disable_aslr);
+        let det = DetEnv::build(&cfg, Some(shm));
+        let cmd = det.new_command(prog, &user_args);
+        assert_eq!(cmd.get_program(), launcher.as_os_str());
+        assert_eq!(
+            collect_args(&cmd),
+            vec![
+                "--dll".to_owned(),
+                dll.to_string_lossy().into_owned(),
+                "--shm".to_owned(),
+                shm.to_string_lossy().into_owned(),
+                "--no-aslr".to_owned(),
+                "--".to_owned(),
+                "my-target.exe".to_owned(),
+                "--flag".to_owned(),
+                "val".to_owned(),
+            ]
+        );
+
+        // 2. preload=true, disable_aslr=false -> --dll + --shm, without --no-aslr
+        let mut cfg = DetConfig::for_engine(EngineKind::Generic, 7);
+        cfg.disable_aslr = false;
+        let det = DetEnv::build(&cfg, Some(shm));
+        let cmd = det.new_command(prog, &user_args);
+        assert_eq!(cmd.get_program(), launcher.as_os_str());
+        assert_eq!(
+            collect_args(&cmd),
+            vec![
+                "--dll".to_owned(),
+                dll.to_string_lossy().into_owned(),
+                "--shm".to_owned(),
+                shm.to_string_lossy().into_owned(),
+                "--".to_owned(),
+                "my-target.exe".to_owned(),
+                "--flag".to_owned(),
+                "val".to_owned(),
+            ]
+        );
+
+        // 3. preload=false, disable_aslr=true -> tear_launch.exe --no-aslr -- <prog> (no --dll)
+        let mut cfg = DetConfig::for_engine(EngineKind::Generic, 7);
+        cfg.enable_preload = false;
+        cfg.disable_aslr = true;
+        let det = DetEnv::build(&cfg, Some(shm));
+        let cmd = det.new_command(prog, &user_args);
+        assert_eq!(cmd.get_program(), launcher.as_os_str());
+        assert_eq!(
+            collect_args(&cmd),
+            vec![
+                "--no-aslr".to_owned(),
+                "--".to_owned(),
+                "my-target.exe".to_owned(),
+                "--flag".to_owned(),
+                "val".to_owned(),
+            ]
+        );
+
+        // 4. preload=false, disable_aslr=false (ring2_only) -> direct launch without tear_launch.exe
+        let cfg = DetConfig::ring2_only(EngineKind::Generic, 7);
+        let det = DetEnv::build(&cfg, Some(shm));
+        let cmd = det.new_command(prog, &user_args);
+        assert_eq!(cmd.get_program(), prog.as_os_str());
+        assert_eq!(collect_args(&cmd), user_args);
+
+        // 5. Fallback TEAR_DET_LIB path (win_launcher cleared) respects disable_aslr too
+        let mut det = DetEnv::build(&DetConfig::for_engine(EngineKind::Generic, 7), None);
+        det.win_launcher = None;
+        let cmd = det.new_command(prog, &user_args);
+        assert_eq!(cmd.get_program(), launcher.as_os_str());
+        assert_eq!(
+            collect_args(&cmd),
+            vec![
+                "--dll".to_owned(),
+                dll.to_string_lossy().into_owned(),
+                "--no-aslr".to_owned(),
+                "--".to_owned(),
+                "my-target.exe".to_owned(),
+                "--flag".to_owned(),
+                "val".to_owned(),
+            ]
+        );
+
+        det.sandbox.disable_aslr = false;
+        let cmd = det.new_command(prog, &user_args);
+        assert_eq!(cmd.get_program(), launcher.as_os_str());
+        assert_eq!(
+            collect_args(&cmd),
+            vec![
+                "--dll".to_owned(),
+                dll.to_string_lossy().into_owned(),
+                "--".to_owned(),
+                "my-target.exe".to_owned(),
+                "--flag".to_owned(),
+                "val".to_owned(),
+            ]
+        );
+
+        // 6. Batch targets (.cmd/.bat) wrapped by tear_launch.exe use cmd.exe /E:ON /V:OFF /D /S /C
+        // with Rust-stdlib-compatible batch quoting (preserving comma args, literal %, and empty args).
+        let cmd_exe = crate::win_batch::cmd_exe_path()
+            .to_string_lossy()
+            .into_owned();
+        let batch_script = Path::new(r"C:\my dir\tool.cmd");
+        let batch_args = vec![
+            "one,two".to_owned(),
+            "50%".to_owned(),
+            String::new(),
+            "hello world".to_owned(),
+        ];
+        let expected_payload =
+            r#"""C:\my dir\tool.cmd" "one,two" "50%%cd:~,%" "" "hello world"""#.to_owned();
+
+        let mut no_preload_cfg = DetConfig::for_engine(EngineKind::Generic, 7);
+        no_preload_cfg.enable_preload = false;
+        no_preload_cfg.disable_aslr = true;
+        let det_no_preload = DetEnv::build(&no_preload_cfg, None);
+        let cmd_batch_no_preload = det_no_preload.new_command(batch_script, &batch_args);
+        assert_eq!(cmd_batch_no_preload.get_program(), launcher.as_os_str());
+        assert_eq!(
+            collect_args(&cmd_batch_no_preload),
+            vec![
+                "--no-aslr".to_owned(),
+                "--".to_owned(),
+                cmd_exe.clone(),
+                "/E:ON".to_owned(),
+                "/V:OFF".to_owned(),
+                "/D".to_owned(),
+                "/S".to_owned(),
+                "/C".to_owned(),
+                expected_payload.clone(),
+            ]
+        );
+
+        let det_with_preload = DetEnv::build(&DetConfig::for_engine(EngineKind::Generic, 7), None);
+        let cmd_batch_preload = det_with_preload.new_command(batch_script, &batch_args);
+        assert_eq!(cmd_batch_preload.get_program(), launcher.as_os_str());
+        assert_eq!(
+            collect_args(&cmd_batch_preload),
+            vec![
+                "--dll".to_owned(),
+                dll.to_string_lossy().into_owned(),
+                "--no-aslr".to_owned(),
+                "--".to_owned(),
+                cmd_exe,
+                "/E:ON".to_owned(),
+                "/V:OFF".to_owned(),
+                "/D".to_owned(),
+                "/S".to_owned(),
+                "/C".to_owned(),
+                expected_payload,
+            ]
+        );
+
+        // Invalid batch arguments (containing `\n`) must NOT be passed bare to tear_launch.exe;
+        // they stay on the direct `Command` so `std::process::Command::spawn` rejects them.
+        let invalid_batch_args = vec!["one,two".to_owned(), "bad\narg".to_owned()];
+        let cmd_batch_invalid = det_no_preload.new_command(batch_script, &invalid_batch_args);
+        assert_eq!(cmd_batch_invalid.get_program(), batch_script.as_os_str());
+        assert_eq!(collect_args(&cmd_batch_invalid), invalid_batch_args);
     }
 }

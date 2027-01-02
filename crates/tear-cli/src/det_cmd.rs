@@ -4,6 +4,11 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
+#[cfg(any(windows, test))]
+use tear_det::win_batch::{
+    build_batch_payload, cmd_batch_text_supported, cmd_exe_path, is_windows_batch_script,
+    BATCH_ARGS_UNSUPPORTED, BATCH_PATH_UNSUPPORTED,
+};
 use tear_det::{
     detect_engine, libtear_audit_path, libtear_det_path, tear_spawn_path, DetConfig, DetEnv,
     DetMode, EngineKind, NetPolicy, TearShm, TimerMode, TEAR_DEFAULT_EPOCH_NS, TEAR_DEFAULT_SEED,
@@ -317,28 +322,6 @@ fn windows_path_is_explicit(prog: &OsStr) -> bool {
     text.contains('/')
         || text.contains('\\')
         || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-}
-
-#[cfg(any(windows, test))]
-fn is_windows_batch_script(path: &Path) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
-}
-
-#[cfg(any(windows, test))]
-const BATCH_PATH_UNSUPPORTED: &str =
-    "batch script path cannot contain double quotes, line breaks, or '%'";
-
-#[cfg(any(windows, test))]
-const BATCH_ARGS_UNSUPPORTED: &str =
-    "batch script arguments cannot contain double quotes, line breaks, or '%'";
-
-#[cfg(any(windows, test))]
-fn cmd_batch_text_supported(text: &str) -> bool {
-    !text
-        .chars()
-        .any(|ch| ch == '"' || ch == '%' || ch == '\r' || ch == '\n')
 }
 
 #[cfg(any(windows, test))]
@@ -1147,43 +1130,9 @@ fn quote_win_arg(arg: &str) -> String {
 }
 
 #[cfg(any(windows, test))]
-fn quote_cmd_arg(arg: &str) -> String {
-    if arg.is_empty() {
-        return "\"\"".to_owned();
-    }
-    let needs_quotes = arg.chars().any(|ch| {
-        ch.is_whitespace()
-            || matches!(
-                ch,
-                '"' | '&' | '|' | '<' | '>' | '(' | ')' | '^' | ';' | ',' | '='
-            )
-    });
-    if needs_quotes {
-        format!("\"{arg}\"")
-    } else {
-        arg.to_owned()
-    }
-}
-
-#[cfg(any(windows, test))]
 fn build_batch_cmdline(cmd_exe: &str, script: &Path, args: &[String]) -> CliResult<String> {
-    if !cmd_batch_text_supported(&script.to_string_lossy()) {
-        return Err(CliError::new(format!(
-            "failed to exec {script:?}: {BATCH_PATH_UNSUPPORTED}"
-        )));
-    }
-    for arg in args {
-        if !cmd_batch_text_supported(arg) {
-            return Err(CliError::new(format!(
-                "failed to exec {script:?}: {BATCH_ARGS_UNSUPPORTED}"
-            )));
-        }
-    }
-    let mut payload = format!("\"{}\"", script.to_string_lossy());
-    for arg in args {
-        payload.push(' ');
-        payload.push_str(&quote_cmd_arg(arg));
-    }
+    let payload = build_batch_payload(script, args)
+        .map_err(|reason| CliError::new(format!("failed to exec {script:?}: {reason}")))?;
     Ok(format!(
         "{} /D /V:OFF /S /C \"{}\"",
         quote_win_arg(cmd_exe),
@@ -1192,34 +1141,33 @@ fn build_batch_cmdline(cmd_exe: &str, script: &Path, args: &[String]) -> CliResu
 }
 
 #[cfg(any(windows, test))]
-fn cmd_exe_path() -> PathBuf {
-    if let Some(comspec) = std::env::var_os("COMSPEC") {
-        if !comspec.is_empty() {
-            let path = PathBuf::from(comspec);
-            if path.is_file() {
-                return path;
-            }
-        }
+fn build_windows_launcher_cmdline(
+    target_cmdline: &str,
+    det_dll: Option<&str>,
+    disable_aslr: bool,
+    launch_bin: Option<&Path>,
+) -> String {
+    if det_dll.is_none() && !disable_aslr {
+        return target_cmdline.to_owned();
     }
-    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
-        if !root.is_empty() {
-            let path = PathBuf::from(root).join("System32").join("cmd.exe");
-            if path.is_file() {
-                return path;
-            }
-        }
+    let Some(launch_bin) = launch_bin else {
+        return target_cmdline.to_owned();
+    };
+    let mut launch_args = vec![launch_bin.to_string_lossy().into_owned()];
+    if let Some(dll) = det_dll {
+        launch_args.push("--dll".into());
+        launch_args.push(dll.to_owned());
     }
-    let pathext = pathext_entries(std::env::var_os("PATHEXT").as_deref());
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for candidate in candidate_paths(&dir.join("cmd.exe"), &pathext) {
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
+    if disable_aslr {
+        launch_args.push("--no-aslr".into());
     }
-    PathBuf::from("cmd.exe")
+    launch_args.push("--".into());
+    let prefix = launch_args
+        .iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{prefix} {target_cmdline}")
 }
 
 #[cfg(windows)]
@@ -1315,25 +1263,15 @@ fn exec_in_place(
         .iter()
         .find(|(k, _)| k == "TEAR_DET_LIB")
         .map(|(_, v)| v.as_str());
-    let cmdline = match det_dll
-        .and_then(|dll| tear_det::tear_launch_path().map(|launch_bin| (dll, launch_bin)))
-    {
-        Some((dll, launch_bin)) => {
-            let launch_args = [
-                launch_bin.to_string_lossy().into_owned(),
-                "--dll".into(),
-                dll.to_owned(),
-                "--".into(),
-            ];
-            let prefix = launch_args
-                .iter()
-                .map(|a| quote_win_arg(a))
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!("{prefix} {target_cmdline}")
-        }
-        None => target_cmdline,
-    };
+    let launch_bin = (det_dll.is_some() || det_env.sandbox.disable_aslr)
+        .then(tear_det::tear_launch_path)
+        .flatten();
+    let cmdline = build_windows_launcher_cmdline(
+        &target_cmdline,
+        det_dll,
+        det_env.sandbox.disable_aslr,
+        launch_bin.as_deref(),
+    );
     let mut cmdline_w: Vec<u16> = std::ffi::OsStr::new(&cmdline)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -1442,6 +1380,7 @@ fn exec_in_place(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tear_det::win_batch::quote_cmd_arg;
 
     #[test]
     fn pathext_entries_use_default_and_dedupe_custom_entries() {
@@ -1657,6 +1596,34 @@ mod tests {
         assert_eq!(
             check_pe_bytes(&out_of_bounds).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn windows_launcher_cmdline_handles_dll_and_no_aslr_combinations() {
+        let launch = Path::new(r"C:\tear dir\tear_launch.exe");
+        let dll = r"C:\tear dir\tear_det.dll";
+        let target = r#"C:\app\target.exe --flag "a b""#;
+
+        assert_eq!(
+            build_windows_launcher_cmdline(target, Some(dll), true, Some(launch)),
+            r#""C:\tear dir\tear_launch.exe" --dll "C:\tear dir\tear_det.dll" --no-aslr -- C:\app\target.exe --flag "a b""#
+        );
+        assert_eq!(
+            build_windows_launcher_cmdline(target, Some(dll), false, Some(launch)),
+            r#""C:\tear dir\tear_launch.exe" --dll "C:\tear dir\tear_det.dll" -- C:\app\target.exe --flag "a b""#
+        );
+        assert_eq!(
+            build_windows_launcher_cmdline(target, None, true, Some(launch)),
+            r#""C:\tear dir\tear_launch.exe" --no-aslr -- C:\app\target.exe --flag "a b""#
+        );
+        assert_eq!(
+            build_windows_launcher_cmdline(target, None, false, Some(launch)),
+            target
+        );
+        assert_eq!(
+            build_windows_launcher_cmdline(target, Some(dll), true, None),
+            target
         );
     }
 }
