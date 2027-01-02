@@ -40,6 +40,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include "detours.h"
+#include "tear_dll_path.h"
 #include "../tear_shm.h"
 
 #ifdef _MSC_VER
@@ -106,7 +107,7 @@ static size_t g_shm_path_nt_len;
 static wchar_t g_shm_path_long_nt[MAX_PATH];
 static size_t g_shm_path_long_nt_len;
 static volatile LONG g_shm_pwrite_epoch_seen;
-static char g_dll_path[MAX_PATH];
+static char *g_dll_path = NULL;
 static wchar_t g_hostname[64] = L"tear-node";
 static wchar_t g_username[64] = L"tear";
 
@@ -2914,7 +2915,18 @@ static int child_matches_native_arch(HANDLE hProcess) {
 #endif
 }
 static void finish_child_process_inject(const PROCESS_INFORMATION *local_pi, DWORD orig_flags, LPPROCESS_INFORMATION out_pi) {
-    if (g_dll_path[0] && child_matches_native_arch(local_pi->hProcess)) {
+    if (!child_matches_native_arch(local_pi->hProcess)) {
+        COUNT(H_CHILD_SKIP);
+    } else if (!g_dll_path || !g_dll_path[0]) {
+        COUNT(H_INJECT_FAIL);
+        InterlockedIncrement64((volatile LONG64 *)&g_shm->cnt_inline_fail);
+        if (g_diag_log[0]) {
+            char msg[256];
+            _snprintf(msg, sizeof msg, "[INJECT_FAIL pid=%lu child_pid=%lu err=0 reason=no_dll_path]\n",
+                      g_real_pid, local_pi->dwProcessId);
+            diag_write(msg);
+        }
+    } else {
         LPCSTR dll = g_dll_path;
         if (!DetourUpdateProcessWithDll(local_pi->hProcess, &dll, 1)) {
             DWORD inj_err = GetLastError();
@@ -2927,8 +2939,6 @@ static void finish_child_process_inject(const PROCESS_INFORMATION *local_pi, DWO
                 diag_write(msg);
             }
         }
-    } else {
-        COUNT(H_CHILD_SKIP);
     }
     if (!(orig_flags & CREATE_SUSPENDED)) {
         ResumeThread(local_pi->hThread);
@@ -4577,6 +4587,78 @@ static void assign_vpid(void) {
     }
 }
 
+#define TEAR_MAX_MODULE_PATH_WCHARS 32768u
+
+static void init_dll_path(HMODULE self) {
+    if (g_dll_path) {
+        HeapFree(GetProcessHeap(), 0, g_dll_path);
+        g_dll_path = NULL;
+    }
+
+    DWORD cap = 512;
+    wchar_t *wide = NULL;
+    DWORD win_err = 0;
+
+    for (;;) {
+        wchar_t *buf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)cap * sizeof(wchar_t));
+        if (!buf) {
+            win_err = ERROR_OUTOFMEMORY;
+            break;
+        }
+        SetLastError(0);
+        DWORD n = GetModuleFileNameW(self, buf, cap);
+        DWORD last_err = GetLastError();
+        if (n == 0) {
+            win_err = last_err;
+            HeapFree(GetProcessHeap(), 0, buf);
+            break;
+        }
+        if (n < cap && last_err != ERROR_INSUFFICIENT_BUFFER) {
+            buf[n] = L'\0';
+            wide = buf;
+            break;
+        }
+        HeapFree(GetProcessHeap(), 0, buf);
+        if (cap >= TEAR_MAX_MODULE_PATH_WCHARS) {
+            win_err = ERROR_FILENAME_EXCED_RANGE;
+            break;
+        }
+        cap = (cap > TEAR_MAX_MODULE_PATH_WCHARS / 2) ? TEAR_MAX_MODULE_PATH_WCHARS : (cap * 2);
+    }
+
+    if (!wide) {
+        if (g_diag_log[0]) {
+            char msg[256];
+            _snprintf(msg, sizeof msg, "[DLL_PATH_FAIL pid=%lu stage=GetModuleFileNameW err=%lu]\n",
+                      g_real_pid, win_err);
+            diag_write(msg);
+        }
+        return;
+    }
+
+    UINT acp = GetACP();
+    char *ansi = NULL;
+    int ansi_bytes = 0;
+    DWORD conv_err = 0;
+    tear_dll_path_status_t st = tear_convert_dll_path_for_cp(
+        acp, wide, FALSE, &ansi, &ansi_bytes, &conv_err);
+    HeapFree(GetProcessHeap(), 0, wide);
+
+    if (st == TEAR_DLL_PATH_OK && ansi && ansi[0]) {
+        g_dll_path = ansi;
+    } else {
+        if (ansi) HeapFree(GetProcessHeap(), 0, ansi);
+        g_dll_path = NULL;
+        if (g_diag_log[0]) {
+            char msg[256];
+            _snprintf(msg, sizeof msg,
+                      "[DLL_PATH_FAIL pid=%lu stage=convert acp=%u st=%d err=%lu]\n",
+                      g_real_pid, (unsigned)acp, (int)st, conv_err);
+            diag_write(msg);
+        }
+    }
+}
+
 static void init(HMODULE self) {
     g_real_pid = GetCurrentProcessId();
     g_main_real_tid = real_tid();
@@ -4591,7 +4673,7 @@ static void init(HMODULE self) {
 
     FILETIME ft; GetSystemTimeAsFileTime(&ft);
     memcpy(&g_real_start_ft, &ft, 8);
-    GetModuleFileNameA(self, g_dll_path, MAX_PATH);
+    init_dll_path(self);
     int existing_shm_page = map_shm();
     assign_vpid();
 
