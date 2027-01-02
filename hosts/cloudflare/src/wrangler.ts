@@ -1,6 +1,6 @@
 /**
  * The wrangler config (`wrangler.toml`, `wrangler.jsonc` or `wrangler.json`), as much as the
- * `cloudflare()` platform reads: the Worker's `main`, its Durable Object, KV, D1 and Queue
+ * `cloudflare()` platform reads: the Worker's `main`, its Durable Object, KV, D1, R2 and Queue
  * bindings, and its `vars`. A small TOML parser (tables, arrays of tables, inline
  * tables, arrays, strings, numbers, booleans, comments), so the adapter needs no dependency.
  */
@@ -15,18 +15,47 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | { [key:
 export type JsonTable = { [key: string]: JsonValue };
 
 export class TomlError extends Error {
-  constructor(message: string, line: number) {
-    super(`wrangler.toml line ${line}: ${message}`);
+  constructor(message: string, line: number | null) {
+    super(`wrangler.toml${line === null ? "" : ` line ${line}`}: ${message}`);
     this.name = "TomlError";
   }
+}
+
+/** Where a parsed table and its keys are in the file. The whole file is a table with no line of its own. */
+interface Lines {
+  readonly table: number | null;
+  readonly keys: Map<string, number>;
+}
+
+/** The lines of the tables both parsers made, for `wranglerConfig`'s errors. */
+const LINES = new WeakMap<object, Lines>();
+
+/** An error about `table`'s `key`, or about `table` when it has no such key. It names a line only if one is known. */
+function errorAt(message: string, table: JsonTable, key?: string): TomlError {
+  const lines = LINES.get(table);
+  return new TomlError(message, (key === undefined ? undefined : lines?.keys.get(key)) ?? lines?.table ?? null);
 }
 
 /** Parses the TOML subset wrangler files use. */
 export function parseToml(text: string): TomlTable {
   let i = 0;
-  const root: TomlTable = {};
+  const newTable = (at: number | null): TomlTable => {
+    const t: TomlTable = {};
+    LINES.set(t, { table: at, keys: new Map() });
+    return t;
+  };
+  const setKey = (t: TomlTable, k: string, v: TomlValue, at: number) => {
+    t[k] = v;
+    LINES.get(t)!.keys.set(k, at);
+  };
+  const root = newTable(null);
   let current: TomlTable = root;
-  const line = () => text.slice(0, i).split("\n").length;
+  let lines = 1;
+  let counted = 0;
+  const line = () => {
+    for (; counted < i; counted++) if (text[counted] === "\n") lines++;
+    return lines;
+  };
   const fail = (msg: string): never => {
     throw new TomlError(msg, line());
   };
@@ -111,18 +140,19 @@ export function parseToml(text: string): TomlTable {
       }
     }
     if (c === "{") {
+      const out = newTable(line());
       i++;
-      const out: TomlTable = {};
       skip(false);
       if (text[i] === "}") {
         i++;
         return out;
       }
       for (;;) {
+        const at = line();
         const k = key();
         if (text[i] !== "=") fail("expected = in an inline table");
         i++;
-        assign(out, k, value());
+        assign(out, k, value(), at);
         skip(false);
         if (text[i] === ",") i++;
         else if (text[i] === "}") {
@@ -139,33 +169,36 @@ export function parseToml(text: string): TomlTable {
     return Number(m[0].replaceAll("_", ""));
   };
 
-  const assign = (table: TomlTable, path: string[], v: TomlValue) => {
+  const assign = (table: TomlTable, path: string[], v: TomlValue, at: number) => {
     let t = table;
     for (const p of path.slice(0, -1)) {
       const next = t[p];
-      if (next === undefined) t = t[p] = {};
-      else if (typeof next === "object" && !Array.isArray(next)) t = next;
+      if (next === undefined) {
+        const fresh = newTable(at);
+        setKey(t, p, fresh, at);
+        t = fresh;
+      } else if (typeof next === "object" && !Array.isArray(next)) t = next;
       else fail(`${p} is not a table`);
     }
     const last = path.at(-1)!;
     if (last in t) fail(`duplicate key ${path.join(".")}`);
-    t[last] = v;
+    setKey(t, last, v, at);
   };
 
-  const tableAt = (path: string[], arrayOfTables: boolean): TomlTable => {
+  const tableAt = (path: string[], arrayOfTables: boolean, at: number): TomlTable => {
     let t = root;
     path.forEach((p, n) => {
       const isLast = n === path.length - 1;
       let next = t[p];
       if (isLast && arrayOfTables) {
-        if (next === undefined) next = t[p] = [];
+        if (next === undefined) setKey(t, p, (next = []), at);
         if (!Array.isArray(next)) fail(`${p} is not an array of tables`);
-        const fresh: TomlTable = {};
+        const fresh = newTable(at);
         (next as TomlValue[]).push(fresh);
         t = fresh;
         return;
       }
-      if (next === undefined) next = t[p] = {};
+      if (next === undefined) setKey(t, p, (next = newTable(at)), at);
       if (Array.isArray(next)) next = next.at(-1)!;
       if (typeof next !== "object" || Array.isArray(next)) fail(`${p} is not a table`);
       t = next as TomlTable;
@@ -176,23 +209,24 @@ export function parseToml(text: string): TomlTable {
   for (;;) {
     skip(true);
     if (i >= text.length) return root;
+    const at = line();
     if (text.startsWith("[[", i)) {
       i += 2;
       const k = key();
       if (!text.startsWith("]]", i)) fail("expected ]]");
       i += 2;
-      current = tableAt(k, true);
+      current = tableAt(k, true, at);
     } else if (text[i] === "[") {
       i++;
       const k = key();
       if (text[i] !== "]") fail("expected ]");
       i++;
-      current = tableAt(k, false);
+      current = tableAt(k, false, at);
     } else {
       const k = key();
       if (text[i] !== "=") fail("expected =");
       i++;
-      assign(current, k, value());
+      assign(current, k, value(), at);
     }
     skip(false);
     if (i < text.length && text[i] !== "\n") fail("expected the end of the line");
@@ -216,6 +250,12 @@ export interface D1Binding {
   readonly binding: string;
   readonly databaseName: string | null;
   readonly databaseId: string | null;
+}
+
+/** `r2_buckets`: `env[binding]` is an R2 bucket, which the `env` option has to supply. */
+export interface R2Binding {
+  readonly binding: string;
+  readonly bucketName: string | null;
 }
 
 /** `queues.producers`: `env[binding]` sends to `queue`. */
@@ -252,6 +292,7 @@ export interface WranglerConfig {
   readonly vars: Readonly<Record<string, JsonValue>>;
   readonly kvNamespaces: readonly KvBinding[];
   readonly d1Databases: readonly D1Binding[];
+  readonly r2Buckets: readonly R2Binding[];
   readonly queueProducers: readonly QueueProducer[];
   readonly queueConsumers: readonly QueueConsumer[];
   readonly services: readonly ServiceBinding[];
@@ -292,30 +333,36 @@ export function compatible(config: Pick<WranglerConfig, "compatibilityDate" | "c
  * Refuses a setting that is `null`, as Wrangler does: it can be left out, but not `null`. Only
  * values inside `vars` can be.
  */
-function notNull(v: JsonValue | undefined, what: string): Exclude<JsonValue, null> | undefined {
-  if (v === null) throw new TomlError(`${what} can't be null`, 1);
+function notNull(t: JsonTable, key: string, what = key): Exclude<JsonValue, null> | undefined {
+  const v = t[key];
+  if (v === null) throw errorAt(`${what} can't be null`, t, key);
   return v;
 }
 
-function tables(v: JsonValue | undefined, what: string): JsonTable[] {
+function isTable(v: JsonValue | undefined): v is JsonTable {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function tables(t: JsonTable, key: string, what = key): JsonTable[] {
+  const v = t[key];
   if (v === undefined) return [];
-  if (!Array.isArray(v) || v.some((t) => typeof t !== "object" || t === null || Array.isArray(t))) throw new TomlError(`${what} must be an array of tables`, 1);
-  return v as JsonTable[];
+  if (!Array.isArray(v) || !v.every(isTable)) throw errorAt(`${what} must be an array of tables`, t, key);
+  return v;
 }
 
 function str(t: JsonTable, key: string, what: string): string {
   const v = t[key];
-  if (typeof v !== "string") throw new TomlError(`each ${what} needs ${key}`, 1);
+  if (typeof v !== "string") throw errorAt(`each ${what} needs ${key}`, t, key);
   return v;
 }
 
 function optStr(t: JsonTable, key: string, what?: string): string | null {
-  const v = notNull(t[key], what === undefined ? key : `${what} ${key}`);
+  const v = notNull(t, key, what === undefined ? key : `${what} ${key}`);
   return typeof v === "string" ? v : null;
 }
 
 function num(t: JsonTable, key: string, fallback: number, what: string): number {
-  const v = notNull(t[key], `${what} ${key}`);
+  const v = notNull(t, key, `${what} ${key}`);
   return typeof v === "number" ? v : fallback;
 }
 
@@ -343,48 +390,65 @@ export function duplicateBindingName(names: readonly string[]): string | null {
 
 /** Reads a parsed wrangler file; relative paths resolve against `dir`, and `options.main` supplies or overrides its `main`. */
 export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOptions = {}): WranglerConfig {
-  const fileMain = notNull(toml["main"], "main");
+  const fileMain = notNull(toml, "main");
   const main = mainEntry(options.main === undefined ? fileMain : options.main);
-  if (main === null) throw new TomlError("needs main = \"<entry module>\"", 1);
-  const name = notNull(toml["name"], "name");
-  const dos = notNull(toml["durable_objects"], "durable_objects");
-  const raw = typeof dos === "object" && !Array.isArray(dos) ? (notNull(dos["bindings"], "durable_objects.bindings") ?? []) : [];
-  if (!Array.isArray(raw)) throw new TomlError("durable_objects.bindings must be an array", 1);
+  if (main === null) {
+    if (options.main !== undefined) throw new TomlError('needs main = "<entry module>"', null);
+    throw errorAt('needs main = "<entry module>"', toml, "main");
+  }
+  const name = notNull(toml, "name");
+  const names = new Set<string>();
+  /** The name of a binding, which no other binding has. */
+  const bindingName = (t: JsonTable, what: string, key = "binding"): string => {
+    const binding = str(t, key, what);
+    if (names.has(binding)) throw errorAt(`binding ${binding} is declared twice`, t, key);
+    names.add(binding);
+    return binding;
+  };
+  const dos = notNull(toml, "durable_objects");
+  const objects = isTable(dos) ? dos : {};
+  const raw = notNull(objects, "bindings", "durable_objects.bindings") ?? [];
+  if (!Array.isArray(raw)) throw errorAt("durable_objects.bindings must be an array", objects, "bindings");
   const durableObjects = raw.map((b) => {
-    if (typeof b !== "object" || b === null || Array.isArray(b) || typeof b["name"] !== "string" || typeof b["class_name"] !== "string") {
-      throw new TomlError("each durable_objects binding needs name and class_name", 1);
-    }
-    if (notNull(b["script_name"], `binding ${b["name"]}: script_name`) !== undefined) throw new TomlError(`binding ${b["name"]}: classes from another script aren't supported`, 1);
-    return { name: b["name"], className: b["class_name"] };
+    const needs = "each durable_objects binding needs name and class_name";
+    if (!isTable(b)) throw errorAt(needs, objects, "bindings");
+    const className = b["class_name"];
+    if (typeof b["name"] !== "string") throw errorAt(needs, b, "name");
+    if (typeof className !== "string") throw errorAt(needs, b, "class_name");
+    if (notNull(b, "script_name", `binding ${b["name"]}: script_name`) !== undefined) throw errorAt(`binding ${b["name"]}: classes from another script aren't supported`, b, "script_name");
+    return { name: bindingName(b, "durable_objects binding", "name"), className };
   });
   const vars: Record<string, JsonValue> = {};
-  const v = notNull(toml["vars"], "vars");
-  if (typeof v === "object" && !Array.isArray(v)) {
-    for (const [k, x] of Object.entries(v)) vars[k] = x;
-  }
-  if (toml["r2_buckets"] !== undefined) {
-    const r2 = tables(toml["r2_buckets"], "r2_buckets");
-    if (r2.length > 0) {
-      throw new TomlError("r2_buckets bindings are not supported by @tear/cloudflare", 1);
+  const v = notNull(toml, "vars");
+  if (isTable(v)) {
+    for (const [k, x] of Object.entries(v)) {
+      if (names.has(k)) throw errorAt(`binding ${k} is declared twice`, v, k);
+      names.add(k);
+      Object.defineProperty(vars, k, { value: x, writable: true, enumerable: true, configurable: true });
     }
   }
-  const kvNamespaces = tables(toml["kv_namespaces"], "kv_namespaces").map((t) => ({ binding: str(t, "binding", "kv_namespaces entry"), id: optStr(t, "id", "kv_namespaces entry") }));
-  const d1Databases = tables(toml["d1_databases"], "d1_databases").map((t) => ({
-    binding: str(t, "binding", "d1_databases entry"),
+  const kvNamespaces = tables(toml, "kv_namespaces").map((t) => ({ binding: bindingName(t, "kv_namespaces entry"), id: optStr(t, "id", "kv_namespaces entry") }));
+  const d1Databases = tables(toml, "d1_databases").map((t) => ({
+    binding: bindingName(t, "d1_databases entry"),
     databaseName: optStr(t, "database_name", "d1_databases entry"),
     databaseId: optStr(t, "database_id", "d1_databases entry"),
   }));
-  const q = notNull(toml["queues"], "queues");
-  const queues = typeof q === "object" && !Array.isArray(q) ? q : {};
-  const queueProducers = tables(queues["producers"], "queues.producers").map((t) => ({ binding: str(t, "binding", "queues.producers entry"), queue: str(t, "queue", "queues.producers entry") }));
-  const queueConsumers = tables(queues["consumers"], "queues.consumers").map((t) => {
+  const r2Buckets = tables(toml, "r2_buckets").map((t) => {
+    const binding = bindingName(t, "r2_buckets entry");
+    if (binding === "") throw errorAt("each r2_buckets entry needs binding", t, "binding");
+    return { binding, bucketName: optStr(t, "bucket_name", "r2_buckets entry") };
+  });
+  const q = notNull(toml, "queues");
+  const queues = isTable(q) ? q : {};
+  const queueProducers = tables(queues, "producers", "queues.producers").map((t) => ({ binding: bindingName(t, "queues.producers entry"), queue: str(t, "queue", "queues.producers entry") }));
+  const queueConsumers = tables(queues, "consumers", "queues.consumers").map((t) => {
     const maxBatchSize = num(t, "max_batch_size", 10, "queues.consumers");
     if (!Number.isInteger(maxBatchSize) || maxBatchSize <= 0) {
-      throw new TomlError(`queues.consumers max_batch_size must be a positive integer, got ${maxBatchSize}`, 1);
+      throw errorAt(`queues.consumers max_batch_size must be a positive integer, got ${maxBatchSize}`, t, "max_batch_size");
     }
     const maxBatchTimeout = num(t, "max_batch_timeout", 0, "queues.consumers");
     if (!Number.isFinite(maxBatchTimeout) || maxBatchTimeout < 0) {
-      throw new TomlError(`queues.consumers max_batch_timeout must be non-negative, got ${maxBatchTimeout}`, 1);
+      throw errorAt(`queues.consumers max_batch_timeout must be non-negative, got ${maxBatchTimeout}`, t, "max_batch_timeout");
     }
     return {
       queue: str(t, "queue", "queues.consumers entry"),
@@ -395,30 +459,20 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
       retryDelay: num(t, "retry_delay", 0, "queues.consumers"),
     };
   });
-  const services = tables(toml["services"], "services").map((t) => ({
-    binding: str(t, "binding", "services entry"),
+  const services = tables(toml, "services").map((t) => ({
+    binding: bindingName(t, "services entry"),
     service: str(t, "service", "services entry"),
     environment: optStr(t, "environment", "services entry"),
   }));
-  const workflows = tables(toml["workflows"], "workflows").map((t) => str(t, "binding", "workflows entry"));
+  const workflows = tables(toml, "workflows").map((t) => bindingName(t, "workflows entry"));
   const rawFlags = toml["compatibility_flags"];
   const compatibilityFlags: string[] = [];
   if (rawFlags !== undefined) {
     if (!Array.isArray(rawFlags) || rawFlags.some((f) => typeof f !== "string")) {
-      throw new TomlError("compatibility_flags must be an array of strings", 1);
+      throw errorAt("compatibility_flags must be an array of strings", toml, "compatibility_flags");
     }
     compatibilityFlags.push(...(rawFlags as string[]));
   }
-  const names = [
-    ...durableObjects.map((b) => b.name),
-    ...kvNamespaces.map((b) => b.binding),
-    ...d1Databases.map((b) => b.binding),
-    ...queueProducers.map((b) => b.binding),
-    ...services.map((b) => b.binding),
-    ...workflows,
-  ];
-  const dup = duplicateBindingName(names);
-  if (dup !== null) throw new TomlError(`binding ${dup} is declared twice`, 1);
   return {
     name: typeof name === "string" ? name : null,
     main: resolve(dir, main),
@@ -426,6 +480,7 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     vars,
     kvNamespaces,
     d1Databases,
+    r2Buckets,
     queueProducers,
     queueConsumers,
     services,
@@ -433,6 +488,39 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     compatibilityDate: optStr(toml, "compatibility_date"),
     compatibilityFlags,
   };
+}
+
+/**
+ * Notes the line of each table and key of `root`, which `JSON.parse` read from `json`. It keeps the
+ * last of a key written twice, as `JSON.parse` does.
+ */
+function noteJsonLines(json: string, root: JsonValue): void {
+  /** The arrays and tables open here, outermost first: what each was read as, and the index or key it's at (`null` before a key). */
+  const open: { readonly value: JsonValue | undefined; at: number | string | null }[] = [];
+  let line = 1;
+  for (let i = 0; i < json.length; i++) {
+    const c = json[i]!;
+    const parent = open.at(-1);
+    if (c === "\n" || (c === "\r" && json[i + 1] !== "\n")) line++;
+    else if (c === "{" || c === "[") {
+      const value =
+        parent === undefined
+          ? root
+          : parent.value !== null && typeof parent.value === "object" && Object.hasOwn(parent.value, parent.at!)
+            ? (parent.value as JsonTable)[parent.at!]
+            : undefined;
+      if (c === "{" && isTable(value)) LINES.set(value, { table: open.length === 0 ? null : line, keys: new Map() });
+      open.push({ value, at: c === "{" ? null : 0 });
+    } else if (c === "}" || c === "]") open.pop();
+    else if (c === "," && parent !== undefined) parent.at = typeof parent.at === "number" ? parent.at + 1 : null;
+    else if (c === '"') {
+      const start = i++;
+      while (json[i] !== '"') i += json[i] === "\\" ? 2 : 1;
+      if (parent?.at !== null) continue;
+      parent.at = JSON.parse(json.slice(start, i + 1)) as string;
+      if (isTable(parent.value)) LINES.get(parent.value)?.keys.set(parent.at, line);
+    }
+  }
 }
 
 /**
@@ -472,7 +560,10 @@ function parseJsonc(text: string): JsonValue {
     comma = c === "," && !"[{,:".includes(last) ? i - 1 : -1;
     last = c;
   }
-  return JSON.parse(chars.join("")) as JsonValue;
+  const json = chars.join("");
+  const value = JSON.parse(json) as JsonValue;
+  noteJsonLines(json, value);
+  return value;
 }
 
 /** Parses a JSON config, comments allowed. */
@@ -491,8 +582,8 @@ export function loadWrangler(path: string, options?: WranglerOptions): WranglerC
   try {
     return wranglerConfig(parseJsonConfig(text), dir, options);
   } catch (err) {
-    // wranglerConfig's errors name wrangler.toml and a line; name this file instead.
-    const message = (err as Error).message.replace(/^wrangler\.toml line \d+: /, "");
-    throw new Error(`${basename(path)}: ${message}`);
+    // wranglerConfig's errors name wrangler.toml; name this file instead.
+    const message = (err as Error).message;
+    throw new Error(err instanceof TomlError ? message.replace("wrangler.toml", () => basename(path)) : `${basename(path)}: ${message}`);
   }
 }

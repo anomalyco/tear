@@ -8,7 +8,7 @@ import { globalsInstalled } from "@tear/host/builtins";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { cloudflare, type CloudflareOptions, type JsonValue, loadWrangler, parseToml, wranglerConfig } from "../src/index.ts";
+import { cloudflare, type CloudflareOptions, type JsonValue, loadWrangler, parseToml, TomlError, wranglerConfig } from "../src/index.ts";
 import { Rig, URLS, fixtureHost } from "./helpers.ts";
 
 const dirs: string[] = [];
@@ -127,7 +127,7 @@ describe("cloudflare() wrangler overrides", () => {
     writeFileSync(json, "[]");
     expect(() => loadWrangler(json)).toThrow("wrangler.json: must be an object");
     writeFileSync(json, '{ "main": "./worker.ts", "vars": null }');
-    expect(() => loadWrangler(json)).toThrow("wrangler.json: vars can't be null");
+    expect(() => loadWrangler(json)).toThrow("wrangler.json line 1: vars can't be null");
     writeFileSync(json, '{ "main": "./worker.ts", "vars": { "A": null } }');
     expect(loadWrangler(json).vars).toEqual({ A: null });
   });
@@ -151,6 +151,7 @@ describe("cloudflare() wrangler overrides", () => {
     [{ services: [null] }, "services must be an array of tables"],
     [{ workflows: [null] }, "workflows must be an array of tables"],
     [{ r2_buckets: [null] }, "r2_buckets must be an array of tables"],
+    [{ r2_buckets: [{ binding: "BUCKET", bucket_name: null }] }, "r2_buckets entry bucket_name can't be null"],
     [{ queues: null }, "queues can't be null"],
     [{ queues: { producers: null } }, "queues.producers must be an array of tables"],
     [{ queues: { producers: [null] } }, "queues.producers must be an array of tables"],
@@ -159,13 +160,13 @@ describe("cloudflare() wrangler overrides", () => {
   ])("a null setting is refused by name: %j", (setting, message) => {
     const json = join(tempDir(), "wrangler.json");
     writeFileSync(json, JSON.stringify({ main: "./worker.ts", ...setting }));
-    expect(() => loadWrangler(json)).toThrow(new Error(`wrangler.json: ${message}`));
+    expect(() => loadWrangler(json)).toThrow(new Error(`wrangler.json line 1: ${message}`));
   });
 
   test("a null main is refused even when the main option replaces it", () => {
     const json = join(tempDir(), "wrangler.json");
     writeFileSync(json, '{ "main": null }');
-    expect(() => loadWrangler(json, { main: "./worker.ts" })).toThrow("wrangler.json: main can't be null");
+    expect(() => loadWrangler(json, { main: "./worker.ts" })).toThrow("wrangler.json line 1: main can't be null");
   });
 
   test("the same config gives the same result in TOML, JSON, and JSON with comments and Windows line endings", () => {
@@ -190,6 +191,9 @@ id = "kv-id"
 binding = "DB"
 database_name = "db"
 database_id = "db-id"
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "bucket"
 [[queues.producers]]
 binding = "JOBS"
 queue = "jobs"
@@ -219,6 +223,7 @@ class_name = "Signup"
       durable_objects: { bindings: [{ name: "BOX", class_name: "Box" }] },
       kv_namespaces: [{ binding: "KV", id: "kv-id" }],
       d1_databases: [{ binding: "DB", database_name: "db", database_id: "db-id" }],
+      r2_buckets: [{ binding: "BUCKET", bucket_name: "bucket" }],
       queues: {
         producers: [{ binding: "JOBS", queue: "jobs" }],
         consumers: [{ queue: "jobs", max_batch_size: 5, max_batch_timeout: 1, max_retries: 2, retry_delay: 3, dead_letter_queue: "dead" }],
@@ -378,6 +383,80 @@ class_name = "Signup"
   });
 });
 
+describe("a config error's line", () => {
+  /** What loading `text` from a file called `name` throws. */
+  function failure(name: string, text: string): string {
+    const path = join(tempDir(), name);
+    writeFileSync(path, text);
+    try {
+      loadWrangler(path);
+    } catch (err) {
+      return (err as Error).message;
+    }
+    throw new Error("it loaded");
+  }
+
+  /** The number of the line with the comment `HERE`. */
+  const here = (text: string) => text.split("\n").findIndex((l) => l.includes("HERE")) + 1;
+
+  test.each([
+    ['[[r2_buckets]]\nbinding = "A"\n\n[[r2_buckets]] # HERE\nbucket_name = "b"', "each r2_buckets entry needs binding"],
+    ['[[r2_buckets]]\nbucket_name = "b"\nbinding = 1 # HERE', "each r2_buckets entry needs binding"],
+    ['r2_buckets = "b" # HERE', "r2_buckets must be an array of tables"],
+    ['kv_namespaces = [\n  { binding = "A" },\n  { id = "b" }, # HERE\n]', "each kv_namespaces entry needs binding"],
+    ['[[kv_namespaces]]\nbinding = "A"\n[[r2_buckets]]\nbucket_name = "b"\nbinding = "A" # HERE', "binding A is declared twice"],
+    ['[[queues.consumers]]\nqueue = "q"\nmax_batch_size = 0 # HERE', "queues.consumers max_batch_size must be a positive integer, got 0"],
+    ['[[queues.consumers]]\nmax_batch_timeout = -1 # HERE\nqueue = "q"', "queues.consumers max_batch_timeout must be non-negative, got -1"],
+    ['[queues]\nconsumers = [] \nproducers = 1 # HERE', "queues.producers must be an array of tables"],
+    ['queues.consumers = []\nqueues.producers = 1 # HERE', "queues.producers must be an array of tables"],
+    ['[durable_objects]\nbindings = 1 # HERE', "durable_objects.bindings must be an array"],
+    ['[durable_objects]\nbindings = [ # HERE\n  1,\n]', "each durable_objects binding needs name and class_name"],
+    ['[[durable_objects.bindings]] # HERE\nname = "A"', "each durable_objects binding needs name and class_name"],
+    ['[[durable_objects.bindings]]\nname = "A"\nclass_name = 123 # HERE', "each durable_objects binding needs name and class_name"],
+    ['[[durable_objects.bindings]]\nname = "A"\nclass_name = "A"\nscript_name = "b" # HERE', "binding A: classes from another script aren't supported"],
+    ['[vars]\nBUCKET = "x"\n[[r2_buckets]]\nbinding = "BUCKET" # HERE', "binding BUCKET is declared twice"],
+    ['[vars]\nTEXT = """\n[[r2_buckets]]\n"""\n[[services]] # HERE\nbinding = "A"', "each services entry needs service"],
+    ['compatibility_flags = [1] # HERE', "compatibility_flags must be an array of strings"],
+  ])("is the setting's in wrangler.toml, or its table's when it's missing: %j", (text, message) => {
+    const toml = `# A Worker.\nmain = "w.ts"\n${text}\n`;
+    expect(failure("wrangler.toml", toml)).toBe(`wrangler.toml line ${here(toml)}: ${message}`);
+  });
+
+  test.each([
+    ['"r2_buckets": [\n  { "binding": "A" },\n  { // HERE\n    "bucket_name": "b"\n  },\n]', "each r2_buckets entry needs binding"],
+    ['"r2_buckets": [{\n  "bucket_name": "b",\n  "binding": 1, // HERE\n}]', "each r2_buckets entry needs binding"],
+    ['"r2_buckets": [{\n  "binding": "A",\n  "bucket_name": null // HERE\n}]', "r2_buckets entry bucket_name can't be null"],
+    ['"r2_buckets": // HERE\n  "b"', "r2_buckets must be an array of tables"],
+    ['"kv_namespaces": [{ "binding": "A" }],\n"r2_buckets": [{ "binding": "A" }] // HERE', "binding A is declared twice"],
+    ['"queues": {\n  "consumers": [\n    { "queue": "q" },\n    { "queue": "q",\n      "max_batch_size": 0 } // HERE\n  ]\n}', "queues.consumers max_batch_size must be a positive integer, got 0"],
+    ['"durable_objects": {\n  "bindings": [\n    { "class_name": "A" } // HERE\n  ]\n}', "each durable_objects binding needs name and class_name"],
+    ['"durable_objects": {\n  "bindings": [\n    {\n      "class_name": "A",\n      "name": 123 // HERE\n    }\n  ]\n}', "each durable_objects binding needs name and class_name"],
+    // What only looks like a key, a table or the end of one.
+    ['"vars": { "A": "{ \\"vars\\": [", "B": ["}", [], {}, 1], "C\\"": {} },\n/* "workflows": [\n */ "workflows": [1] // HERE', "workflows must be an array of tables"],
+    ['"compatibility\\u005fflags": 1 // HERE', "compatibility_flags must be an array of strings"],
+    // The last of a repeated key is the one read.
+    ['"services": [{ "binding": "A" }],\n"services": "a",\n"services": [\n  { "binding": "A" } // HERE\n]', "each services entry needs service"],
+    ['"services": [{ "service": "a", "binding": 1 }],\n"services": [{}] // HERE', "each services entry needs binding"],
+  ])("is the setting's in wrangler.jsonc, or its table's when it's missing: %j", (text, message) => {
+    const jsonc = `/* A\n   Worker. */ {\n"main": "w.ts",\n${text}\n}\n`;
+    const expected = `wrangler.jsonc line ${here(jsonc)}: ${message}`;
+    expect(failure("wrangler.jsonc", jsonc)).toBe(expected);
+    expect(failure("wrangler.jsonc", `\uFEFF${jsonc.replaceAll("\n", "\r\n")}`)).toBe(expected);
+    expect(failure("wrangler.jsonc", jsonc.replaceAll("\n", "\r"))).toBe(expected);
+  });
+
+  test("is left out when nothing in the file is at fault, or there is no file", () => {
+    expect(failure("wrangler.toml", '\nname = "a"\n')).toBe('wrangler.toml: needs main = "<entry module>"');
+    expect(failure("wrangler.jsonc", '\n{\n  "name": "a"\n}')).toBe('wrangler.jsonc: needs main = "<entry module>"');
+    expect(failure("wrangler.toml", '\nname = "a"\nmain = ""\n')).toBe('wrangler.toml line 3: needs main = "<entry module>"');
+    const dir = tempDir();
+    const toml = join(dir, "wrangler.toml");
+    writeFileSync(toml, 'name = "a"\nmain = "w.ts"\n');
+    expect(() => loadWrangler(toml, { main: "   " })).toThrow('wrangler.toml: needs main = "<entry module>"');
+    expect(() => wranglerConfig({ main: "w.ts", r2_buckets: [{}] }, "/")).toThrow(new TomlError("each r2_buckets entry needs binding", null));
+  });
+});
+
 describe("cloudflare() duplicate binding names", () => {
   const cases: {
     name: string;
@@ -428,6 +507,15 @@ describe("cloudflare() duplicate binding names", () => {
       duplicate: "DB",
     },
     {
+      name: "a bindings option colliding with an R2 bucket in wrangler.toml",
+      toml: (dir) => {
+        writeBoxWorker(join(dir, "worker.ts"));
+        return 'main = "./worker.ts"\n[[r2_buckets]]\nbinding = "BUCKET"\n';
+      },
+      opts: (_dir, toml) => ({ wrangler: toml, bindings: [{ name: "BUCKET", className: "Box" }] }),
+      duplicate: "BUCKET",
+    },
+    {
       name: "a bindings option colliding with a queue producer in wrangler.toml",
       toml: (dir) => {
         writeBoxWorker(join(dir, "worker.ts"));
@@ -444,6 +532,15 @@ describe("cloudflare() duplicate binding names", () => {
       },
       opts: (_dir, toml) => ({ wrangler: toml, bindings: [{ name: "API", className: "Box" }] }),
       duplicate: "API",
+    },
+    {
+      name: "a bindings option colliding with a var in wrangler.toml",
+      toml: (dir) => {
+        writeBoxWorker(join(dir, "worker.ts"));
+        return 'main = "./worker.ts"\n[vars]\nBOX = "v"\n';
+      },
+      opts: (_dir, toml) => ({ wrangler: toml, bindings: [{ name: "BOX", className: "Box" }] }),
+      duplicate: "BOX",
     },
     {
       name: "a bindings option colliding with a Workflow in wrangler.toml",
@@ -475,6 +572,7 @@ describe("cloudflare() duplicate binding names", () => {
       },
       { name: "KV", body: '[[kv_namespaces]]\nbinding = "KV"\n[[kv_namespaces]]\nbinding = "KV"\n' },
       { name: "DB", body: '[[d1_databases]]\nbinding = "DB"\n[[d1_databases]]\nbinding = "DB"\n' },
+      { name: "BUCKET", body: '[[r2_buckets]]\nbinding = "BUCKET"\n[[r2_buckets]]\nbinding = "BUCKET"\n' },
       { name: "JOBS", body: '[[queues.producers]]\nbinding = "JOBS"\nqueue = "jobs"\n[[queues.producers]]\nbinding = "JOBS"\nqueue = "jobs"\n' },
       { name: "API", body: '[[services]]\nbinding = "API"\nservice = "payments"\n[[services]]\nbinding = "API"\nservice = "payments"\n' },
       { name: "SIGNUP", body: '[[workflows]]\nbinding = "SIGNUP"\n[[workflows]]\nbinding = "SIGNUP"\n' },
