@@ -18,8 +18,8 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 use tear_det::{
-    DetConfig, DetEnv, DetMode, EngineKind, NetPolicy, TearShm, TimerMode, TEAR_DEFAULT_EPOCH_NS,
-    TEAR_NET_STRICT_ALL,
+    libtear_det_path, tear_launch_path, DetConfig, DetEnv, DetMode, EngineKind, NetPolicy, TearShm,
+    TimerMode, TEAR_DEFAULT_EPOCH_NS, TEAR_NET_STRICT_ALL,
 };
 
 struct LocalEchoServer {
@@ -394,10 +394,40 @@ extern "system" {
         pi: *mut ProcessInformation,
     ) -> i32;
     fn SetEnvironmentVariableW(name: *const u16, val: *const u16) -> i32;
+    fn GetEnvironmentStringsW() -> *mut u16;
+    fn FreeEnvironmentStringsW(p: *mut u16) -> i32;
     fn WaitForSingleObject(handle: isize, ms: u32) -> u32;
     fn GetExitCodeProcess(handle: isize, code: *mut u32) -> i32;
     fn CloseHandle(handle: isize) -> i32;
     fn GetLastError() -> u32;
+}
+
+fn read_raw_env_entries() -> Vec<String> {
+    let mut out = Vec::new();
+    let blk = unsafe { GetEnvironmentStringsW() };
+    assert!(!blk.is_null(), "GetEnvironmentStringsW failed");
+    unsafe {
+        let mut p = blk;
+        while *p != 0 {
+            let mut len = 0usize;
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            let slice = core::slice::from_raw_parts(p, len);
+            out.push(String::from_utf16_lossy(slice));
+            p = p.add(len + 1);
+        }
+        FreeEnvironmentStringsW(blk);
+    }
+    out
+}
+
+fn count_raw_env_key(entries: &[String], key: &str) -> usize {
+    let pfx = format!("{}=", key.to_ascii_uppercase());
+    entries
+        .iter()
+        .filter(|e| e.to_ascii_uppercase().starts_with(&pfx))
+        .count()
 }
 
 fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -462,6 +492,15 @@ fn run_child(blocked_port: u16, allowed_port: u16, out_path: &str) {
         let v = env::var(k).unwrap_or_else(|_| "<UNSET>".to_owned());
         lines.push(format!("{k}={v}"));
     }
+    let raw_entries = read_raw_env_entries();
+    lines.push(format!(
+        "RAW_COUNT_TEAR_NET_STRICT={}",
+        count_raw_env_key(&raw_entries, "TEAR_NET_STRICT")
+    ));
+    lines.push(format!(
+        "RAW_COUNT_TEAR_ALLOW_LOOPBACK_PORTS={}",
+        count_raw_env_key(&raw_entries, "TEAR_ALLOW_LOOPBACK_PORTS")
+    ));
     fs::write(out_path, lines.join("\n")).expect("write child result");
 }
 
@@ -504,6 +543,26 @@ fn main() {
         let blocked_port: u16 = args[2].parse().unwrap();
         let allowed_port: u16 = args[3].parse().unwrap();
         run_child(blocked_port, allowed_port, &args[4]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--launch-raw") {
+        let target_cmd = &args[2];
+        let mut entries: Vec<String> = read_raw_env_entries()
+            .into_iter()
+            .filter(|e| {
+                let u = e.to_ascii_uppercase();
+                !u.starts_with("TEAR_NET_STRICT=") && !u.starts_with("TEAR_ALLOW_LOOPBACK_PORTS=")
+            })
+            .collect();
+        for kv in &args[3..] {
+            entries.push(kv.clone());
+        }
+        let mut env_w = build_wide_env(&entries);
+        spawn_with_env(
+            target_cmd,
+            CREATE_UNICODE_ENVIRONMENT,
+            env_w.as_mut_ptr().cast(),
+        );
         return;
     }
 
@@ -722,6 +781,18 @@ fn main() {
                 CREATE_UNICODE_ENVIRONMENT,
                 env_w.as_mut_ptr().cast(),
             );
+        }
+        "null_dup_env" => {
+            let raw = read_raw_env_entries();
+            assert!(
+                count_raw_env_key(&raw, "TEAR_NET_STRICT") >= 2,
+                "parent PEB must contain duplicate TEAR_NET_STRICT entries before env=NULL spawn: {raw:?}"
+            );
+            assert!(
+                count_raw_env_key(&raw, "TEAR_ALLOW_LOOPBACK_PORTS") >= 2,
+                "parent PEB must contain duplicate TEAR_ALLOW_LOOPBACK_PORTS entries before env=NULL spawn: {raw:?}"
+            );
+            spawn_with_env(&cmd_line, 0, ptr::null_mut());
         }
         "no_child_preload" => {
             let mut entries = base;
@@ -1235,4 +1306,188 @@ fn windows_createprocess_unicode_ansi_and_null_env_propagate_policy_and_block_do
         assert_eq!(kv.get("BLOCKED").map(String::as_str), Some("ERR:10051"));
         assert_eq!(kv.get("ALLOWED").map(String::as_str), Some("OK"));
     }
+
+    // 13. [PR #654 #1] 32..63-char padded ports & boolean flags accepted by env_u64 must
+    //     propagate cleanly (canonical ports, no TEAR_UDP_PORT contamination, full 64-char flags)
+    {
+        let out_file = dir.path().join("out_padded_ports.txt");
+        let wrong_udp_port = distinct_port(
+            47250,
+            &[
+                blocked.port,
+                allowed.port,
+                switch_port,
+                udp_switch_port,
+                link_port,
+            ],
+        );
+        let pad_switch = format!("{}{}", " ".repeat(35), switch_port);
+        let pad_udp_switch = format!("{}{}", " ".repeat(35), udp_switch_port);
+        let pad_link = format!("{}{}", " ".repeat(35), link_port);
+        let pad_single_worker = format!("{}1", " ".repeat(35));
+        assert!((32..64).contains(&pad_switch.len()));
+        assert!((32..64).contains(&pad_udp_switch.len()));
+        assert!((32..64).contains(&pad_link.len()));
+        assert!((32..64).contains(&pad_single_worker.len()));
+
+        let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+            .expect("create shm");
+        let mut cfg = DetConfig::for_engine(EngineKind::Generic, 7);
+        cfg.net_policy = NetPolicy::LoopbackOnly;
+        let det_env = DetEnv::build(&cfg, Some(shm.path()));
+        let mut cmd = det_env.build_command(
+            &bin,
+            &[
+                "unicode_minimal".to_owned(),
+                blocked.port.to_string(),
+                allowed.port.to_string(),
+                out_file.to_string_lossy().into_owned(),
+            ],
+        );
+        cmd.env("TEAR_ALLOW_LOOPBACK_PORTS", allowed.port.to_string())
+            .env("TEAR_SWITCH_PORT", &pad_switch)
+            .env("TEAR_UDP_SWITCH_PORT", &pad_udp_switch)
+            .env("TEAR_UDP_PORT", wrong_udp_port.to_string())
+            .env("TEAR_LINK_PORT", &pad_link)
+            .env("TEAR_SINGLE_WORKER", &pad_single_worker);
+        let out = cmd.output().expect("run padded ports probe");
+        assert!(
+            out.status.success(),
+            "padded ports probe failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let kv = parse_kv(&std::fs::read_to_string(&out_file).expect("read out"));
+        assert_eq!(
+            kv.get("TEAR_SWITCH_PORT").map(String::as_str),
+            Some(switch_port.to_string().as_str()),
+            "32..63-char padded TEAR_SWITCH_PORT must propagate canonically: {kv:?}"
+        );
+        assert_eq!(
+            kv.get("TEAR_UDP_SWITCH_PORT").map(String::as_str),
+            Some(udp_switch_port.to_string().as_str()),
+            "32..63-char padded TEAR_UDP_SWITCH_PORT must propagate canonically: {kv:?}"
+        );
+        assert_eq!(
+            kv.get("TEAR_UDP_PORT").map(String::as_str),
+            Some("<UNSET>"),
+            "TEAR_UDP_PORT must NOT be saved when TEAR_UDP_SWITCH_PORT was active: {kv:?}"
+        );
+        assert_eq!(
+            kv.get("TEAR_LINK_PORT").map(String::as_str),
+            Some(link_port.to_string().as_str()),
+            "32..63-char padded TEAR_LINK_PORT must propagate canonically: {kv:?}"
+        );
+        assert_eq!(
+            kv.get("TEAR_SINGLE_WORKER").map(String::as_str),
+            Some(pad_single_worker.as_str()),
+            "32..63-char padded TEAR_SINGLE_WORKER must survive save_env_w(..., 64): {kv:?}"
+        );
+        assert_eq!(kv.get("BLOCKED").map(String::as_str), Some("ERR:10051"));
+        assert_eq!(kv.get("ALLOWED").map(String::as_str), Some("OK"));
+
+        // Separate subcheck for 36-char padded TEAR_NET_PASSTHROUGH_EXT
+        let out_pt = dir.path().join("out_padded_passthrough.txt");
+        let pad_pt = format!("{}1", " ".repeat(35));
+        let shm_pt = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+            .expect("create shm");
+        let det_pt = DetEnv::build(&cfg, Some(shm_pt.path()));
+        let mut cmd_pt = det_pt.build_command(
+            &bin,
+            &[
+                "unicode_minimal".to_owned(),
+                blocked.port.to_string(),
+                allowed.port.to_string(),
+                out_pt.to_string_lossy().into_owned(),
+            ],
+        );
+        cmd_pt.env("TEAR_NET_PASSTHROUGH_EXT", &pad_pt);
+        let out2 = cmd_pt.output().expect("run padded passthrough probe");
+        assert!(
+            out2.status.success(),
+            "padded passthrough probe failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        let kv2 = parse_kv(&std::fs::read_to_string(&out_pt).expect("read out_pt"));
+        assert_eq!(
+            kv2.get("TEAR_NET_PASSTHROUGH_EXT").map(String::as_str),
+            Some(pad_pt.as_str()),
+            "32..63-char padded TEAR_NET_PASSTHROUGH_EXT must propagate to child: {kv2:?}"
+        );
+        assert_eq!(
+            kv2.get("BLOCKED").map(String::as_str),
+            Some("OK"),
+            "child inheriting parent's padded TEAR_NET_PASSTHROUGH_EXT must observe passthrough: {kv2:?}"
+        );
+    }
+}
+
+#[test]
+fn windows_null_env_fast_path_deduplicates_duplicate_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = compile_win_probe(dir.path());
+    let blocked = LocalEchoServer::start();
+    let allowed = LocalEchoServer::start();
+
+    // [PR #654 #3] env == NULL fast path must detect and deduplicate duplicate
+    // TEAR_NET_STRICT (1 then 2 -> max 2) and duplicate locked policy vars in parent PEB
+    let out_file = dir.path().join("out_null_dup_env.txt");
+    let shm = TearShm::create_temp(7, TEAR_DEFAULT_EPOCH_NS, DetMode::Patch, TimerMode::Off)
+        .expect("create shm");
+    let dll = libtear_det_path().expect("tear_det.dll path");
+    let launcher = tear_launch_path().expect("tear_launch.exe path");
+    let launch_cmd = format!(
+        "\"{}\" --dll \"{}\" --shm \"{}\" -- \"{}\" null_dup_env {} {} \"{}\"",
+        launcher.display(),
+        dll.display(),
+        shm.path().display(),
+        bin.display(),
+        blocked.port,
+        allowed.port,
+        out_file.display()
+    );
+    let out = Command::new(&bin)
+        .args([
+            "--launch-raw".to_owned(),
+            launch_cmd,
+            "TEAR_NET_STRICT=1".to_owned(),
+            "tear_net_strict=2".to_owned(),
+            format!("TEAR_ALLOW_LOOPBACK_PORTS={}", allowed.port),
+            format!("tear_allow_loopback_ports={}", blocked.port),
+        ])
+        .output()
+        .expect("run null_dup_env via --launch-raw");
+    assert!(
+        out.status.success(),
+        "null_dup_env failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let kv = parse_kv(&std::fs::read_to_string(&out_file).expect("read out_null_dup_env"));
+    assert_eq!(
+        kv.get("RAW_COUNT_TEAR_NET_STRICT").map(String::as_str),
+        Some("1"),
+        "env==NULL must deduplicate TEAR_NET_STRICT entries: {kv:?}"
+    );
+    assert_eq!(
+        kv.get("TEAR_NET_STRICT").map(String::as_str),
+        Some("2"),
+        "env==NULL must take max(1, 2) = 2 across duplicate TEAR_NET_STRICT entries: {kv:?}"
+    );
+    assert_eq!(
+        kv.get("BLOCKED").map(String::as_str),
+        Some("ERR:10051"),
+        "deduplicated TEAR_NET_STRICT=2 must block unallowlisted loopback: {kv:?}"
+    );
+    assert_eq!(
+        kv.get("RAW_COUNT_TEAR_ALLOW_LOOPBACK_PORTS")
+            .map(String::as_str),
+        Some("1"),
+        "env==NULL must deduplicate TEAR_ALLOW_LOOPBACK_PORTS entries: {kv:?}"
+    );
+    assert_eq!(
+        kv.get("TEAR_ALLOW_LOOPBACK_PORTS").map(String::as_str),
+        Some(allowed.port.to_string().as_str()),
+        "env==NULL must keep only parent's primary TEAR_ALLOW_LOOPBACK_PORTS: {kv:?}"
+    );
+    assert_eq!(kv.get("ALLOWED").map(String::as_str), Some("OK"));
 }

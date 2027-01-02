@@ -367,11 +367,13 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
     let build_env = extract_fn_body(WIN_C, "static LPVOID build_env_with_shm(");
     assert!(
         build_env.contains("BOOL inherit_on_null")
-            && build_env
-                .contains("if (inherit_on_null && has_shm && all_req && !has_seed && !has_tmode) return NULL;")
+            && build_env.contains("BOOL *out_failed")
             && build_env.contains("GetEnvironmentStringsW()")
-            && build_env.contains("CREATE_UNICODE_ENVIRONMENT"),
-        "build_env_with_shm must materialize GetEnvironmentStringsW() with CREATE_UNICODE_ENVIRONMENT when !env && !inherit_on_null"
+            && build_env.contains("FreeEnvironmentStringsW(cur)")
+            && build_env.contains("CREATE_UNICODE_ENVIRONMENT")
+            && build_env.contains("if (inherit_on_null && !need_shm")
+            && build_env.contains("if (out_failed) *out_failed = TRUE;"),
+        "build_env_with_shm must scan GetEnvironmentStringsW(), materialize CREATE_UNICODE_ENVIRONMENT when !env && !inherit_on_null, and fail closed via out_failed"
     );
 
     let finish = extract_fn_body(WIN_C, "static void finish_child_process_inject(");
@@ -391,19 +393,19 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
     for (fn_sig, inherit_arg) in [
         (
             "DECL(BOOL, CreateProcessW,",
-            "build_env_with_shm(env, fl, &child_fl, TRUE)",
+            "build_env_with_shm(env, fl, &child_fl, TRUE, &env_failed)",
         ),
         (
             "DECL(BOOL, CreateProcessAsUserW,",
-            "build_env_with_shm(env, fl, &child_fl, TRUE)",
+            "build_env_with_shm(env, fl, &child_fl, TRUE, &env_failed)",
         ),
         (
             "DECL(BOOL, CreateProcessWithTokenW,",
-            "build_env_with_shm(env, fl, &child_fl, FALSE)",
+            "build_env_with_shm(env, fl, &child_fl, FALSE, &env_failed)",
         ),
         (
             "DECL(BOOL, CreateProcessWithLogonW,",
-            "build_env_with_shm(env, fl, &child_fl, FALSE)",
+            "build_env_with_shm(env, fl, &child_fl, FALSE, &env_failed)",
         ),
     ] {
         let body = extract_fn_body(WIN_C, fn_sig);
@@ -420,6 +422,10 @@ fn r4_47_windows_child_process_injection_variants_and_error_handling() {
         assert!(
             body.contains(inherit_arg),
             "{fn_sig} must call {inherit_arg}"
+        );
+        assert!(
+            body.contains("if (env_failed)") && body.contains("return FALSE;"),
+            "{fn_sig} must fail closed when build_env_with_shm reports env_failed"
         );
         assert!(
             body.contains("finish_child_process_inject("),

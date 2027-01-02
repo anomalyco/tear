@@ -2135,8 +2135,8 @@ static wchar_t g_saved_unix_switch[256];
 static wchar_t g_saved_data_dir[4096];
 static wchar_t g_saved_shared_dir[4096];
 static wchar_t g_saved_ossl_mode[64];
-static wchar_t g_saved_single_worker[32];
-static wchar_t g_saved_net_passthrough_ext[32];
+static wchar_t g_saved_single_worker[64];
+static wchar_t g_saved_net_passthrough_ext[64];
 static wchar_t g_saved_hooks_off[256];
 static wchar_t g_saved_hooks_on[256];
 
@@ -2147,21 +2147,6 @@ static void save_env_w(const wchar_t *name, wchar_t *dst, size_t cap) {
     if (n == 0 || n >= (DWORD)cap) {
         dst[0] = 0;
     }
-}
-
-static int env_equals_w(const wchar_t *name, const wchar_t *expected) {
-    size_t elen = wcslen(expected);
-    wchar_t stack_buf[512];
-    if (elen + 1 <= 512) {
-        DWORD n = GetEnvironmentVariableW(name, stack_buf, 512);
-        return n == (DWORD)elen && wcscmp(stack_buf, expected) == 0;
-    }
-    wchar_t *heap_buf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (elen + 2) * sizeof(wchar_t));
-    if (!heap_buf) return 0;
-    DWORD n = GetEnvironmentVariableW(name, heap_buf, (DWORD)(elen + 2));
-    int eq = (n == (DWORD)elen && wcscmp(heap_buf, expected) == 0);
-    HeapFree(GetProcessHeap(), 0, heap_buf);
-    return eq;
 }
 
 static int is_c_space_w(wchar_t c) {
@@ -2217,8 +2202,9 @@ static int child_shm_path_matches_saved_a(const char *child) {
     int n = MultiByteToWideChar(CP_ACP, 0, child, -1, w, 4096);
     return n > 0 && _wcsicmp(w, g_shm_path_saved) == 0;
 }
-static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inherit_on_null) {
+static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inherit_on_null, BOOL *out_failed) {
     *out_fl = fl;
+    if (out_failed) *out_failed = FALSE;
     int have_saved_shm = (g_shm_path_saved[0] != 0);
     static const wchar_t pfx_w[] = L"TEAR_SHM_PATH=";
     const size_t pfx_w_len = 14;
@@ -2293,7 +2279,7 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
     int pol_force[N_POL] = {0};
     for (size_t i = 0; i < N_POL; i++) {
         if (pol[i].lock_mode == LOCK_ALWAYS ||
-            (pol[i].lock_mode == LOCK_ISOLATION && (pol[i].val_w[0] != 0 || parent_strict >= TEAR_NET_STRICT_ALL))) {
+            (pol[i].lock_mode == LOCK_ISOLATION && (pol[i].val_w[0] != 0 || parent_strict >= (int)TEAR_NET_STRICT_ALL))) {
             pol_force[i] = 1;
         }
     }
@@ -2302,55 +2288,54 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
         pol_force[POL_UDP_PORT] = 1;
     }
     if (!env) {
-        int has_shm = !have_saved_shm || (GetEnvironmentVariableW(L"TEAR_SHM_PATH", NULL, 0) > 0);
-        int has_tzdir = GetEnvironmentVariableW(L"TZDIR", NULL, 0) > 0;
-        int has_seed = GetEnvironmentVariableW(L"TEAR_SEED", NULL, 0) > 0;
-        int has_tmode = GetEnvironmentVariableW(L"TEAR_TIMER_MODE", NULL, 0) > 0;
-        int all_req = !has_tzdir;
-        for (size_t i = 0; all_req && i < n_req; i++) {
-            if (GetEnvironmentVariableW(req_w[i].name, NULL, 0) == 0) all_req = 0;
-        }
-        if (all_req) {
-            wchar_t cur_s[32];
-            DWORD cn = GetEnvironmentVariableW(L"TEAR_NET_STRICT", cur_s, 32);
-            if (parent_strict > 0) {
-                if (cn != 1 || (cur_s[0] != L'1' && cur_s[0] != L'2') || (cur_s[0] - L'0') < parent_strict) all_req = 0;
-            } else if (cn > 0) {
-                if (cn != 1 || (cur_s[0] != L'0' && cur_s[0] != L'1' && cur_s[0] != L'2')) all_req = 0;
-            }
-        }
-        for (size_t i = 0; all_req && i < N_POL; i++) {
-            if (pol_force[i]) {
-                if (pol[i].val_w[0]) {
-                    if (!env_equals_w(pol[i].name_w, pol[i].val_w)) all_req = 0;
-                } else {
-                    if (GetEnvironmentVariableW(pol[i].name_w, NULL, 0) > 0) all_req = 0;
-                }
-            } else if (pol[i].val_w[0]) {
-                if (GetEnvironmentVariableW(pol[i].name_w, NULL, 0) <= 1) all_req = 0;
-            }
-        }
-        if (inherit_on_null && has_shm && all_req && !has_seed && !has_tmode) return NULL;
         LPWCH cur = GetEnvironmentStringsW();
-        if (!cur) return NULL;
+        if (!cur) {
+            DWORD e = GetLastError();
+            if (!e) e = ERROR_NOT_ENOUGH_MEMORY;
+            if (out_failed) *out_failed = TRUE;
+            SetLastError(e);
+            return NULL;
+        }
         size_t total = 0;
         int found_shm = 0;
         const wchar_t *child_shm_val = NULL;
+        int has_tzdir = 0;
+        int has_shm_env_entry = 0;
+        int strict_entries = 0;
+        int strict_noncanonical = 0;
         int child_max_strict = 0;
         int found_req[6] = {0, 0, 0, 0, 0, 0};
         int found_pol[N_POL] = {0};
+        int pol_entries[N_POL] = {0};
+        int pol_mismatch = 0;
         for (const wchar_t *p = cur; *p; p += wcslen(p) + 1) {
+            if (_wcsnicmp(p, L"TZDIR=", 6) == 0) has_tzdir = 1;
+            if (_wcsnicmp(p, L"TEAR_SEED=", 10) == 0 || _wcsnicmp(p, L"TEAR_TIMER_MODE=", 16) == 0) {
+                has_shm_env_entry = 1;
+            }
             if (_wcsnicmp(p, pfx_w, pfx_w_len) == 0) {
                 found_shm = 1;
                 if (!child_shm_val) child_shm_val = p + pfx_w_len;
             }
             if (_wcsnicmp(p, strict_pfx_w, strict_pfx_len) == 0) {
-                int sv = parse_net_strict_w(p + strict_pfx_len);
+                const wchar_t *sv_str = p + strict_pfx_len;
+                int sv = parse_net_strict_w(sv_str);
+                strict_entries++;
                 if (sv > child_max_strict) child_max_strict = sv;
+                if (!(sv_str[0] == (wchar_t)(L'0' + sv) && sv_str[1] == 0)) strict_noncanonical = 1;
             } else {
                 for (size_t i = 0; i < N_POL; i++) {
                     if (_wcsnicmp(p, pol[i].pfx_w, pol[i].pfx_len) == 0) {
-                        if (!pol_force[i] && (!pol[i].val_w[0] || p[pol[i].pfx_len] != 0)) {
+                        pol_entries[i]++;
+                        if (pol_force[i]) {
+                            if (!pol[i].val_w[0] ||
+                                wcscmp(p + pol[i].pfx_len, pol[i].val_w) != 0 ||
+                                pol_entries[i] > 1) {
+                                pol_mismatch = 1;
+                            }
+                        } else if (pol[i].val_w[0] && p[pol[i].pfx_len] == 0) {
+                            pol_mismatch = 1;
+                        } else {
                             found_pol[i] = 1;
                         }
                         break;
@@ -2365,8 +2350,28 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
         int final_strict = (parent_strict > child_max_strict) ? parent_strict : child_max_strict;
         int strip_shm_env = !found_shm || child_shm_path_matches_saved_w(child_shm_val);
         if (!have_saved_shm) strip_shm_env = 0;
+        int need_shm = have_saved_shm && !found_shm;
+        int strict_needs_rewrite = (final_strict > 0) &&
+            (strict_entries != 1 || strict_noncanonical || child_max_strict != final_strict);
+        int pol_needs_rewrite = pol_mismatch;
+        for (size_t i = 0; !pol_needs_rewrite && i < N_POL; i++) {
+            if (pol_force[i]) {
+                if (pol[i].val_w[0] && pol_entries[i] != 1) pol_needs_rewrite = 1;
+            } else if (pol[i].val_w[0] && !found_pol[i]) {
+                pol_needs_rewrite = 1;
+            }
+        }
+        int req_needs_rewrite = 0;
+        for (size_t i = 0; !req_needs_rewrite && i < n_req; i++) {
+            if (!found_req[i]) req_needs_rewrite = 1;
+        }
+        if (inherit_on_null && !need_shm && !has_tzdir && !(strip_shm_env && has_shm_env_entry) &&
+            !strict_needs_rewrite && !pol_needs_rewrite && !req_needs_rewrite) {
+            FreeEnvironmentStringsW(cur);
+            return NULL;
+        }
         size_t val_len = wcslen(g_shm_path_saved);
-        size_t add_len = (have_saved_shm && !found_shm) ? (pfx_w_len + val_len + 1) : 0;
+        size_t add_len = need_shm ? (pfx_w_len + val_len + 1) : 0;
         if (final_strict > 0) add_len += strict_pfx_len + 2;
         for (size_t i = 0; i < N_POL; i++) {
             int emit = pol_force[i] ? (pol[i].val_w[0] != 0) : (pol[i].val_w[0] != 0 && !found_pol[i]);
@@ -2379,7 +2384,11 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
         }
         wchar_t *buf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (total + add_len + 1) * sizeof(wchar_t));
         if (!buf) {
+            DWORD e = GetLastError();
+            if (!e) e = ERROR_NOT_ENOUGH_MEMORY;
             FreeEnvironmentStringsW(cur);
+            if (out_failed) *out_failed = TRUE;
+            SetLastError(e);
             return NULL;
         }
         size_t pos = 0;
@@ -2399,14 +2408,14 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
             memcpy(buf + pos, p, len * sizeof(wchar_t));
             pos += len;
         }
-        if (have_saved_shm && !found_shm) {
+        if (need_shm) {
             memcpy(buf + pos, pfx_w, pfx_w_len * sizeof(wchar_t));
             pos += pfx_w_len;
             memcpy(buf + pos, g_shm_path_saved, (val_len + 1) * sizeof(wchar_t));
             pos += val_len + 1;
         }
         if (final_strict > 0) {
-            const wchar_t *s_kv = (final_strict >= TEAR_NET_STRICT_ALL) ? L"TEAR_NET_STRICT=2" : L"TEAR_NET_STRICT=1";
+            const wchar_t *s_kv = (final_strict >= (int)TEAR_NET_STRICT_ALL) ? L"TEAR_NET_STRICT=2" : L"TEAR_NET_STRICT=1";
             memcpy(buf + pos, s_kv, (strict_pfx_len + 2) * sizeof(wchar_t));
             pos += strict_pfx_len + 2;
         }
@@ -2493,7 +2502,13 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
         }
         if (add_len == 0 && !dropped_tzdir && !dropped_shm_env && !dropped_pol) return NULL;
         wchar_t *buf = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (total + add_len + 1) * sizeof(wchar_t));
-        if (!buf) return NULL;
+        if (!buf) {
+            DWORD e = GetLastError();
+            if (!e) e = ERROR_NOT_ENOUGH_MEMORY;
+            if (out_failed) *out_failed = TRUE;
+            SetLastError(e);
+            return NULL;
+        }
         size_t pos = 0;
         for (const wchar_t *p = (const wchar_t *)env; *p; p += wcslen(p) + 1) {
             if (_wcsnicmp(p, L"TZDIR=", 6) == 0) continue;
@@ -2518,7 +2533,7 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
             pos += val_len + 1;
         }
         if (final_strict > 0) {
-            const wchar_t *s_kv = (final_strict >= TEAR_NET_STRICT_ALL) ? L"TEAR_NET_STRICT=2" : L"TEAR_NET_STRICT=1";
+            const wchar_t *s_kv = (final_strict >= (int)TEAR_NET_STRICT_ALL) ? L"TEAR_NET_STRICT=2" : L"TEAR_NET_STRICT=1";
             memcpy(buf + pos, s_kv, (strict_pfx_len + 2) * sizeof(wchar_t));
             pos += strict_pfx_len + 2;
         }
@@ -2603,7 +2618,13 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
     size_t add_len = 0;
     if (have_saved_shm && !found_shm) {
         need = WideCharToMultiByte(CP_ACP, 0, g_shm_path_saved, -1, NULL, 0, NULL, NULL);
-        if (need <= 0) return NULL;
+        if (need <= 0) {
+            DWORD e = GetLastError();
+            if (!e) e = ERROR_NO_UNICODE_TRANSLATION;
+            if (out_failed) *out_failed = TRUE;
+            SetLastError(e);
+            return NULL;
+        }
         add_len += pfx_a_len + (size_t)need;
     }
     if (final_strict > 0) add_len += strict_pfx_len + 2;
@@ -2611,10 +2632,15 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
         int emit = pol_force[i] ? (pol[i].val_w[0] != 0) : (pol[i].val_w[0] != 0 && !found_pol[i]);
         if (emit) {
             int pn = WideCharToMultiByte(CP_ACP, 0, pol[i].val_w, -1, NULL, 0, NULL, NULL);
-            if (pn > 0) {
-                pol_need[i] = pn;
-                add_len += pol[i].pfx_len + (size_t)pn;
+            if (pn <= 0) {
+                DWORD e = GetLastError();
+                if (!e) e = ERROR_NO_UNICODE_TRANSLATION;
+                if (out_failed) *out_failed = TRUE;
+                SetLastError(e);
+                return NULL;
             }
+            pol_need[i] = pn;
+            add_len += pol[i].pfx_len + (size_t)pn;
         }
     }
     for (size_t i = 0; i < n_req; i++) {
@@ -2622,7 +2648,13 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
     }
     if (add_len == 0 && !dropped_tzdir && !dropped_shm_env && !dropped_pol) return NULL;
     char *buf = (char *)HeapAlloc(GetProcessHeap(), 0, total + add_len + 1);
-    if (!buf) return NULL;
+    if (!buf) {
+        DWORD e = GetLastError();
+        if (!e) e = ERROR_NOT_ENOUGH_MEMORY;
+        if (out_failed) *out_failed = TRUE;
+        SetLastError(e);
+        return NULL;
+    }
     size_t pos = 0;
     for (const char *p = (const char *)env; *p; p += strlen(p) + 1) {
         if (_strnicmp(p, "TZDIR=", 6) == 0) continue;
@@ -2643,11 +2675,19 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
     if (have_saved_shm && !found_shm) {
         memcpy(buf + pos, pfx_a, pfx_a_len);
         pos += pfx_a_len;
-        WideCharToMultiByte(CP_ACP, 0, g_shm_path_saved, -1, buf + pos, need, NULL, NULL);
-        pos += (size_t)need;
+        int written = WideCharToMultiByte(CP_ACP, 0, g_shm_path_saved, -1, buf + pos, need, NULL, NULL);
+        if (written <= 0 || written > need) {
+            DWORD e = GetLastError();
+            if (!e) e = ERROR_NO_UNICODE_TRANSLATION;
+            HeapFree(GetProcessHeap(), 0, buf);
+            if (out_failed) *out_failed = TRUE;
+            SetLastError(e);
+            return NULL;
+        }
+        pos += (size_t)written;
     }
     if (final_strict > 0) {
-        const char *s_kv = (final_strict >= TEAR_NET_STRICT_ALL) ? "TEAR_NET_STRICT=2" : "TEAR_NET_STRICT=1";
+        const char *s_kv = (final_strict >= (int)TEAR_NET_STRICT_ALL) ? "TEAR_NET_STRICT=2" : "TEAR_NET_STRICT=1";
         memcpy(buf + pos, s_kv, strict_pfx_len + 2);
         pos += strict_pfx_len + 2;
     }
@@ -2655,8 +2695,16 @@ static LPVOID build_env_with_shm(LPVOID env, DWORD fl, DWORD *out_fl, BOOL inher
         if (pol_need[i] > 0) {
             memcpy(buf + pos, pol[i].pfx_a, pol[i].pfx_len);
             pos += pol[i].pfx_len;
-            WideCharToMultiByte(CP_ACP, 0, pol[i].val_w, -1, buf + pos, pol_need[i], NULL, NULL);
-            pos += (size_t)pol_need[i];
+            int written = WideCharToMultiByte(CP_ACP, 0, pol[i].val_w, -1, buf + pos, pol_need[i], NULL, NULL);
+            if (written <= 0 || written > pol_need[i]) {
+                DWORD e = GetLastError();
+                if (!e) e = ERROR_NO_UNICODE_TRANSLATION;
+                HeapFree(GetProcessHeap(), 0, buf);
+                if (out_failed) *out_failed = TRUE;
+                SetLastError(e);
+                return NULL;
+            }
+            pos += (size_t)written;
         }
     }
     for (size_t i = 0; i < n_req; i++) {
@@ -2784,7 +2832,13 @@ DECL(BOOL, CreateProcessW, (LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, L
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
     DWORD child_fl = fl;
-    LPVOID patched_env = build_env_with_shm(env, fl, &child_fl, TRUE);
+    BOOL env_failed = FALSE;
+    LPVOID patched_env = build_env_with_shm(env, fl, &child_fl, TRUE, &env_failed);
+    if (env_failed) {
+        DWORD err = GetLastError();
+        SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     BOOL ok = Real_CreateProcessW(app, cmd, pa, ta, inh, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
@@ -2806,7 +2860,13 @@ DECL(BOOL, CreateProcessAsUserW, (HANDLE tok, LPCWSTR app, LPWSTR cmd, LPSECURIT
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
     DWORD child_fl = fl;
-    LPVOID patched_env = build_env_with_shm(env, fl, &child_fl, TRUE);
+    BOOL env_failed = FALSE;
+    LPVOID patched_env = build_env_with_shm(env, fl, &child_fl, TRUE, &env_failed);
+    if (env_failed) {
+        DWORD err = GetLastError();
+        SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     BOOL ok = Real_CreateProcessAsUserW(tok, app, cmd, pa, ta, inh, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
@@ -2828,7 +2888,13 @@ DECL(BOOL, CreateProcessWithTokenW, (HANDLE tok, DWORD logon_fl, LPCWSTR app, LP
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
     DWORD child_fl = fl;
-    LPVOID patched_env = build_env_with_shm(env, fl, &child_fl, FALSE);
+    BOOL env_failed = FALSE;
+    LPVOID patched_env = build_env_with_shm(env, fl, &child_fl, FALSE, &env_failed);
+    if (env_failed) {
+        DWORD err = GetLastError();
+        SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     BOOL ok = Real_CreateProcessWithTokenW(tok, logon_fl, app, cmd, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
@@ -2850,7 +2916,13 @@ DECL(BOOL, CreateProcessWithLogonW, (LPCWSTR user, LPCWSTR domain, LPCWSTR pass,
     PROCESS_INFORMATION local_pi;
     ZeroMemory(&local_pi, sizeof local_pi);
     DWORD child_fl = fl;
-    LPVOID patched_env = build_env_with_shm(env, fl, &child_fl, FALSE);
+    BOOL env_failed = FALSE;
+    LPVOID patched_env = build_env_with_shm(env, fl, &child_fl, FALSE, &env_failed);
+    if (env_failed) {
+        DWORD err = GetLastError();
+        SetLastError(err ? err : ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     BOOL ok = Real_CreateProcessWithLogonW(user, domain, pass, logon_fl, app, cmd, child_fl | CREATE_SUSPENDED, patched_env ? patched_env : env, cwd, si, &local_pi);
     DWORD err = ok ? 0 : GetLastError();
     if (patched_env) HeapFree(GetProcessHeap(), 0, patched_env);
@@ -4117,7 +4189,8 @@ static int env_has(const wchar_t *var, const char *group) {
 }
 static uint64_t env_u64(const wchar_t *var, uint64_t def) {
     wchar_t w[64];
-    if (!GetEnvironmentVariableW(var, w, 64)) return def;
+    DWORD n = GetEnvironmentVariableW(var, w, 64);
+    if (n == 0 || n >= 64) return def;
     return _wcstoui64(w, NULL, 0);
 }
 static int map_shm(void) {
@@ -4234,19 +4307,25 @@ static void init(HMODULE self) {
     g_ncpu = (DWORD)env_u64(L"TEAR_NCPU", 0);
     g_switch_port = (uint16_t)env_u64(L"TEAR_SWITCH_PORT", 0);
     if (g_switch_port) {
-        save_env_w(L"TEAR_SWITCH_PORT", g_saved_switch_port, sizeof(g_saved_switch_port) / sizeof(g_saved_switch_port[0]));
+        _snwprintf(g_saved_switch_port, sizeof(g_saved_switch_port) / sizeof(g_saved_switch_port[0]), L"%u", (unsigned)g_switch_port);
+        g_saved_switch_port[sizeof(g_saved_switch_port) / sizeof(g_saved_switch_port[0]) - 1] = 0;
     }
+    int udp_from_switch = 0;
     g_udp_switch_port = (uint16_t)env_u64(L"TEAR_UDP_SWITCH_PORT", 0);
     if (g_udp_switch_port) {
-        save_env_w(L"TEAR_UDP_SWITCH_PORT", g_saved_udp_switch_port, sizeof(g_saved_udp_switch_port) / sizeof(g_saved_udp_switch_port[0]));
+        udp_from_switch = 1;
+        _snwprintf(g_saved_udp_switch_port, sizeof(g_saved_udp_switch_port) / sizeof(g_saved_udp_switch_port[0]), L"%u", (unsigned)g_udp_switch_port);
+        g_saved_udp_switch_port[sizeof(g_saved_udp_switch_port) / sizeof(g_saved_udp_switch_port[0]) - 1] = 0;
     }
     if (!g_udp_switch_port) g_udp_switch_port = (uint16_t)env_u64(L"TEAR_UDP_PORT", 0);
-    if (g_udp_switch_port && !g_saved_udp_switch_port[0]) {
-        save_env_w(L"TEAR_UDP_PORT", g_saved_udp_port, sizeof(g_saved_udp_port) / sizeof(g_saved_udp_port[0]));
+    if (g_udp_switch_port && !udp_from_switch) {
+        _snwprintf(g_saved_udp_port, sizeof(g_saved_udp_port) / sizeof(g_saved_udp_port[0]), L"%u", (unsigned)g_udp_switch_port);
+        g_saved_udp_port[sizeof(g_saved_udp_port) / sizeof(g_saved_udp_port[0]) - 1] = 0;
     }
     g_link_port = (uint16_t)env_u64(L"TEAR_LINK_PORT", 0);
     if (g_link_port) {
-        save_env_w(L"TEAR_LINK_PORT", g_saved_link_port, sizeof(g_saved_link_port) / sizeof(g_saved_link_port[0]));
+        _snwprintf(g_saved_link_port, sizeof(g_saved_link_port) / sizeof(g_saved_link_port[0]), L"%u", (unsigned)g_link_port);
+        g_saved_link_port[sizeof(g_saved_link_port) / sizeof(g_saved_link_port[0]) - 1] = 0;
     }
     {
         wchar_t ns_buf[64];
