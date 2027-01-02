@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type CloudflareOptions } from "../src/index.ts";
 import { Rig, fixtureHost } from "./helpers.ts";
 
@@ -106,7 +107,7 @@ test("a class declared without SQLite storage, then renamed, has workerd's error
   const wrangler = join(dir, "wrangler.json");
   const bindings = ["Fid", "Bare"].map((c) => ({ name: c.toUpperCase(), class_name: c }));
   const migrations = [{ new_classes: ["Old", "Bare", "Over"] }, { deleted_classes: ["Bare"], new_sqlite_classes: ["New", "Newer"] }, { renamed_classes: [{ from: "New", to: "Bare" }, { from: "Newer", to: "Over" }] }, { renamed_classes: [{ from: "Old", to: "Fid" }] }];
-  writeFileSync(wrangler, JSON.stringify({ main: new URL("worker.ts", FIDELITY).pathname, durable_objects: { bindings }, migrations }));
+  writeFileSync(wrangler, JSON.stringify({ main: fileURLToPath(new URL("worker.ts", FIDELITY)), durable_objects: { bindings }, migrations }));
   await open({ wrangler });
   expect(rig.platform.wrangler.legacyClasses).toEqual(["Fid"]);
   for (const call of ["put", "list"]) {
