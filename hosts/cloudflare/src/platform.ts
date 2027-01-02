@@ -186,7 +186,7 @@ export type WorkerAction =
   | { readonly kind: "scheduled"; readonly cron?: string; readonly scheduledTime?: number };
 
 export interface CloudflareOptions {
-  /** `wrangler.toml`, `wrangler.jsonc` or `wrangler.json`: `main` (relative to the file), bindings and `vars`; a string path resolves from the working directory. */
+  /** `wrangler.toml`, `wrangler.jsonc` or `wrangler.json`: `main` (relative to the file), bindings and `vars`; a string path resolves from the working directory. R2 isn't emulated: `env` supplies a stand-in for each of its `r2_buckets`. */
   readonly wrangler?: string | URL;
   /** The Worker's module, instead of (or overriding) `wrangler`'s `main`. A string path resolves from the working directory; must be non-empty. */
   readonly main?: string | URL;
@@ -533,8 +533,10 @@ export class CloudflarePlatform implements PlatformAdapter {
     const durableObjects = [...(fromFile?.durableObjects ?? []), ...(this.opts.bindings ?? [])];
     const dup = duplicateBindingName([
       ...durableObjects.map((b) => b.name),
+      ...Object.keys(fromFile?.vars ?? {}),
       ...(fromFile?.kvNamespaces ?? []).map((b) => b.binding),
       ...(fromFile?.d1Databases ?? []).map((b) => b.binding),
+      ...(fromFile?.r2Buckets ?? []).map((b) => b.binding),
       ...(fromFile?.queueProducers ?? []).map((b) => b.binding),
       ...(fromFile?.services ?? []).map((b) => b.binding),
       ...(fromFile?.workflows ?? []),
@@ -547,6 +549,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       vars: fromFile?.vars ?? {},
       kvNamespaces: fromFile?.kvNamespaces ?? [],
       d1Databases: fromFile?.d1Databases ?? [],
+      r2Buckets: fromFile?.r2Buckets ?? [],
       queueProducers: fromFile?.queueProducers ?? [],
       queueConsumers: fromFile?.queueConsumers ?? [],
       services: fromFile?.services ?? [],
@@ -608,7 +611,7 @@ export class CloudflarePlatform implements PlatformAdapter {
       runtime: runtime instanceof EffectRuntimeAdapter ? wrapEffectShm(runtime, shm, slotOf, () => clock.nowNs()) : routeToWires(runtime, wires, shm, slotOf, () => clock.nowNs()),
       shm,
       wires,
-      extraEnv: {},
+      extraEnv: Object.create(null) as Record<string, unknown>,
       no: ++trials,
       loadedBefore: loadedModules(),
       isolates: new Map(),
@@ -653,10 +656,17 @@ export class CloudflarePlatform implements PlatformAdapter {
     // inside env() read the trial's virtual clock and seed instead of real OS time/entropy.
     if (this.opts.env !== undefined) {
       if (runtime instanceof EffectRuntimeAdapter) {
-        t.extraEnv = await runtime.within(this.workerNode, async () => this.opts.env!(ctx));
+        const wrapped = await runtime.within(this.workerNode, async () => ({ value: snapshotEnv(this.opts.env!(ctx)) }));
+        t.extraEnv = wrapped.value;
       } else {
-        const envRan = await t.runtime.run(this.workerNode, () => this.opts.env!(ctx), t.clock.nowNs());
-        t.extraEnv = envRan.done ? envRan.value : await envRan.result;
+        const envRan = await t.runtime.run(this.workerNode, () => ({ value: snapshotEnv(this.opts.env!(ctx)) }), t.clock.nowNs());
+        t.extraEnv = (envRan.done ? envRan.value : await envRan.result).value;
+      }
+    }
+    for (const { binding } of cfg.r2Buckets) {
+      const value = Object.hasOwn(t.extraEnv, binding) ? t.extraEnv[binding] : undefined;
+      if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+        throw new SystemFailure("defect", `r2_buckets binding ${binding} is missing: tear doesn't emulate R2, so supply a stand-in for it through the env option`);
       }
     }
     const mod = await this.isolate(t, "worker");
@@ -1330,7 +1340,10 @@ export class CloudflarePlatform implements PlatformAdapter {
       env[s.binding] = partialBinding(s.binding, supported, unsupported("a service binding's methods"));
     }
     // After those two, so a test can give a fake one that has what tear doesn't.
-    Object.assign(env, t.extraEnv);
+    // Define own properties rather than using Object.assign so a binding named `__proto__` doesn't mutate `env`'s prototype.
+    for (const key of Reflect.ownKeys(t.extraEnv)) {
+      Object.defineProperty(env, key, { value: t.extraEnv[key as string], writable: true, enumerable: true, configurable: true });
+    }
     for (const b of cfg.durableObjects) env[b.name] = this.namespace(t, b.className, wire);
     const ctx = this.bindingContext(t);
     for (const [binding, store] of t.kv) env[binding] = store.namespace(ctx);
@@ -2712,6 +2725,11 @@ export interface CloudflareHost {
   readonly dynamic: readonly string[];
   readonly preload?: readonly string[];
   serve(): Promise<void>;
+}
+
+/** Snapshots enumerable own properties of `raw` once onto a null-prototype object without prototype mutation. */
+function snapshotEnv(raw: unknown): Record<string, unknown> {
+  return Object.assign(Object.create(null) as Record<string, unknown>, raw);
 }
 
 /**

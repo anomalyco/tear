@@ -53,6 +53,7 @@ export {
   type KvBinding,
   type QueueConsumer,
   type QueueProducer,
+  type R2Binding,
   type ServiceBinding,
   type JsonTable,
   type JsonValue,
