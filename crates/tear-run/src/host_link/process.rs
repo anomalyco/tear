@@ -983,9 +983,19 @@ impl HostLink for ProcessLink {
                 command.env(k, v);
             }
         }
-        let child = command
-            .spawn()
-            .map_err(|e| spawn_error(&self.cmd.program, &e, &det_env.sandbox))?;
+        let child = command.spawn().map_err(|e| {
+            if command.get_program() == std::ffi::OsStr::new("\0")
+                && self.cmd.program != std::ffi::OsStr::new("\0")
+            {
+                return format!(
+                    "failed to spawn {:?}: Windows batch script path cannot be empty, end with \
+                     '\\', or contain double quotes or line breaks, and batch script arguments \
+                     cannot contain line breaks",
+                    self.cmd.program
+                );
+            }
+            spawn_error(&self.cmd.program, &e, &det_env.sandbox)
+        })?;
         child_ends.watch_child(&child);
         // The child's ends (and the log pipe's write end, held by `command`) must close here, so
         // the readers see end of file when the host exits.

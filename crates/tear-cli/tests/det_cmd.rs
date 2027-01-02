@@ -1634,3 +1634,160 @@ fn det_exec_reads_elf_headers_of_every_class_and_leaves_other_machines_to_the_ke
         }
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn det_exec_disables_aslr_on_windows_target() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir in target");
+    let src = dir.path().join("aslr_probe.rs");
+    let bin = dir.path().join("aslr_probe.exe");
+    std::fs::write(
+        &src,
+        r#"
+use std::ffi::c_void;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+    fn GetProcessMitigationPolicy(
+        h_process: *mut c_void,
+        mitigation_policy: u32,
+        lp_buffer: *mut c_void,
+        dw_length: usize,
+    ) -> i32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+}
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn OpenProcessToken(
+        process_handle: *mut c_void,
+        desired_access: u32,
+        token_handle: *mut *mut c_void,
+    ) -> i32;
+    fn GetTokenInformation(
+        token_handle: *mut c_void,
+        token_information_class: u32,
+        token_information: *mut c_void,
+        token_information_length: u32,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+fn main() {
+    const PROCESS_ASLR_POLICY: u32 = 1;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_IS_APP_CONTAINER: u32 = 29;
+
+    let mut flags: u32 = 0;
+    let ok = unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            PROCESS_ASLR_POLICY,
+            (&mut flags as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>(),
+        )
+    };
+    assert!(ok != 0, "GetProcessMitigationPolicy(ProcessASLRPolicy) failed");
+
+    let mut is_app_container: u32 = 0;
+    let mut token: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
+            let mut ret_len: u32 = 0;
+            let _ = GetTokenInformation(
+                token,
+                TOKEN_IS_APP_CONTAINER,
+                (&mut is_app_container as *mut u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut ret_len,
+            );
+            CloseHandle(token);
+        }
+    }
+
+    println!("{flags} {is_app_container}");
+}
+"#,
+    )
+    .expect("write aslr_probe.rs");
+
+    let compile = Command::new("rustc")
+        .args(["-O", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .expect("invoke rustc");
+    assert!(
+        compile.status.success(),
+        "rustc failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let parse_probe = |stdout: &[u8]| -> (u32, bool) {
+        let text = String::from_utf8_lossy(stdout);
+        let mut parts = text.split_whitespace();
+        let flags = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("invalid ASLR flags output: {text:?}"));
+        let app_container = parts
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or_else(|| panic!("invalid AppContainer output: {text:?}"))
+            != 0;
+        (flags, app_container)
+    };
+
+    const ASLR_BOTTOM_UP: u32 = 1 << 0;
+    const ASLR_FORCE_RELOCATE: u32 = 1 << 1;
+    const ASLR_HIGH_ENTROPY: u32 = 1 << 2;
+    const ASLR_MASK: u32 = ASLR_BOTTOM_UP | ASLR_FORCE_RELOCATE | ASLR_HIGH_ENTROPY;
+
+    let base_out = Command::new(&bin).output().expect("run baseline probe");
+    assert!(base_out.status.success());
+    let (baseline_flags, app_container) = parse_probe(&base_out.stdout);
+    if app_container {
+        assert_ne!(
+            baseline_flags & ASLR_HIGH_ENTROPY,
+            0,
+            "AppContainer baseline probe lacks HighEntropy ASLR (flags={baseline_flags}); cannot observe --no-aslr effect"
+        );
+    } else {
+        assert_ne!(
+            baseline_flags & ASLR_MASK,
+            0,
+            "baseline probe has no ASLR bits set (flags={baseline_flags}); cannot observe --no-aslr effect"
+        );
+    }
+
+    let exec_out = Command::new(tear_bin())
+        .args(["det", "exec", "--no-namespaces", "--"])
+        .arg(&bin)
+        .output()
+        .expect("run probe via tear det exec");
+    assert!(
+        exec_out.status.success(),
+        "tear det exec failed: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&exec_out.stdout),
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let (det_flags, det_ac) = parse_probe(&exec_out.stdout);
+    if app_container || det_ac {
+        assert_eq!(
+            det_flags & ASLR_HIGH_ENTROPY,
+            0,
+            "tear det exec in AppContainer must clear HighEntropy ASLR (got flags={det_flags}, baseline={baseline_flags})"
+        );
+        assert!(
+            det_flags < baseline_flags,
+            "tear det exec in AppContainer must reduce ASLR flags below baseline (got flags={det_flags}, baseline={baseline_flags})"
+        );
+    } else {
+        assert_eq!(
+            det_flags & ASLR_MASK,
+            0,
+            "tear det exec must disable ASLR on Windows (got flags={det_flags}, baseline={baseline_flags})"
+        );
+    }
+}

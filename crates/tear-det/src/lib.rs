@@ -11,6 +11,7 @@
 pub mod config;
 pub mod sandbox;
 pub mod shm;
+pub mod win_batch;
 
 pub use config::{
     detect_engine, no_namespaces_requested, virtual_pid, DetConfig, DetEnv, DetMode, EngineKind,
