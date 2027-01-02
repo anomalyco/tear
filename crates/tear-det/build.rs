@@ -511,6 +511,35 @@ fn build_windows(c_dir: &Path, out_dir: &Path) {
         .arg(&detours_lib);
     run_cc(&mut lcmd, "tear_launch.exe");
 
+    // 6. Build freestanding static library exposing tear_launch_find_target_cmdline for tests
+    let cmdline_ffi_src = out_dir.join("tear_launch_cmdline_ffi.c");
+    fs::write(
+        &cmdline_ffi_src,
+        "#include \"tear_launch_cmdline.h\"\n\
+         const wchar_t *tear_det_win_find_target_cmdline(const wchar_t *cmdline) {\n\
+             return tear_launch_find_target_cmdline(cmdline);\n\
+         }\n",
+    )
+    .expect("write tear_launch_cmdline_ffi.c");
+    let cmdline_ffi_obj = out_dir.join("tear_launch_cmdline_ffi.obj");
+    let mut ccmd = Command::new("cl.exe");
+    ccmd.args(["/nologo", "/std:c11", "/O2", "/W4", "/Zl", "/c"])
+        .arg(format!("/I{}", win_dir.display()))
+        .arg(format!("/Fo{}", cmdline_ffi_obj.display()))
+        .arg(&cmdline_ffi_src);
+    run_cc(&mut ccmd, "tear_launch_cmdline_ffi.obj");
+
+    let cmdline_ffi_lib = out_dir.join("tear_launch_cmdline.lib");
+    let mut clib = Command::new("lib.exe");
+    clib.arg("/nologo")
+        .arg(format!("/machine:{machine}"))
+        .arg(format!("/out:{}", cmdline_ffi_lib.display()))
+        .arg(&cmdline_ffi_obj);
+    run_cc(&mut clib, "tear_launch_cmdline.lib");
+
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=tear_launch_cmdline");
+
     println!("cargo:rustc-env=TEAR_DET_LIB_PATH={}", det_dll.display());
     println!("cargo:rustc-env=TEAR_LAUNCH_PATH={}", launch_exe.display());
     println!("cargo:rustc-env=TEAR_AUDIT_LIB_PATH=");

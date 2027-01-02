@@ -10,3 +10,6 @@ libc = "0.2.191"
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(windows)'.dev-dependencies]
+tear-pbt = { path = "../tear-pbt", version = "0.1.0" }
