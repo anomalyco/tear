@@ -147,6 +147,7 @@ async function kvCase(storage: DurableObjectStorage, name: string): Promise<unkn
     "put undefined": () => (kv.put("u", undefined), [keys(kv.list({ prefix: "u" })), kv.get("u") === undefined]),
     "undefined key": () => (kv.put(undefined as never, "u"), [kv.get("undefined"), kv.get(undefined as never)]),
     "put an object": () => (kv as unknown as { put(entries: object): void }).put({ a: 1 }),
+    "put nothing": () => (kv as unknown as { put(): void }).put(),
     "detached method": () => {
       const { get } = kv;
       return get("a");
@@ -154,6 +155,11 @@ async function kvCase(storage: DurableObjectStorage, name: string): Promise<unkn
     list: () =>
       [{}, { prefix: "b" }, { start: "b", end: "d" }, { startAfter: "b" }, { limit: 2 }, { reverse: true, limit: 2 }, { reverse: true, start: "b", end: "d" }, { prefix: "b", startAfter: "b" }].map((o) => keys(kv.list(o))),
     "list limit 0": () => kv.list({ limit: 0 }),
+    "list limit over 32 bits": () => kv.list({ limit: 2 ** 32 + 1 }),
+    "list iterator": () => {
+      const entries = kv.list();
+      return ["return" in entries, "map" in entries, entries[Symbol.iterator]() === entries];
+    },
     "list limit Infinity": () => kv.list({ limit: Infinity }),
     "list start and startAfter": () => kv.list({ start: "a", startAfter: "b" }),
     "write while listing": () => {
@@ -432,6 +438,11 @@ export class Fid {
         return Response.json(await txnSync(storage, q.get("case")!));
       case "/kv":
         return Response.json(await kvCase(storage, q.get("case")!));
+      case "/kv-bad-argument":
+        // Without SQLite, that's the error, not these arguments.
+        if (q.get("call") === "put") storage.kv.put("a", () => {});
+        else storage.kv.list({ limit: 0 });
+        return new Response("unreachable");
       case "/kv-among-others": {
         // Operations of both APIs, none awaited, and output after them; then a crash.
         const { kv } = storage;

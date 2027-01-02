@@ -200,6 +200,9 @@ function msOf(t: number | Date): number {
 const NO_KV =
   "The storage.kv (synchronous KV) API is only available for SQLite-backed Durable Objects, but this object's namespace is not declared to use SQLite. You can use the older, asyncronous interface via methods of `storage` itself (e.g. `storage.get()`). Alternatively, to enable SQLite, change `new_classes` to `new_sqlite_classes` within the 'migrations' field in your wrangler.jsonc or wrangler.toml file. If using workerd directly, set `enableSql = true` in your workerd config for the class. Note that this change cannot be made after the class is already deployed to production.";
 
+/** What every built-in iterator inherits: `map`, `filter` and the like. */
+const IteratorPrototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())) as object;
+
 /** `ctx.storage.kv`. `run` is the storage's `#sync`. Keys become strings, as on workerd. */
 class SyncKv implements SyncKvStorage {
   readonly #run: <T>(f: (store: DoStore) => T, write?: boolean) => T;
@@ -214,8 +217,8 @@ class SyncKv implements SyncKvStorage {
 
   put<T>(key: string, value: T): void {
     // An object of entries, which only the asynchronous `put` takes.
-    if (arguments.length < 2) throw new TypeError("Failed to execute 'put' on 'SyncKvStorage': parameter 2 is not of type 'Value'.");
-    const encoded = serializeStructured(value);
+    if (arguments.length < 2) throw new TypeError(`Failed to execute 'put' on 'SyncKvStorage': parameter ${arguments.length === 0 ? "1 is not of type 'string'" : "2 is not of type 'Value'"}.`);
+    const encoded = this.#run(() => serializeStructured(value));
     this.#run((store) => store.putEncoded(`${key}`, encoded), true);
   }
 
@@ -226,10 +229,13 @@ class SyncKv implements SyncKvStorage {
   list<T = unknown>(options?: SyncKvListOptions): IterableIterator<[string, T]> {
     const { limit, ...range } = copyListOptions(options ?? {});
     // workerd reads it as a 32-bit integer: NaN, Infinity and 0.5 are 0.
-    if (limit !== undefined && (limit | 0) <= 0) throw new TypeError("List limit must be positive.");
-    if (range.start !== undefined && range.startAfter !== undefined) throw new TypeError("list() cannot be called with both start and startAfter values.");
+    if (Number.isFinite(limit) && Math.trunc(limit!) !== (limit! | 0)) throw new TypeError("Value out of range. Must be between -2147483648 and 2147483647 (inclusive).");
     const run = this.#run;
-    const listing = run((store) => ++store.listings);
+    const listing = run((store) => {
+      if (range.start !== undefined && range.startAfter !== undefined) throw new TypeError("list() cannot be called with both start and startAfter values.");
+      if (limit !== undefined && (limit | 0) <= 0) throw new TypeError("List limit must be positive.");
+      return ++store.listings;
+    });
     const read = (rest: ListOptions) => run((store) => [...listKv(store.db, { ...range, ...rest, limit: 1 })][0]) as [string, T] | undefined;
     const first = read({});
     const entries = (function* () {
@@ -245,7 +251,7 @@ class SyncKv implements SyncKvStorage {
       }
     })();
     // workerd's has no `return`: a loop that breaks leaves the rest to be read.
-    return Object.assign(entries, { return: undefined });
+    return Object.assign(Object.create(IteratorPrototype), { next: () => entries.next() });
   }
 }
 

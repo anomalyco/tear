@@ -438,13 +438,18 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     declared.push({ binding, loc: locOf(b, "name") });
     return { name: binding, className };
   });
-  const legacyClasses = new Set<JsonValue | undefined>();
+  // As Wrangler works it out: one rename after another.
+  const sqlite = new Map<JsonValue | undefined, boolean>();
   for (const m of tables(toml, "migrations")) {
     const classes = (key: string) => (Array.isArray(m[key]) ? m[key] : []);
-    for (const c of classes("deleted_classes")) legacyClasses.delete(c);
-    for (const { from, to } of tables(m, "renamed_classes", "migrations renamed_classes")) if (legacyClasses.delete(from)) legacyClasses.add(to);
-    for (const c of classes("new_classes")) legacyClasses.add(c);
-    for (const c of classes("new_sqlite_classes")) legacyClasses.delete(c);
+    for (const c of classes("deleted_classes")) sqlite.delete(c);
+    for (const { from, to } of tables(m, "renamed_classes", "migrations renamed_classes")) {
+      const was = sqlite.get(from);
+      sqlite.delete(from);
+      if (was !== undefined) sqlite.set(to, was);
+    }
+    for (const c of classes("new_classes")) sqlite.set(c, false);
+    for (const c of classes("new_sqlite_classes")) sqlite.set(c, true);
   }
   const vars: Record<string, JsonValue> = {};
   const v = notNull(toml, "vars");
@@ -507,7 +512,7 @@ export function wranglerConfig(toml: JsonTable, dir: string, options: WranglerOp
     name: typeof name === "string" ? name : null,
     main: resolve(dir, main),
     durableObjects,
-    legacyClasses: [...legacyClasses].filter((c) => typeof c === "string"),
+    legacyClasses: [...sqlite].flatMap(([c, has]) => (typeof c === "string" && !has ? [c] : [])),
     vars,
     kvNamespaces,
     d1Databases,
