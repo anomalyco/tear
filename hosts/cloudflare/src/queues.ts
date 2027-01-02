@@ -15,7 +15,8 @@ import type { BindingContext } from "./kv.ts";
 
 export type ContentType = "json" | "text" | "bytes" | "v8";
 
-const MAX_DELAY_SECONDS = 43_200; // 12 hours (Cloudflare Queues limit)
+const MAX_DELAY_SECONDS = 86_400; // 24 hours (Cloudflare Queues limit)
+const UNDEFINED_BODY = "a queue message's body can't be undefined";
 
 /** One queued message as it travels. */
 export interface Envelope {
@@ -68,7 +69,19 @@ function checkDelay(delay: number | undefined): number {
   return delay;
 }
 
+function normalizeContentType(ct: unknown): ContentType {
+  if (ct === undefined) return "v8";
+  if (typeof ct === "string") {
+    const lower = ct.toLowerCase();
+    if (lower === "text" || lower === "bytes" || lower === "json" || lower === "v8") {
+      return lower;
+    }
+  }
+  throw new TypeError(`Unsupported queue message content type: ${String(ct)}`);
+}
+
 function encode(body: unknown, type: ContentType): unknown {
+  if (body === undefined) throw new TypeError(UNDEFINED_BODY);
   if (type === "text") {
     if (typeof body !== "string") throw new TypeError('Content Type "text" is only supported for strings');
     return body;
@@ -79,7 +92,6 @@ function encode(body: unknown, type: ContentType): unknown {
     return Buffer.from(bytes).toString("base64");
   }
   if (type === "json") {
-    if (body === undefined) throw new TypeError("a queue message's body can't be undefined");
     return JSON.parse(JSON.stringify(body));
   }
   // v8 (default): structured clone (T69)
@@ -98,18 +110,21 @@ function decode(e: Envelope): unknown {
 
 /** `env[binding]` for a producer bound to `queue`. */
 export function producer(queue: string, ctx: ProducerContext): Queue {
-  const make = (body: unknown, type: ContentType): Envelope => ({
+  const envelope = (encodedBody: unknown, type: ContentType): Envelope => ({
     id: ctx.newId(),
     timestampMs: Number(ctx.nowNs() / 1_000_000n),
     contentType: type,
-    body: encode(body, type),
+    body: encodedBody,
     attempts: 1,
   });
   return {
     send(body, options = {}) {
       try {
+        if (body === undefined) throw new TypeError(UNDEFINED_BODY);
         const delay = checkDelay(options.delaySeconds);
-        const e = make(body, options.contentType ?? "v8");
+        const type = normalizeContentType(options.contentType);
+        const encoded = encode(body, type);
+        const e = envelope(encoded, type);
         return ctx.io(`queue ${queue}: send`, () => ctx.enqueue(queue, [e], delay));
       } catch (err) {
         return Promise.reject(err);
@@ -117,13 +132,26 @@ export function producer(queue: string, ctx: ProducerContext): Queue {
     },
     sendBatch(messages, options = {}) {
       try {
-        const defaultDelay = checkDelay(options.delaySeconds);
         const list = [...messages];
+        if (list.length === 0) throw new TypeError("sendBatch() requires at least one message");
         if (list.length > 100) throw new Error("Batch can contain at most 100 messages");
-        const groups = new Map<number, Envelope[]>();
-        for (const m of list) {
+        const snapshots = list.map((m) => {
+          const body = m.body;
+          if (body === undefined) throw new TypeError(UNDEFINED_BODY);
+          return { body, delaySeconds: m.delaySeconds, contentType: m.contentType };
+        });
+        const defaultDelay = checkDelay(options.delaySeconds);
+        const prepared = snapshots.map((m) => {
           const delay = m.delaySeconds !== undefined ? checkDelay(m.delaySeconds) : defaultDelay;
-          groups.set(delay, [...(groups.get(delay) ?? []), make(m.body, m.contentType ?? "v8")]);
+          const type = normalizeContentType(m.contentType);
+          return { delay, type, body: encode(m.body, type) };
+        });
+        const groups = new Map<number, Envelope[]>();
+        for (const item of prepared) {
+          const e = envelope(item.body, item.type);
+          const bucket = groups.get(item.delay);
+          if (bucket !== undefined) bucket.push(e);
+          else groups.set(item.delay, [e]);
         }
         return ctx.io(`queue ${queue}: sendBatch`, () => {
           for (const [delay, envs] of groups) ctx.enqueue(queue, envs, delay);
