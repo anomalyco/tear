@@ -2195,7 +2195,7 @@ fn failure_lines(
     lines
 }
 
-/// One system step: its tag and action, then its reply, state and labels when present.
+/// One system step: its tag and action, then its reply, state, unanswered events and labels when present.
 fn system_step_lines(s: &Value) -> Vec<String> {
     let devs: Vec<String> = s["streams"]
         .as_array()
@@ -2224,6 +2224,19 @@ fn system_step_lines(s: &Value) -> Vec<String> {
     }
     if let Some(state) = s.get("state").filter(|r| !r.is_null()) {
         lines.push(format!("       state: {state}"));
+    }
+    // `<what>.unanswered` is how a host says a peer was left waiting, often why an action never
+    // replied. It's under its own step, not called the cause: the answer may still come later.
+    for e in s["events"].as_array().into_iter().flatten() {
+        let name = e["name"].as_str().unwrap_or("");
+        if name.ends_with(".unanswered") {
+            let node = e["node"].as_str().unwrap_or("?");
+            let data = match &e["data"] {
+                Value::Null => String::new(),
+                data => format!(": {data}"),
+            };
+            lines.push(format!("       event: {name} on {node}{data}"));
+        }
     }
     if let Some(names) = crate::test_format::json_label_names(&s["labels"]) {
         lines.push(format!("       labels: {names}"));
@@ -4020,6 +4033,28 @@ mod tests {
         assert_eq!(merged_early.verdict, None);
         assert!(merged_early.message.is_none());
         assert!(merged_early.token.is_none());
+    }
+
+    #[test]
+    fn system_step_lines_shows_each_unanswered_event_under_its_step() {
+        let step = json!({
+            "tag": "client/go",
+            "action": { "client": "go" },
+            "events": [
+                { "node": "do:Room/a", "name": "instantiated", "tNs": "1" },
+                { "node": "do:Room/a", "name": "webSocketClose.unanswered", "tNs": "1", "data": "client#1 waits" },
+                { "node": "do:Room/b", "name": "webSocketClose.unanswered", "tNs": "1", "data": "client#2 waits" },
+                { "node": "app", "name": "job.unanswered", "tNs": "1", "data": null },
+            ],
+        });
+        assert_eq!(
+            system_step_lines(&step)[1..],
+            s(&[
+                "       event: webSocketClose.unanswered on do:Room/a: \"client#1 waits\"",
+                "       event: webSocketClose.unanswered on do:Room/b: \"client#2 waits\"",
+                "       event: job.unanswered on app",
+            ])
+        );
     }
 
     #[test]
