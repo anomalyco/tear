@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { ALARM_TABLE, DoStore, StorageFile, detLibPath, storagePath } from "../src/index.ts";
+import { GatedStorage } from "../src/state.ts";
 
 describe("storage files", () => {
   test("reopening a file (a restarted host) re-arms an alarm that fired but never finished", () => {
@@ -81,6 +82,14 @@ describe("storage files", () => {
     const store = new DoStore(storagePath(mkdtempSync(join(tmpdir(), "tear-cf-")), long, "x"));
     store.close();
   });
+});
+
+test("ctx.storage has only its public members, so no property an app sets on it can replace tear's own", () => {
+  const storage = new GatedStorage({} as never, 0);
+  expect([storage, GatedStorage.prototype].flatMap((o) => Reflect.ownKeys(o)).sort()).toEqual([
+    "constructor", "delete", "deleteAlarm", "deleteAll", "get", "getAlarm", "list", "put", "rollback",
+    "setAlarm", "sql", "sync", "transaction", "transactionSync",
+  ]);
 });
 
 test("an alarm table from before the backoff columns keeps its retry count and backoff", () => {
