@@ -116,10 +116,11 @@ writeFileSync(
     return new Response(null, { status: 101, webSocket: client });
   }
   export class Room {
-    constructor(ctx) { this.ctx = ctx; }
+    constructor(ctx, env) { Object.assign(this, { ctx, env }); }
     fetch(request) {
       const path = new URL(request.url).pathname;
       if (path === "/object/log") return Response.json(log);
+      if (path === "/object/calls") return this.env.ROOM.getByName("b").fetch("http://do/hibernatable", { headers: { Upgrade: "websocket" } }).then(() => this.ctx.abort("planned"));
       if (path === "/object/hold") {
         request.signal.addEventListener("abort", () => log.push("listed:" + this.ctx.getWebSockets().length));
         return new Promise(() => {});
@@ -155,7 +156,7 @@ writeFileSync(
       log.push(reason + ":" + code + ":" + ws.readyState + ":" + listed());
       // Each call gives a new copy.
       if (code === 1006) (ws.deserializeAttachment().push("changed"), log.push(...ws.deserializeAttachment()));
-      if (code === 1006 && reason === "" && ws.readyState === 2) return void setTimeout(() => { ws.close(4100, "later"); try { ws.send("late"); log.push("ignored:" + ws.readyState); } catch (e) { log.push(e.name + ":" + ws.readyState); } }, 1000);
+      if (code === 1006 && ["", "planned"].includes(reason) && ws.readyState === 2) return void setTimeout(() => { ws.close(4100, "later"); try { ws.send("late"); log.push("ignored:" + ws.readyState); } catch (e) { log.push(e.name + ":" + ws.readyState); } }, 1000);
       if (code === 1006) try { ws.send("late"); } catch (e) { log.push(e.name); }
       if (reason === "throw") throw new Error("planned");
       if (reason === "answer") (ws.send("late"), ws.close(4100, "mine"), log.push("answered:" + ws.readyState));
@@ -373,19 +374,14 @@ test("a hibernatable socket's 1006 is a lost connection, not a close to answer",
   expect(rig.frames(ws)).toEqual(["ws-accept"]);
 });
 
-test.each([
-  ["wsReset", "ignored:2"],
-  ["wsClose", "TypeError:3"],
-] as const)("close() after a lost hibernatable socket's webSocketClose counts only if it wasn't reset (%s)", async (how, last) => {
+test.each(["is reset", "belongs to an object that aborts"])("close() after a lost hibernatable socket's webSocketClose does nothing (the other side %s)", async (how) => {
   await boot();
-  const ws = await open("/hibernatable");
-  if (how === "wsReset") rig.wsReset(ws);
-  else rig.wsClose(ws, 1006);
+  if (how === "is reset") rig.wsReset(await open("/hibernatable"));
+  else rig.send("/object/calls", "GET");
   await settled();
-  await rig.timers("do:Room/a", T0 + 1000n * MS);
+  await rig.timers(how === "is reset" ? "do:Room/a" : "do:Room/b", T0 + 1000n * MS);
   await settled();
-  expect(rig.frames(ws)).toEqual(["ws-accept"]);
-  expect(await log("object")).toEqual([":1006:2:true", "kept", last]);
+  expect(await log("object")).toEqual([`${how === "is reset" ? "" : "planned"}:1006:2:true`, "kept", "ignored:2"]);
 });
 
 test("a lost hibernatable socket isn't listed once webSocketClose aborts the object", async () => {
