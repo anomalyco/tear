@@ -616,12 +616,13 @@ interface CacheEntry {
 
 /** Parsed `Cache-Control` directives, keeping every `private` token so bare `private` isn't masked by `private=Set-Cookie`. */
 interface CacheDirectives {
-  readonly values: Map<string, string>;
+  /** A directive's value without its quotes, or `true` if it has no `=`. */
+  readonly values: Map<string, string | true>;
   readonly privateValues: string[];
 }
 
 function cacheDirectives(header: string): CacheDirectives {
-  const values = new Map<string, string>();
+  const values = new Map<string, string | true>();
   const privateValues: string[] = [];
   for (const part of header.split(",")) {
     const eq = part.indexOf("=");
@@ -629,16 +630,15 @@ function cacheDirectives(header: string): CacheDirectives {
     if (name.length === 0) continue;
     const value = eq === -1 ? "" : part.slice(eq + 1).trim();
     if (name === "private") privateValues.push(value.toLowerCase());
-    values.set(name, value);
+    values.set(name, eq === -1 ? true : value.replace(/^"|"$/g, ""));
   }
   return { values, privateValues };
 }
 
-function responseAgeSeconds(headers: Headers): bigint {
-  const raw = headers.get("age");
-  if (raw === null) return 0n;
-  const match = /^\s*(\d+)\s*$/.exec(raw);
-  return match !== null ? BigInt(match[1]!) : 0n;
+function parseCacheSeconds(value: string | true | undefined | null): number {
+  if (value === undefined || value === null || value === true) return 0;
+  const seconds = Number.parseInt(value, 10);
+  return Number.isFinite(seconds) ? seconds : 0;
 }
 
 export class TearCache {
@@ -664,15 +664,19 @@ export class TearCache {
     return url.href;
   }
 
+  /** The entry under `key`, unless it has expired: then it's dropped. */
+  private fresh(key: string): CacheEntry | undefined {
+    const entry = this.entries.get(key);
+    if (entry === undefined || entry.expiresNs === null || this.nowNs() < entry.expiresNs) return entry;
+    this.entries.delete(key);
+    return undefined;
+  }
+
   async match(request: Request | string | URL, options?: { ignoreMethod?: boolean }): Promise<Response | undefined> {
     const key = this.keyOf(request, options?.ignoreMethod === true);
     if (key === null) return undefined;
-    const entry = this.entries.get(key);
+    const entry = this.fresh(key);
     if (entry === undefined) return undefined;
-    if (entry.expiresNs !== null && this.nowNs() >= entry.expiresNs) {
-      this.entries.delete(key);
-      return undefined;
-    }
     return new PlatformResponse(entry.body.slice(), { status: entry.status, statusText: entry.statusText, headers: entry.headers });
   }
 
@@ -682,22 +686,70 @@ export class TearCache {
     if (response.status === 206) throw new TypeError("Cannot cache response to a range request (206 Partial Content).");
     if (response.headers.get("vary")?.includes("*")) throw new TypeError("Cannot cache response with 'Vary: *' header.");
     const cc = cacheDirectives(response.headers.get("cache-control") ?? "");
-    // A single `private=Set-Cookie` directive stores the response without its cookies.
+    // A single `private=Set-Cookie` directive stores the response without its cookies. Repeated, or quoted as in
+    // Cloudflare's CDN docs (`private="Set-Cookie"`), it's a miss, as on Miniflare; production likely caches both.
     const hasPrivate = cc.privateValues.length > 0;
     const dropCookies = cc.privateValues.length === 1 && cc.privateValues[0] === "set-cookie";
     const cacheable = !cc.values.has("no-store") && (dropCookies || !(hasPrivate || response.headers.has("set-cookie")));
     const now = this.nowNs();
+    const nowMs = Number(now / 1_000_000n);
+    const parsedDate = Date.parse(response.headers.get("date") ?? "");
+    const serverDateMs = Number.isFinite(parsedDate) ? parsedDate : nowMs;
+    const rawExpires = response.headers.get("expires");
+    const hasExpires = rawExpires !== null && rawExpires.length > 0;
+    const expMs = hasExpires ? Date.parse(rawExpires) : Number.NaN;
+    const noCache = Boolean(cc.values.get("no-cache"));
+    const proxyRevalidate = Boolean(cc.values.get("proxy-revalidate"));
+    const lastModMs = Date.parse(response.headers.get("last-modified") ?? "");
+    const hasLifetime =
+      noCache ||
+      proxyRevalidate ||
+      cc.values.has("s-maxage") ||
+      cc.values.has("max-age") ||
+      cc.values.has("immutable") ||
+      cc.values.has("stale-while-revalidate") ||
+      cc.values.has("stale-if-error") ||
+      hasExpires ||
+      (Number.isFinite(lastModMs) && serverDateMs > lastModMs);
     let expiresNs: bigint | null = null;
-    const maxAge = cc.values.has("no-cache") ? "0" : cc.values.get("s-maxage") || cc.values.get("max-age");
-    if (maxAge !== undefined) {
-      const seconds = BigInt(/^"?(\d+)/.exec(maxAge)?.[1] ?? "0");
-      const remaining = seconds - responseAgeSeconds(response.headers);
-      expiresNs = remaining > 0n ? now + remaining * 1_000_000_000n : now;
-    } else {
-      const exp = response.headers.get("expires");
-      if (exp !== null) {
-        const ms = Date.parse(exp);
-        if (Number.isFinite(ms)) expiresNs = BigInt(ms) * 1_000_000n;
+    if (hasLifetime) {
+      // As on Miniflare (`http-cache-semantics` with `shared: true`): a lifetime with no `=` or no number is 0,
+      // truthy `no-cache` and `proxy-revalidate` zero `maxAge`, an empty `s-maxage=`/`max-age=` falls through to
+      // the next lifetime (`max-age`, `Expires`, `Last-Modified`, `immutable`), an unparseable `Expires` expires
+      // immediately (RFC 9111 section 5.3), and `stale-if-error`/`stale-while-revalidate` extend TTL past `maxAge - Age`.
+      let maxAgeSec: number;
+      if (noCache || proxyRevalidate) {
+        maxAgeSec = 0;
+      } else if (cc.values.get("s-maxage")) {
+        maxAgeSec = parseCacheSeconds(cc.values.get("s-maxage"));
+      } else if (cc.values.get("max-age")) {
+        maxAgeSec = parseCacheSeconds(cc.values.get("max-age"));
+      } else {
+        // Keep `immutable` at one day (24 * 3600 s) rather than copying Miniflare's 1,000-day (ms-as-s) unit bug.
+        const defaultMinTtl = cc.values.has("immutable") ? 24 * 3600 : 0;
+        if (hasExpires) {
+          maxAgeSec = !Number.isFinite(expMs) || expMs < serverDateMs ? 0 : Math.max(defaultMinTtl, (expMs - serverDateMs) / 1000);
+        } else if (Number.isFinite(lastModMs) && serverDateMs > lastModMs) {
+          maxAgeSec = Math.max(defaultMinTtl, ((serverDateMs - lastModMs) / 1000) * 0.1);
+        } else {
+          maxAgeSec = defaultMinTtl;
+        }
+      }
+      const ageSec = Math.max(0, parseCacheSeconds(response.headers.get("age")));
+      const baseTtl = maxAgeSec - ageSec;
+      const ttlSec = Math.max(
+        0,
+        baseTtl,
+        baseTtl + parseCacheSeconds(cc.values.get("stale-if-error")),
+        baseTtl + parseCacheSeconds(cc.values.get("stale-while-revalidate")),
+      );
+      if (ttlSec > 0) {
+        const clampedSec = Math.min(ttlSec, 1e15);
+        const wholeSec = Math.floor(clampedSec);
+        const fracNs = Math.round((clampedSec - wholeSec) * 1_000_000_000);
+        expiresNs = now + BigInt(wholeSec) * 1_000_000_000n + BigInt(fracNs);
+      } else {
+        expiresNs = now;
       }
     }
     const expired = expiresNs !== null && expiresNs <= now;
@@ -720,7 +772,7 @@ export class TearCache {
 
   async delete(request: Request | string | URL, options?: { ignoreMethod?: boolean }): Promise<boolean> {
     const key = this.keyOf(request, options?.ignoreMethod === true);
-    if (key === null) return false;
+    if (key === null || this.fresh(key) === undefined) return false;
     return this.entries.delete(key);
   }
 }
@@ -746,20 +798,60 @@ export class TearCacheStorage {
 }
 
 let installed = 0;
-let saved: {
-  Response: typeof Response;
-  WebSocketPair: unknown;
-  WebSocketRequestResponsePair: unknown;
-  caches: unknown;
-  undoTimingSafeEqual: () => void;
-} | null = null;
-let savedSocketPrototype: {
-  socket: typeof WebSocket;
-  proto: Record<string, unknown>; // the one patched: tear's hooks give `WebSocket` another
-  close: unknown;
-  serializeAttachment: unknown;
-  deserializeAttachment: unknown;
-} | null = null;
+/** What puts back everything the install changed, in the order it was changed. */
+let undo: (() => void)[] = [];
+/** Active per-trial globals stack, keyed by token so out-of-order closes keep the newest remaining trial active. */
+let trialStack: { readonly token: symbol; readonly caches: TearCacheStorage; readonly defaults: typeof NEWEST }[] = [];
+
+/** Keeps `target`'s own `key` as it is for `rollBack`. Called before a change, so that one that fails is undone too. */
+function remember(steps: (() => void)[], target: object, key: string): void {
+  const before = Object.getOwnPropertyDescriptor(target, key);
+  steps.push(() => {
+    if (before === undefined) Reflect.deleteProperty(target, key);
+    else Reflect.defineProperty(target, key, before);
+  });
+}
+
+function findDescriptor(target: object, key: string): { readonly own: boolean; readonly desc: PropertyDescriptor } | undefined {
+  const own = Object.getOwnPropertyDescriptor(target, key);
+  if (own !== undefined) return { own: true, desc: own };
+  for (let proto = Object.getPrototypeOf(target); proto !== null; proto = Object.getPrototypeOf(proto)) {
+    const desc = Object.getOwnPropertyDescriptor(proto, key);
+    if (desc !== undefined) return { own: false, desc };
+  }
+  return undefined;
+}
+
+/**
+ * Replaces `target[key]` with `value` and records rollback. Own or inherited accessor properties are
+ * shadowed via `Object.defineProperty` so an existing setter is never invoked with internal Tear
+ * objects, while read-only data properties still fail with `TypeError` as assignment does.
+ */
+function setProperty(steps: (() => void)[], target: object, key: string, value: unknown): void {
+  const found = findDescriptor(target, key);
+  if (found !== undefined && ("get" in found.desc || "set" in found.desc)) {
+    if (found.own && !found.desc.configurable) throw new TypeError(`Cannot redefine property: ${key}`);
+    remember(steps, target, key);
+    Object.defineProperty(target, key, { value, writable: true, enumerable: found.own ? found.desc.enumerable : true, configurable: true });
+    return;
+  }
+  remember(steps, target, key);
+  (target as Record<string, unknown>)[key] = value;
+}
+
+function assignCaches(g: Record<string, unknown>, value: TearCacheStorage): void {
+  const found = findDescriptor(g, "caches");
+  if (found !== undefined && ("get" in found.desc || "set" in found.desc)) {
+    if (found.own && !found.desc.configurable) throw new TypeError("Cannot redefine property: caches");
+    Object.defineProperty(g, "caches", { value, writable: true, enumerable: found.own ? found.desc.enumerable : true, configurable: true });
+    return;
+  }
+  g["caches"] = value;
+}
+
+function rollBack(steps: (() => void)[]): void {
+  for (const step of steps.reverse()) step();
+}
 
 /**
  * WebSocket methods the Workers API exposes on `WebSocket.prototype`, which a host like the agents
@@ -767,37 +859,34 @@ let savedSocketPrototype: {
  * has none of them, while `TearWebSocket` implements them on its own prototype: these delegating
  * wrappers make the static pattern work for a Tear socket without changing a native one.
  */
-function installSocketPrototype(): void {
+function installSocketPrototype(steps: (() => void)[]): void {
   const proto = WebSocket.prototype as unknown as Record<string, unknown>;
-  if (savedSocketPrototype !== null) return;
-  savedSocketPrototype = {
-    socket: WebSocket,
-    proto,
-    close: proto["close"],
-    serializeAttachment: proto["serializeAttachment"],
-    deserializeAttachment: proto["deserializeAttachment"],
-  };
+  for (const target of [WebSocket, proto]) for (const name of Object.keys(READY_STATES)) remember(steps, target, name);
   for (const target of [WebSocket, proto]) defineConstants(target, READY_STATES);
-  const nativeClose = savedSocketPrototype.close;
+  const nativeClose = proto["close"];
   if (typeof proto["serializeAttachment"] !== "function") {
-    proto["serializeAttachment"] = function serializeAttachment(value: unknown): void {
+    setProperty(steps, proto, "serializeAttachment", function serializeAttachment(this: unknown, value: unknown): void {
       if (this instanceof TearWebSocket) {
         Reflect.apply(TearWebSocket.prototype.serializeAttachment, this, [value]);
         return;
       }
       throw new TypeError("serializeAttachment is not available on this WebSocket");
-    };
+    });
+  } else {
+    remember(steps, proto, "serializeAttachment");
   }
   if (typeof proto["deserializeAttachment"] !== "function") {
-    proto["deserializeAttachment"] = function deserializeAttachment(): unknown {
+    setProperty(steps, proto, "deserializeAttachment", function deserializeAttachment(this: unknown): unknown {
       if (this instanceof TearWebSocket) {
         return Reflect.apply(TearWebSocket.prototype.deserializeAttachment, this, []);
       }
       throw new TypeError("deserializeAttachment is not available on this WebSocket");
-    };
+    });
+  } else {
+    remember(steps, proto, "deserializeAttachment");
   }
   if (typeof nativeClose === "function") {
-    proto["close"] = function close(code?: number, reason?: string): void {
+    setProperty(steps, proto, "close", function close(this: unknown, code?: number, reason?: string): void {
       // `agents` puts its own `close` on the socket, which calls this method. Calling `this.close`
       // here would find that override and recurse; dispatch to the base implementation instead.
       if (this instanceof TearWebSocket) {
@@ -805,86 +894,77 @@ function installSocketPrototype(): void {
         return;
       }
       Reflect.apply(nativeClose, this, [code, reason]);
-    };
+    });
   }
 }
 
-function uninstallSocketPrototype(): void {
-  if (savedSocketPrototype === null) return;
-  const { socket, proto, ...members } = savedSocketPrototype;
-  for (const target of [socket, proto]) for (const name of Object.keys(READY_STATES)) Reflect.deleteProperty(target, name);
-  for (const [key, value] of Object.entries(members)) {
-    if (value === undefined) delete proto[key];
-    else proto[key] = value;
-  }
-  savedSocketPrototype = null;
-}
-
-function restoreGlobal(g: Record<string, unknown>, key: string, value: unknown): void {
-  if (value === undefined) delete g[key];
-  else g[key] = value;
-}
-
-/** Installs `WebSocketPair`, `WebSocketRequestResponsePair`, `caches`, `crypto.subtle.timingSafeEqual`, and the platform's `Response`. */
-export function installPlatformGlobals(nowNs: () => bigint = () => 0n, socketDefaults = NEWEST): void {
+/**
+ * Installs `WebSocketPair`, `WebSocketRequestResponsePair`, `caches`, `crypto.subtle.timingSafeEqual`,
+ * and the platform's `Response`. Returns an ownership token for `uninstallPlatformGlobals`.
+ * If it throws, it has changed nothing and there's nothing to uninstall.
+ */
+export function installPlatformGlobals(nowNs: () => bigint = () => 0n, socketDefaults = NEWEST): symbol {
   const g = globalThis as unknown as Record<string, unknown>;
+  // Each trial gets a fresh per-trial CacheStorage bound to its virtual clock.
+  const caches = new TearCacheStorage(nowNs);
+  const token = Symbol("tear-platform-globals");
   if (installed === 0) {
-    const snapshot = {
-      Response: globalThis.Response,
-      WebSocketPair: g["WebSocketPair"],
-      WebSocketRequestResponsePair: g["WebSocketRequestResponsePair"],
-      caches: g["caches"],
-      undoTimingSafeEqual: () => {},
-    };
-    let undoTse: (() => void) | null = null;
-    let setResponse = false;
-    let setWsPair = false;
-    let setWsReqResp = false;
-    let setSockProto = false;
+    const steps: (() => void)[] = [];
     try {
-      undoTse = installTimingSafeEqual();
-      g["Response"] = PlatformResponse;
-      setResponse = true;
-      g["WebSocketPair"] = WebSocketPair;
-      setWsPair = true;
-      g["WebSocketRequestResponsePair"] = WebSocketRequestResponsePair;
-      setWsReqResp = true;
-      installSocketPrototype();
-      setSockProto = true;
-      g["caches"] = new TearCacheStorage(nowNs);
-      snapshot.undoTimingSafeEqual = undoTse;
-      saved = snapshot;
-      installed = 1;
+      steps.push(installTimingSafeEqual());
+      for (const [name, value] of Object.entries({ Response: PlatformResponse, WebSocketPair, WebSocketRequestResponsePair, caches })) {
+        setProperty(steps, g, name, value);
+      }
+      installSocketPrototype(steps);
     } catch (err) {
-      if (setSockProto) uninstallSocketPrototype();
-      if (setWsReqResp) restoreGlobal(g, "WebSocketRequestResponsePair", snapshot.WebSocketRequestResponsePair);
-      if (setWsPair) restoreGlobal(g, "WebSocketPair", snapshot.WebSocketPair);
-      if (setResponse) g["Response"] = snapshot.Response;
-      undoTse?.();
+      rollBack(steps);
       throw err;
     }
+    undo = steps;
   } else {
-    // Each trial gets a fresh per-trial CacheStorage bound to its virtual clock.
-    g["caches"] = new TearCacheStorage(nowNs);
-    installed++;
+    assignCaches(g, caches);
   }
+  trialStack.push({ token, caches, defaults: socketDefaults });
+  installed++;
   defaults = socketDefaults;
+  return token;
 }
 
-export function uninstallPlatformGlobals(): void {
-  if (installed === 0 || --installed > 0) return;
-  forgetRefusals();
-  uninstallSocketPrototype();
-  saved!.undoTimingSafeEqual();
-  const g = globalThis as unknown as Record<string, unknown>;
-  g["Response"] = saved!.Response;
-  for (const [k, v] of [
-    ["WebSocketPair", saved!.WebSocketPair],
-    ["WebSocketRequestResponsePair", saved!.WebSocketRequestResponsePair],
-    ["caches", saved!.caches],
-  ] as const) {
-    restoreGlobal(g, k, v);
+export function uninstallPlatformGlobals(token?: symbol): void {
+  if (installed === 0) return;
+  let removedTop = true;
+  if (token !== undefined) {
+    const idx = trialStack.findIndex((entry) => entry.token === token);
+    if (idx === -1) return;
+    removedTop = idx === trialStack.length - 1;
+    trialStack.splice(idx, 1);
+  } else {
+    trialStack.pop();
   }
-  saved = null;
+  if (--installed > 0) {
+    if (removedTop) {
+      const active = trialStack[trialStack.length - 1];
+      if (active !== undefined) {
+        const g = globalThis as unknown as Record<string, unknown>;
+        const found = findDescriptor(g, "caches");
+        if (found !== undefined && found.own && !found.desc.configurable) {
+          Reflect.defineProperty(g, "caches", { value: active.caches });
+        } else {
+          Reflect.defineProperty(g, "caches", {
+            value: active.caches,
+            writable: true,
+            enumerable: found !== undefined && found.own ? found.desc.enumerable : true,
+            configurable: true,
+          });
+        }
+        defaults = active.defaults;
+      }
+    }
+    return;
+  }
+  forgetRefusals();
+  rollBack(undo);
+  undo = [];
+  trialStack = [];
   defaults = NEWEST;
 }
