@@ -867,6 +867,11 @@ describe("DST swarm host-core regressions", () => {
         expect(nodeCrypto.randomFillSync(buf)).toBe(buf);
         expect(new Uint8Array(buf).some((b) => b !== 0)).toBe(true);
       }
+      // A fraction is truncated after scaling to bytes, and refused only when out of range.
+      expect(Array.from(nodeCrypto.randomFillSync(new Uint8Array(4), 1.5, 1), (b) => b !== 0).slice(2)).toEqual([false, false]);
+      expect(Array.from(new Uint8Array(nodeCrypto.randomFillSync(new Uint32Array(4), 1.5, 1).buffer), (b) => b !== 0).slice(0, 6)).toEqual(Array(6).fill(false));
+      expect(() => nodeCrypto.randomFillSync(new Uint8Array(4), -0.5)).toThrow(RangeError);
+      expect(() => nodeCrypto.randomFillSync(new Uint8Array(4), NaN)).toThrow(RangeError);
       // Node and Bun report bytes in the message, and declare one parameter.
       expect(() => nodeCrypto.randomFillSync(new Uint32Array(4), 5)).toThrow("<= 16. Received 20");
       expect(() => nodeCrypto.randomFillSync(new Uint32Array(4), -1)).toThrow("<= 16. Received -4");

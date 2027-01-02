@@ -3564,11 +3564,12 @@ function randomFillRange(buf: unknown, offset: unknown = 0, size?: unknown): Uin
   const view = ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf);
   const unit = (buf as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
   const bytes = (name: string, value: unknown, max: number): number => {
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value * unit > max) {
+    // As in Node: the range is checked on the value as given, then truncated to whole bytes.
+    if (typeof value !== "number" || !(value >= 0 && value * unit <= max)) {
       const scaled = typeof value === "number" ? value * unit : value;
       throw Object.assign(new RangeError(`The value of "${name}" is out of range. It must be >= 0 && <= ${max}. Received ${String(scaled)}`), { code: "ERR_OUT_OF_RANGE" });
     }
-    return value * unit;
+    return (value * unit) >>> 0;
   };
   const start = bytes("offset", offset, view.length);
   const length = size === undefined ? view.length - start : bytes("size", size, view.length - start);
