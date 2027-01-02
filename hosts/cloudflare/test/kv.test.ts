@@ -158,6 +158,114 @@ describe("the API", () => {
     }
     store.close();
   });
+
+  test("cacheTtl allows 30s and rejects values below 30s with workerd's error", async () => {
+    const { store, kv } = openStore(await open());
+    try {
+      await kv.put("k", "v", { metadata: { ok: true } });
+      expect(await kv.get("k", { cacheTtl: 30 })).toBe("v");
+      expect(await kv.getWithMetadata("k", { cacheTtl: 30 })).toEqual({ value: "v", metadata: { ok: true }, cacheStatus: null });
+      const badCacheTtlGet = kv.get("k", { cacheTtl: 29 });
+      await expect(badCacheTtlGet).rejects.toThrow("KV GET failed: 400 Invalid cache_ttl of 29. Cache TTL must be at least 30.");
+      const badCacheTtlMeta = kv.getWithMetadata("k", { cacheTtl: 29 });
+      await expect(badCacheTtlMeta).rejects.toThrow("KV GET failed: 400 Invalid cache_ttl of 29. Cache TTL must be at least 30.");
+      await expect(kv.get("k", { cacheTtl: 30.5 })).rejects.toThrow("KV GET failed: 400 Invalid cache_ttl of 30.5. Cache TTL must be at least 30.");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("key validation uses workerd's exact dot messages and method-specific 414 prefixes", async () => {
+    const { store, kv } = openStore(await open());
+    try {
+      for (const [badKey, expected] of [
+        [".", '"." is not allowed as a key name.'],
+        ["..", '".." is not allowed as a key name.'],
+      ] as const) {
+        for (const op of [
+          () => kv.get(badKey),
+          () => kv.getWithMetadata(badKey),
+          () => kv.put(badKey, "v"),
+          () => kv.delete(badKey),
+        ]) {
+          let err: unknown;
+          try {
+            await op();
+          } catch (e) {
+            err = e;
+          }
+          expect(err).toBeInstanceOf(TypeError);
+          expect((err as Error).message).toBe(expected);
+        }
+      }
+
+      const key512 = "x".repeat(512);
+      const key513 = "x".repeat(513);
+      const emojiKey512 = "🎉".repeat(128);
+      const emojiKey516 = "🎉".repeat(129);
+      await kv.put(key512, "ok");
+      expect(await kv.get(key512)).toBe("ok");
+      await kv.delete(key512);
+      await kv.put(emojiKey512, "ok");
+      expect(await kv.get(emojiKey512)).toBe("ok");
+      await kv.delete(emojiKey512);
+
+      await expect(kv.get(key513)).rejects.toThrow("KV GET failed: 414 UTF-8 encoded length of 513 exceeds key length limit of 512.");
+      await expect(kv.getWithMetadata(key513)).rejects.toThrow("KV GET failed: 414 UTF-8 encoded length of 513 exceeds key length limit of 512.");
+      await expect(kv.put(key513, "v")).rejects.toThrow("KV PUT failed: 414 UTF-8 encoded length of 513 exceeds key length limit of 512.");
+      await expect(kv.delete(key513)).rejects.toThrow("KV DELETE failed: 414 UTF-8 encoded length of 513 exceeds key length limit of 512.");
+      await expect(kv.put(emojiKey516, "v")).rejects.toThrow("KV PUT failed: 414 UTF-8 encoded length of 516 exceeds key length limit of 512.");
+    } finally {
+      store.close();
+    }
+  });
+
+  test("list({ prefix }) rejects prefixes over 512 UTF-8 bytes as a rejected Promise while allowing dots and 512-byte prefixes", async () => {
+    const { store, kv } = openStore(await open());
+    try {
+      await kv.put(".dot", "1");
+      await kv.put("..dotdot", "2");
+      await kv.put("123:a", "3");
+      await kv.put("k", "4");
+      expect((await kv.list({ prefix: "." })).keys).toEqual([{ name: "..dotdot" }, { name: ".dot" }]);
+      expect((await kv.list({ prefix: ".." })).keys).toEqual([{ name: "..dotdot" }]);
+      expect((await kv.list({ prefix: "" })).keys.map((entry) => entry.name)).toEqual(["..dotdot", ".dot", "123:a", "k"]);
+      expect((await kv.list({ prefix: "x".repeat(512) })).keys).toEqual([]);
+      expect((await kv.list({ prefix: "🎉".repeat(128) })).keys).toEqual([]);
+
+      // WebIDL ToString coercion for non-string prefix; null/undefined mean no prefix; Symbol and getter throws reject asynchronously.
+      expect((await kv.list({ prefix: 123 as unknown as string })).keys).toEqual([{ name: "123:a" }]);
+      expect((await kv.list({ prefix: { toString: () => "12" } as unknown as string })).keys).toEqual([{ name: "123:a" }]);
+      expect((await kv.list({ prefix: null as unknown as string })).keys.map((entry) => entry.name)).toEqual(["..dotdot", ".dot", "123:a", "k"]);
+      let prefixReads = 0;
+      const countedPrefix = {
+        get prefix() {
+          prefixReads += 1;
+          return "123";
+        },
+      };
+      expect((await kv.list(countedPrefix)).keys).toEqual([{ name: "123:a" }]);
+      expect(prefixReads).toBe(1);
+
+      const symbolPrefixList = kv.list({ prefix: Symbol("bad") as unknown as string });
+      await expect(symbolPrefixList).rejects.toThrow(TypeError);
+      const throwingPrefixList = kv.list({
+        get prefix(): string {
+          throw new Error("prefix getter failed");
+        },
+      });
+      await expect(throwingPrefixList).rejects.toThrow("prefix getter failed");
+
+      const longAsciiList = kv.list({ prefix: "x".repeat(513) });
+      await expect(longAsciiList).rejects.toThrow("KV GET failed: 414 UTF-8 encoded length of 513 exceeds key length limit of 512.");
+      const longCjkList = kv.list({ prefix: "中".repeat(171) });
+      await expect(longCjkList).rejects.toThrow("KV GET failed: 414 UTF-8 encoded length of 513 exceeds key length limit of 512.");
+      const longEmojiList = kv.list({ prefix: "🎉".repeat(129) });
+      await expect(longEmojiList).rejects.toThrow("KV GET failed: 414 UTF-8 encoded length of 516 exceeds key length limit of 512.");
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("eventual consistency", () => {

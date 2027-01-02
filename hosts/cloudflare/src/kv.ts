@@ -69,11 +69,14 @@ const encoder = new TextEncoder();
 // workerd keeps a leading byte order mark in what it reads, so JSON that starts with one doesn't parse.
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
-function checkKey(key: string): void {
+function checkKey(key: unknown, method: "GET" | "PUT" | "DELETE"): void {
   if (typeof key !== "string") throw new TypeError("Key name must be a string.");
   if (key === "") throw new TypeError("Key name cannot be empty.");
-  if (key === "." || key === "..") throw new TypeError(`Illegal key name "${key}". Please use a different name.`);
-  if (encoder.encode(key).byteLength > 512) throw new Error(`KV GET failed: 414 UTF-8 encoded length of ${encoder.encode(key).byteLength} exceeds key length limit of 512.`);
+  if (key === "." || key === "..") throw new TypeError(`"${key}" is not allowed as a key name.`);
+  const byteLen = encoder.encode(key).byteLength;
+  if (byteLen > 512) {
+    throw new Error(`KV ${method} failed: 414 UTF-8 encoded length of ${byteLen} exceeds key length limit of 512.`);
+  }
 }
 
 const fatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -81,8 +84,8 @@ const fatalDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 function checkCacheTtl(options: GetType | { type?: GetType; cacheTtl?: number } | undefined): void {
   if (typeof options !== "object" || options === null || options.cacheTtl === undefined) return;
   const n = Number(options.cacheTtl);
-  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 60) {
-    throw new Error(`KV GET failed: 400 Invalid cache_ttl of ${options.cacheTtl}. Cache TTL must be at least 60.`);
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 30) {
+    throw new Error(`KV GET failed: 400 Invalid cache_ttl of ${options.cacheTtl}. Cache TTL must be at least 30.`);
   }
 }
 
@@ -198,7 +201,7 @@ export class KvStore {
     return {
       get(key, options) {
         try {
-          checkKey(key);
+          checkKey(key, "GET");
           const type = typeOf(options);
           return ctx.io(label("get"), () => typed(store.read(ctx, key)?.value ?? null, type));
         } catch (err) {
@@ -207,7 +210,7 @@ export class KvStore {
       },
       getWithMetadata(key, options) {
         try {
-          checkKey(key);
+          checkKey(key, "GET");
           const type = typeOf(options);
           return ctx.io(label("get"), () => {
             const r = store.read(ctx, key);
@@ -218,7 +221,7 @@ export class KvStore {
         }
       },
       async put(key, value, options = {}) {
-        checkKey(key);
+        checkKey(key, "PUT");
         // Read before anything is awaited: the options count as they are at the call.
         const { expirationTtl, expiration: expirationAt, metadata: md } = options;
         const metadata = md === undefined ? null : (JSON.stringify(md) ?? null);
@@ -252,48 +255,57 @@ export class KvStore {
       },
       delete(key) {
         try {
-          checkKey(key);
+          checkKey(key, "DELETE");
           return ctx.io(label("delete"), () => store.write(key, null, null, null, ctx.nowNs(), ctx.node));
         } catch (err) {
           return Promise.reject(err);
         }
       },
       list(options = {}) {
-        const limit = options.limit ?? 1000;
-        if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
-          return Promise.reject(new Error(`KV GET failed: 400 Invalid key_count_limit of ${limit}. Please specify an integer greater than 0 and less than or equal to 1000.`));
-        }
-        let after: string | null = null;
-        if (options.cursor !== undefined && options.cursor !== null && options.cursor !== "") {
-          if (typeof options.cursor !== "string") {
-            return Promise.reject(new Error("KV GET failed: 400 Invalid cursor."));
+        try {
+          const limit = options.limit ?? 1000;
+          if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+            return Promise.reject(new Error(`KV GET failed: 400 Invalid key_count_limit of ${limit}. Please specify an integer greater than 0 and less than or equal to 1000.`));
           }
-          try {
-            after = fatalDecoder.decode(Uint8Array.from(atob(options.cursor), (c) => c.charCodeAt(0)));
-          } catch {
-            return Promise.reject(new Error("KV GET failed: 400 Invalid cursor."));
+          let after: string | null = null;
+          if (options.cursor !== undefined && options.cursor !== null && options.cursor !== "") {
+            if (typeof options.cursor !== "string") {
+              return Promise.reject(new Error("KV GET failed: 400 Invalid cursor."));
+            }
+            try {
+              after = fatalDecoder.decode(Uint8Array.from(atob(options.cursor), (c) => c.charCodeAt(0)));
+            } catch {
+              return Promise.reject(new Error("KV GET failed: 400 Invalid cursor."));
+            }
           }
+          const rawPrefix = options.prefix;
+          const prefix = rawPrefix == null ? "" : `${rawPrefix}`;
+          const prefixLen = encoder.encode(prefix).byteLength;
+          if (prefixLen > 512) {
+            return Promise.reject(new Error(`KV GET failed: 414 UTF-8 encoded length of ${prefixLen} exceeds key length limit of 512.`));
+          }
+          return ctx.io(label("list"), () => {
+            const now = ctx.nowNs().toString();
+            const rows = store.db
+              .query<{ key: string; metadata: string | null; expiration_ns: string | null }, [string, number, string, string, number]>(
+                `select key, metadata, expiration_ns from kv where present = 1 and substr(key, 1, ?2) = ?1 and (expiration_ns is null or cast(expiration_ns as integer) > cast(?3 as integer)) and key > ?4 order by key limit ?5`,
+              )
+              // SQLite's substr counts characters (code points), not UTF-16 units.
+              .all(prefix, [...prefix].length, now, after ?? "", limit + 1);
+            const page = rows.slice(0, limit);
+            const keys = page.map((r) => ({
+              name: r.key,
+              ...(r.expiration_ns === null ? {} : { expiration: Number(BigInt(r.expiration_ns) / 1_000_000_000n) }),
+              ...(r.metadata === null ? {} : { metadata: JSON.parse(r.metadata) as unknown }),
+            }));
+            const complete = rows.length <= limit;
+            return complete
+              ? { keys, list_complete: true, cacheStatus: null }
+              : { keys, list_complete: false, cursor: btoa(String.fromCharCode(...encoder.encode(page.at(-1)!.key))), cacheStatus: null };
+          });
+        } catch (err) {
+          return Promise.reject(err);
         }
-        const prefix = options.prefix ?? "";
-        return ctx.io(label("list"), () => {
-          const now = ctx.nowNs().toString();
-          const rows = store.db
-            .query<{ key: string; metadata: string | null; expiration_ns: string | null }, [string, number, string, string, number]>(
-              `select key, metadata, expiration_ns from kv where present = 1 and substr(key, 1, ?2) = ?1 and (expiration_ns is null or cast(expiration_ns as integer) > cast(?3 as integer)) and key > ?4 order by key limit ?5`,
-            )
-            // SQLite's substr counts characters (code points), not UTF-16 units.
-            .all(prefix, [...prefix].length, now, after ?? "", limit + 1);
-          const page = rows.slice(0, limit);
-          const keys = page.map((r) => ({
-            name: r.key,
-            ...(r.expiration_ns === null ? {} : { expiration: Number(BigInt(r.expiration_ns) / 1_000_000_000n) }),
-            ...(r.metadata === null ? {} : { metadata: JSON.parse(r.metadata) as unknown }),
-          }));
-          const complete = rows.length <= limit;
-          return complete
-            ? { keys, list_complete: true, cacheStatus: null }
-            : { keys, list_complete: false, cursor: btoa(String.fromCharCode(...encoder.encode(page.at(-1)!.key))), cacheStatus: null };
-        });
       },
     };
   }
