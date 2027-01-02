@@ -56,7 +56,7 @@ export function parseToml(text: string): TomlTable {
     return t;
   };
   const setKey = (t: TomlTable, k: string, v: TomlValue, at: Loc) => {
-    t[k] = v;
+    Object.defineProperty(t, k, { value: v, writable: true, enumerable: true, configurable: true });
     LINES.get(t)!.keys.set(k, at);
   };
   const root = newTable(null);
@@ -186,7 +186,7 @@ export function parseToml(text: string): TomlTable {
   const assign = (table: TomlTable, path: string[], v: TomlValue, at: Loc) => {
     let t = table;
     for (const p of path.slice(0, -1)) {
-      const next = t[p];
+      const next = Object.hasOwn(t, p) ? t[p] : undefined;
       if (next === undefined) {
         const fresh = newTable(at);
         setKey(t, p, fresh, at);
@@ -195,7 +195,7 @@ export function parseToml(text: string): TomlTable {
       else fail(`${p} is not a table`);
     }
     const last = path.at(-1)!;
-    if (last in t) fail(`duplicate key ${path.join(".")}`);
+    if (Object.hasOwn(t, last)) fail(`duplicate key ${path.join(".")}`);
     setKey(t, last, v, at);
   };
 
@@ -203,7 +203,7 @@ export function parseToml(text: string): TomlTable {
     let t = root;
     path.forEach((p, n) => {
       const isLast = n === path.length - 1;
-      let next = t[p];
+      let next = Object.hasOwn(t, p) ? t[p] : undefined;
       if (isLast && arrayOfTables) {
         if (next === undefined) setKey(t, p, (next = []), at);
         if (!Array.isArray(next)) fail(`${p} is not an array of tables`);
