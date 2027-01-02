@@ -428,8 +428,7 @@ export class Wire {
         // The connection is gone: there is nobody to answer.
         this.sockets.delete(msg.conn);
         // Once the peer closed it, a lost connection gives no second event.
-        if (sock.closedBy === "peer") sock.end.readyState = 3;
-        else sock.end.closed(1006, msg.reason, msg.kind === "ws-close");
+        if (sock.closedBy !== "peer") sock.end.closed(1006, msg.reason, false, false, true);
       }
       return;
     }

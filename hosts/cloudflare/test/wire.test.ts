@@ -7,10 +7,11 @@ import { TearWebSocket } from "../src/websocket.ts";
 test("an outbound WebSocket's close is sent and heard once, and a lost connection isn't answered", () => {
   const closed = { kind: "ws-close", code: 4001, reason: "bye" } as const;
   for (const [app, peer, seen, kinds] of [
-    [false, [{ kind: "ws-close", code: 1006, reason: "gone" }], [1006], []],
-    [false, [{ kind: "reset", reason: "gone" }], [1006], []],
-    [false, [closed, { kind: "reset", reason: "gone" }], [4001], []],
+    [false, [{ kind: "ws-close", code: 1006, reason: "gone" }], ["1006 false 1"], []],
+    [false, [{ kind: "reset", reason: "gone" }], ["1006 false 1"], []],
+    [false, [closed, { kind: "reset", reason: "gone" }], ["4001 true 2"], []],
     [true, [], [], ["ws-close"]],
+    [true, [{ kind: "reset", reason: "gone" }], ["1006 false 2"], ["ws-close"]],
   ] as const) {
     const sent: Message[] = [];
     const end = new TearWebSocket("proxy");
@@ -20,8 +21,13 @@ test("an outbound WebSocket's close is sent and heard once, and a lost connectio
     wire.deliver({ ...from, kind: "ws-accept", protocol: null });
     end.accept({ allowHalfOpen: true });
     const codes: unknown[] = [];
-    end.addEventListener("close", (e) => codes.push((e as Event & { code: number }).code));
+    end.addEventListener("close", (e) => {
+      const { code, wasClean } = e as Event & { code: number; wasClean: boolean };
+      if (code === 1006) end.close(4100);
+      codes.push(`${code} ${wasClean} ${end.readyState}`);
+    });
     if (app) {
+      end.close(4000, "bye");
       wire.closeSocket(from.conn, 4000, "bye");
       wire.deliver({ ...from, kind: "ws-ping" });
       expect(wire.release(from.conn)).toBeNull();
@@ -29,7 +35,7 @@ test("an outbound WebSocket's close is sent and heard once, and a lost connectio
     for (const m of peer) wire.deliver({ ...from, ...m });
     wire.close(true);
     expect(codes).toEqual([...seen]);
-    if (!app) expect(end.readyState).toBe(3);
+    expect(end.readyState).toBe(app && seen.length > 0 ? 3 : 2);
     expect(sent.map((m) => m.kind)).toEqual([...kinds]);
   }
 });
