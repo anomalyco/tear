@@ -588,14 +588,11 @@ impl DetEnv {
                             return cmd;
                         }
                         Err(_) => {
-                            // Never pass a `.bat`/`.cmd` directly to `tear_launch.exe` as plain
-                            // exe argv: only unencodable inputs (`\r`/`\n` in args, or `"`, `\r`,
-                            // `\n`, trailing `\` in script path, none of which can be a runnable
-                            // NTFS batch file) reach here, so `std::process::Command::spawn`
-                            // fails closed at spawn time.
-                            let mut direct = Command::new(program_path);
-                            direct.args(&all_args);
-                            return direct;
+                            // Fail closed without invoking `tear_launch.exe` or `cmd.exe`:
+                            // an embedded NUL program path forces `std::process::Command`
+                            // (`spawn`/`output`/`status`) to fail with `ErrorKind::InvalidInput`
+                            // before `CreateProcessW` is ever called.
+                            return Command::new("\0");
                         }
                     }
                 }
@@ -1044,11 +1041,21 @@ mod tests {
             );
         }
 
-        // Invalid batch arguments (containing `\n`) must NOT be passed bare to tear_launch.exe;
-        // they stay on the direct `Command` so `std::process::Command::spawn` rejects them.
+        // Unencodable batch arguments (`\n`) and paths (`\n`, `"`) must fail closed with a
+        // NUL sentinel program (never falling back to bare `Command::new(script)` or bare
+        // `tear_launch.exe`).
         let invalid_batch_args = vec!["one,two".to_owned(), "bad\narg".to_owned()];
         let cmd_batch_invalid = det_no_preload.new_command(batch_script, &invalid_batch_args);
-        assert_eq!(cmd_batch_invalid.get_program(), batch_script.as_os_str());
-        assert_eq!(collect_args(&cmd_batch_invalid), invalid_batch_args);
+        assert_eq!(cmd_batch_invalid.get_program(), std::ffi::OsStr::new("\0"));
+        assert!(collect_args(&cmd_batch_invalid).is_empty());
+
+        for bad_script in [
+            Path::new("C:\\nonexistent\\bad\n&echo PWNED.cmd"),
+            Path::new(r#"C:\nonexistent\bad"name.cmd"#),
+        ] {
+            let cmd_bad_path = det_no_preload.new_command(bad_script, &[]);
+            assert_eq!(cmd_bad_path.get_program(), std::ffi::OsStr::new("\0"));
+            assert!(collect_args(&cmd_bad_path).is_empty());
+        }
     }
 }

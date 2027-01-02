@@ -171,8 +171,9 @@ fn append_bat_arg(out: &mut String, arg: &str) {
 /// this accepts valid NTFS script paths containing `^` or `%` (escaping `%` via `%%cd:~,%`
 /// inside quotes, stripping an equivalent `\\?\` verbatim prefix for `cmd.exe`) and escapes
 /// `%` and `"` in arguments so `DetEnv::new_command` never bypasses `tear_launch.exe` for any
-/// runnable `.bat`/`.cmd` target. Rejects only inputs that cannot be safely represented or
-/// executed (`"`, `\r`, `\n`, or trailing `\` in script paths, and `\r`/`\n` in arguments).
+/// runnable `.bat`/`.cmd` target. Returns `Err` for unencodable inputs (`"`, `\r`, `\n`, or
+/// trailing `\` in script paths, and `\r`/`\n` in arguments) so `DetEnv` fails closed with
+/// `InvalidInput` instead of spawning `cmd.exe`.
 pub fn build_escaped_batch_payload(script: &Path, args: &[String]) -> Result<String, &'static str> {
     let normalized = strip_verbatim_if_equivalent(script);
     let script_str = normalized.to_string_lossy();

@@ -429,3 +429,73 @@ fn windows_det_env_wraps_batch_scripts_with_caret_percent_and_verbatim_paths() {
         }
     }
 }
+
+#[test]
+fn windows_det_env_fails_closed_for_unencodable_batch_paths_and_args() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir in target");
+    let valid_script = dir.path().join("valid.cmd");
+    std::fs::write(&valid_script, "@echo off\r\necho RAN\r\n").expect("write valid.cmd");
+
+    let mut preload_no_aslr = DetConfig::for_engine(EngineKind::Generic, 7);
+    preload_no_aslr.enable_preload = true;
+    preload_no_aslr.disable_aslr = true;
+
+    let mut no_aslr_only = DetConfig::for_engine(EngineKind::Generic, 7);
+    no_aslr_only.enable_preload = false;
+    no_aslr_only.disable_aslr = true;
+
+    let invalid_paths = [
+        (
+            "newline-in-path",
+            Path::new("C:\\nonexistent\\bad\n&echo PWNED.cmd"),
+        ),
+        (
+            "cr-in-path",
+            Path::new("C:\\nonexistent\\bad\r&echo PWNED.cmd"),
+        ),
+        ("quote-in-path", Path::new(r#"C:\nonexistent\bad"name.cmd"#)),
+    ];
+
+    for (mode_name, cfg) in [
+        ("preload+no-aslr", &preload_no_aslr),
+        ("no-aslr-only", &no_aslr_only),
+    ] {
+        let det = DetEnv::build(cfg, None);
+        for (case_name, bad_path) in invalid_paths {
+            let err = det
+                .build_command(bad_path, &[])
+                .output()
+                .expect_err(&format!(
+                    "{case_name} under {mode_name} must fail closed instead of spawning cmd.exe"
+                ));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{case_name} under {mode_name} must fail with InvalidInput, got {err:?}"
+            );
+        }
+
+        for (case_name, bad_args) in [
+            (
+                "newline-in-arg",
+                vec!["one,two".to_owned(), "bad\narg".to_owned()],
+            ),
+            (
+                "cr-in-arg",
+                vec!["one,two".to_owned(), "bad\rarg".to_owned()],
+            ),
+        ] {
+            let err = det
+                .build_command(&valid_script, &bad_args)
+                .output()
+                .expect_err(&format!(
+                    "{case_name} under {mode_name} must fail closed with InvalidInput"
+                ));
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "{case_name} under {mode_name} must fail with InvalidInput, got {err:?}"
+            );
+        }
+    }
+}
