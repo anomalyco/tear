@@ -75,6 +75,8 @@ interface Outbound {
   resolve(res: Response): void;
   reject(err: unknown): void;
   controller: ReadableStreamDefaultController<Uint8Array> | null;
+  /** The app waits for more of the response than has arrived. */
+  pulled: boolean;
   /** Removes the request's abort listener. */
   detach(): void;
 }
@@ -223,6 +225,12 @@ export class Wire {
     return this.inbound.size;
   }
 
+  /** Whether requests or WebSockets keep the node working. A response stream does while the app waits for more of it. */
+  get working(): boolean {
+    const reading = [...this.outbound.values()].some((out) => out.pulled);
+    return this.serving > 0 || this.waiting > 0 || this.holdsSockets || reading;
+  }
+
   /** Response body pumps that yielded at the turn's budget and are waiting for a later turn. */
   get hasPausedPumps(): boolean {
     for (const inb of this.inbound.values()) {
@@ -336,6 +344,7 @@ export class Wire {
         resolve,
         reject,
         controller: null,
+        pulled: false,
         detach: () => {},
       };
       const onAbort = () => {
@@ -478,12 +487,15 @@ export class Wire {
           start: (c) => {
             controller = c;
           },
+          pull: () => {
+            out.pulled = true;
+          },
           cancel: () => {
             if (out.state !== "streaming") return;
             this.closeOutbound(out);
             this.emit({ conn: out.conn, from: this.node, to: out.to, kind: "reset", reason: "cancelled" });
           },
-        });
+        }, { highWaterMark: 0 }); // Pulled only when a read finds nothing to take.
         let res: Response;
         try {
           res = new Response(stream, { status: msg.status, headers });
@@ -517,7 +529,8 @@ export class Wire {
     }
     if (msg.kind === "chunk") {
       if (out.state !== "streaming") throw new SystemFailure("protocol", `${this.node} got a chunk on ${out.conn}, which isn't streaming`);
-      out.controller?.enqueue(bytesOf(msg.body));
+      out.pulled = false;
+      out.controller?.enqueue(bytesOf(msg.body)); // Pulls again if another read waits.
       return;
     }
     if (msg.kind === "end") {

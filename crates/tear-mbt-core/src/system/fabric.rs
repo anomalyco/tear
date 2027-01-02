@@ -1189,6 +1189,23 @@ impl<'c> Fabric<'c> {
     /// Nor does the end of a half-closed WebSocket a close already reached: only the end still
     /// waiting for one is reset.
     pub fn cut(&mut self, a: &str, b: Option<&str>, a_gone: bool) {
+        self.cut_except(a, b, a_gone, &[]);
+    }
+
+    /// Evicts `node`: [`Self::cut`] with it gone, except that the connections it knows by a name
+    /// in `kept` stay as they are, with what is queued on them either way.
+    pub fn evict(&mut self, node: &str, kept: &[String]) {
+        let kept: Vec<u64> = self
+            .known
+            .iter()
+            .filter(|((n, _, name), _)| n == node && kept.contains(name))
+            .map(|(_, generation)| *generation)
+            .collect();
+        self.cut_except(node, None, true, &kept);
+    }
+
+    /// [`Self::cut`], leaving the connections of the generations in `kept` alone.
+    fn cut_except(&mut self, a: &str, b: Option<&str>, a_gone: bool, kept: &[u64]) {
         let between = |c: &Conn| {
             let ends = [c.client.as_str(), c.server.as_str()];
             ends.contains(&a) && b.is_none_or(|b| ends.contains(&b))
@@ -1196,7 +1213,7 @@ impl<'c> Fabric<'c> {
         let open: Vec<u64> = self
             .conns
             .iter()
-            .filter(|(_, c)| c.open && between(c))
+            .filter(|(g, c)| c.open && between(c) && !kept.contains(g))
             .map(|(g, _)| *g)
             .collect();
         for generation in open {
@@ -1239,15 +1256,20 @@ impl<'c> Fabric<'c> {
         }
         if a_gone {
             for c in self.conns.values_mut() {
-                if (c.client == a || c.server == a) && !c.gone.iter().any(|g| g == a) {
+                if (c.client == a || c.server == a)
+                    && !kept.contains(&c.generation)
+                    && !c.gone.iter().any(|g| g == a)
+                {
                     c.gone.push(a.to_owned());
                 }
             }
-            self.known.retain(|(node, _, _), _| node != a);
+            self.known
+                .retain(|(node, _, _), g| node != a || kept.contains(g));
             // Nothing reaches `a`, and of what it sent only the resets standing for its end stay.
             self.drop_queued("dropped", |q| {
-                q.msg.to != a
-                    && (q.msg.from != a || matches!(q.msg.kind, MessageKind::Reset { .. }))
+                kept.contains(&q.generation)
+                    || q.msg.to != a
+                        && (q.msg.from != a || matches!(q.msg.kind, MessageKind::Reset { .. }))
             });
             self.timer_seq.remove(a);
             self.next_timer.remove(a);

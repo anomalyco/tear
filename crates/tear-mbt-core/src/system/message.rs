@@ -495,7 +495,7 @@ pub struct HostReply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<HostError>,
-    /// An action's result, or a `settle`'s snapshot.
+    /// An action's result, a `settle`'s snapshot, or the connections an `evict` kept (`kept`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
     /// The action's result isn't ready: it arrives later in a `done` entry.

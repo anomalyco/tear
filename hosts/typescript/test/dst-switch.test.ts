@@ -240,3 +240,37 @@ describe("ReplaySwitch service headers", () => {
     ]);
   });
 });
+
+describe("ReplaySwitch evict", () => {
+  test("keeps the connections the host names, with what is in flight on them, and resets the others", () => {
+    const sw = new ReplaySwitch({
+      epochNs: 0n,
+      horizonNs: 1_000_000_000n,
+      hosts: [
+        { name: "c", nodes: ["c"] },
+        { name: "s", nodes: ["s"] },
+      ],
+      services: [],
+      links: { c: ["s"] },
+    });
+    const both = (from: string, m: object) => sw.absorb(from, from, replyWith(["c/0", "c/1"].map((conn) => ({ conn, from, to: from === "c" ? "s" : "c", ...m }) as Message)));
+    const deliver = () => {
+      const got: string[] = [];
+      for (let item = sw.ready()[0]; item !== undefined; item = sw.ready()[0]) {
+        const { msg } = sw.take(item) as { msg: Message };
+        got.push(`${msg.to} ${msg.conn} ${msg.kind}`);
+      }
+      return got;
+    };
+    both("c", { kind: "ws-open", url: "http://s.tear.test/", protocols: [] });
+    deliver();
+    both("s", { kind: "ws-accept", protocol: null });
+    deliver();
+    both("c", { kind: "ws-message", body: { text: "up" } });
+    both("s", { kind: "ws-message", body: { text: "down" } });
+    sw.evict("s", ["c/0"]);
+    expect(deliver()).toEqual(["s c/0 ws-message", "c c/0 ws-message", "c c/1 reset"]);
+    both("s", { kind: "ws-message", body: { text: "later" } });
+    expect(deliver()).toEqual(["c c/0 ws-message"]);
+  });
+});

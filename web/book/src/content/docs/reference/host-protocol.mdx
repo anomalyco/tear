@@ -119,7 +119,7 @@ A `--listen` run has one more deadline: the **dial-in accept timeout of 30 secon
 | `reply` | `node`, `nowNs`, `calls` | Run the test's `reply` hooks for the sends the last `act` made, after tear settled and observed. A passing reply is plain `ok: true`; an assertion fails it at the step the reply arrived. |
 | `turn` | `node`, `nowNs`, `deliver` **or** `timers: true`, `schedules` | Deliver one item to `node`, or say its timers are due, and run it until quiet. |
 | `settle` | `node`, `nowNs` | Observe only: the reply's `result` is the node's snapshot. Doing work here is `settle-did-work`. |
-| `evict` | `node`, `nowNs` | Drop `node`'s memory and keep its storage, with no finalizers run (a Durable Object evicted). |
+| `evict` | `node`, `nowNs` | Drop `node`'s memory and keep its storage, with no finalizers run (a Durable Object evicted). The reply may name connections that stay open. |
 | `close` | none | End the trial. The host waits for the next `open`; at end of input it exits with status 0. |
 
 `open`'s `test` names which of a local-host host's tests to open; a process host ignores it. `urls` maps every fake service and every peer node this host may reach to its address, and `dataDir` is empty when tear gives none. `sharedDir` is the directory every host of a trial shares; it's absent for a one-host test. `recordDir` is where a host may write its recording (`<record dir>/<host>`), and is absent when tear isn't recording. It's a path on tear's machine: a host on another filesystem (a phone dialing in) has to put its files there itself, or tear finds nothing to show.
@@ -175,7 +175,7 @@ Every reply carries the same envelope:
 | Field | Meaning |
 |---|---|
 | `ok` | Whether the request succeeded. |
-| `result` | The request's result, for `describe`, `choices`, `act` and `settle`. Absent on a plain `ok`. |
+| `result` | The request's result, for `describe`, `choices`, `act`, `settle` and `evict`. Absent on a plain `ok`. |
 | `pending` | On `act`: `true` when the action hasn't returned; its result comes in `done`. |
 | `error` | On `ok: false`: `{ kind, message, stack?, failure? }` (below). |
 | `idle` | Always `true`: the node is quiet. |
@@ -211,7 +211,8 @@ What `result` holds by op:
 | `check` | none: a passing reply is plain `ok: true`; an assertion fails it as `ok: false` with `error.kind: "assert"` and `error.failure`. |
 | `reply` | none: a passing reply is plain `ok: true`; an assertion fails it the same way. |
 | `settle` | The node's snapshot as raw JSON (or `null`). |
-| `open`, `turn`, `evict`, `close` | none (`ok: true`). |
+| `evict` | Optional: `{ "kept": [conn] }`, the names of the node's connections that outlive its memory (an idle Durable Object's hibernatable WebSockets). What is in flight on them still arrives. tear resets all the others, and with no `result` every one. Any other `result` is a `protocol` error. |
+| `open`, `turn`, `close` | none (`ok: true`). |
 
 `TestInfo` is `{ id, description?, maxSteps?, bug?, services?: string[], hosts: string[], concurrency?, allowPending?, processes?, cover? }`. `id` is required and unique in a `describe`; `hosts` names every host the test composes, in declaration order; `maxSteps` is at least 1; `concurrency` is 2 or more when present; `processes` is at least 1 and says how many processes a run holds: the host process plus anything it declares beside itself, such as a `mysqlServer()` host's owned `mysqld` (absent is 1). `cover` declares coverage requirements as `[{ "label": "…", "minPercent": 5 }]`, unique non-empty labels up to 1024 bytes with `minPercent` a finite number from 0 to 100; each label is matched in the default `events` category over passing trials, and 0 means at least one passing trial must hit it. `tear test --jobs` counts a test as that many processes.
 

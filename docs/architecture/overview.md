@@ -197,7 +197,7 @@ Requests:
 | `settle` | `node`, `nowNs` | an observation only: the node's snapshot |
 | `check` | `nowNs`, `calls` | plain `ok: true`; an assertion fails the reply as `error.kind: "assert"` with `error.failure` |
 | `reply` | `node`, `nowNs`, `calls` | plain `ok: true`; runs the test's reply hooks for the sends the last act made, after tear settled and observed |
-| `evict` | `node`, `nowNs` | – |
+| `evict` | `node`, `nowNs` | `result: { kept: string[] }` if any of its connections stay open; tear resets the rest |
 | `close` | – | ends the trial |
 
 A `TestInfo` is `{ id, description?, maxSteps?, bug?, services?, hosts, concurrency?, allowPending? }`; a `ChoiceWire` is `{ weight?, action }` or `{ weight?, name, gen }`; a `FailureWire` is `{ name?, message, expected?, observed?, pattern?, knownBug? }`; an `OpenCall` is `{ id, service, method, path, headers, body, started }`, with `id` assigned by the engine in arrival order (`llm#1`, `llm#2`, …). A command is exactly one of `{ send: { host, action, id } }`, `{ serviceReply: { service, call, part } }` or `{ env: { kind, … } }`. Replies always carry `idle`, `out` (messages sent), `nextTimerNs` and `timers`, `events` stamped `tNs`, `done` (pending acts finished), `decisions` (the platform and runtime streams, and the db stream when the host has database gates), `nodes` (nodes created) and `commands`, plus `result`, `pending` or a structured `error: { kind, message, stack?, failure? }`. Clock and sequence values are u64 decimal strings, app values travel as raw JSON byte for byte, and decoding is strict on both sides. Every reply, passed or failed, may carry the test's `state`.

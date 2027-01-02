@@ -552,6 +552,15 @@ export function safeDirName(name: string): string {
   return name.replace(/[^A-Za-z0-9_-]/gu, "_");
 }
 
+/** The connections an `evict` result names, as strict as tear's `kept_conns`. */
+export function keptConns(host: string, result: unknown): readonly string[] {
+  if (typeof result === "object" && result !== null && Object.keys(result).length === 1 && "kept" in result) {
+    const { kept } = result;
+    if (Array.isArray(kept) && kept.every((conn) => typeof conn === "string")) return kept;
+  }
+  throw new Error(`host "${host}" protocol: the result of \`evict\` must be { kept: string[] }, got ${JSON.stringify(result)}`);
+}
+
 interface SpawnChildHostOptions {
   readonly absFile: string;
   readonly cliPath: string;
@@ -1323,10 +1332,11 @@ class SystemSessionImpl implements DstSystemSession {
       case "evict": {
         const node = s("node");
         if (node === undefined) throw new Error("env.evict needs a node");
-        this.sw.cut(node, undefined, true);
         this.interruptPending((n) => n === node, 'node "' + node + '" was evicted');
         const host = this.hostForNode(node);
         const { reply } = await this.send(host, { op: "evict", node, nowNs: this.sw.nowNs });
+        // The host may name connections that outlive the node's memory: the rest are reset.
+        this.sw.evict(node, "result" in reply ? keptConns(host.decl.name, reply.result) : []);
         this.absorbReply(node, host.decl.name, reply);
         return;
       }

@@ -331,7 +331,7 @@ Without `--schedule`, every stream runs its **default order** (messages delivere
 | `{ env: { kind: "release", link: "client>server" } }` | They're ready again, oldest first. (`from` and `to` fields work too.) |
 | `{ env: { kind: "cut", between: ["client", "server"] } }` | Resets every open connection between the two: each side sees an aborted request, a stream reset, or a WebSocket close with code 1006. |
 | `{ env: { kind: "advance", by: { ms: N } \| { ns: N } \| "next" } }` | Moves `T` forward by `N` ms, by `N` nanoseconds, or to the earliest pending timer. `N` nanoseconds may be a whole number or a digit string. |
-| `{ env: { kind: "evict", node: "do:Inventory/concert-42" } }` | Drops the node's memory and keeps its storage, with no finalizers run. Its connections are reset and its pending actions end. |
+| `{ env: { kind: "evict", node: "do:Inventory/concert-42" } }` | Drops the node's memory and keeps its storage, with no finalizers run. Its connections are reset and its pending actions end. An idle Durable Object's hibernatable WebSockets [stay open](/tear-docs/mbt/cloudflare/#alarms-eviction-and-ctxabort); a busy one's end with 1006. |
 | `{ env: { kind: "restart", host: "edge" } }` | Respawns the host's process (module-level state really starts over), keeps its `dataDir` and the trial's `sharedDir`, resets its connections, and drops its dynamic nodes, which it finds again from their storage when they're next addressed. |
 
 An `env` action names nodes and hosts the system knows; anything else fails as `unknown-route`.

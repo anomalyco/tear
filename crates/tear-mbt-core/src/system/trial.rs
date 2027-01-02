@@ -1347,7 +1347,6 @@ impl<'a> Trial<'a> {
                 if !self.fabric.is_node(&node) {
                     return Err(bad());
                 }
-                self.fabric.cut(&node, None, true);
                 self.interrupt(|n| n == node);
                 let host = self.fabric.host_of(&node).unwrap_or_default().to_owned();
                 let need = SystemNeed::Evict {
@@ -1355,6 +1354,21 @@ impl<'a> Trial<'a> {
                     now_ns: self.fabric.now,
                 };
                 let reply = self.ask_host(need, &node).await?;
+                // The host may name connections that outlive the node's memory: the rest are reset.
+                let kept = match &reply.result {
+                    Some(result) if reply.ok => kept_conns(result).ok_or_else(|| {
+                        let error = HostError {
+                            kind: HostErrorKind::Protocol,
+                            message: format!(
+                                "the result of `evict` must be {{ kept: string[] }}, got {result}"
+                            ),
+                            stack: None,
+                        };
+                        self.host_failure(&node, Some(error))
+                    })?,
+                    _ => Vec::new(),
+                };
+                self.fabric.evict(&node, &kept);
                 self.touched.insert(node.clone());
                 self.absorb(&node, &host, reply)?;
             }
@@ -1577,6 +1591,15 @@ fn drawable_choices(
 fn raw_value(raw: &Option<Box<RawValue>>) -> Option<Value> {
     raw.as_deref()
         .and_then(|r| serde_json::from_str(r.get()).ok())
+}
+
+/// The connections an `evict` result names, or `None` if it isn't exactly `{ kept: string[] }`.
+fn kept_conns(result: &Value) -> Option<Vec<String>> {
+    let result = result.as_object().filter(|r| r.len() == 1)?;
+    let kept = result.get("kept")?.as_array()?;
+    kept.iter()
+        .map(|conn| conn.as_str().map(str::to_owned))
+        .collect()
 }
 
 fn fnv(s: &str) -> u64 {

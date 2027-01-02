@@ -13,7 +13,7 @@ import {
   openSystem,
   resolvePlaywrightBrowsersPath,
 } from "../src/dst/index.ts";
-import { safeDirName, virtualPidForHost } from "../src/dst/system.ts";
+import { keptConns, safeDirName, virtualPidForHost } from "../src/dst/system.ts";
 import {
   ensureComponentBuild,
   fnv128File,
@@ -1331,6 +1331,30 @@ describe("openSystem() restart", () => {
       expect(await sys.observe()).toEqual({ a: a1, b: b1 });
       await sys.restart("a");
       expect(await sys.observe()).toEqual({ a: a2, b: b1 });
+    } finally {
+      await sys.close();
+    }
+  });
+});
+
+describe("openSystem() evict", () => {
+  test("a result that names no list of connections is a protocol error", () => {
+    expect(keptConns("h", { kept: ["c/0"] })).toEqual(["c/0"]);
+    for (const result of [null, {}, [["c/0"]], { kept: "c/0" }, { kept: ["c/0", 1] }, { kept: [], more: 1 }]) {
+      expect(() => keptConns("h", result)).toThrow('host "h" protocol: the result of `evict` must be { kept: string[] }, got ');
+    }
+  });
+
+  test("keeps a connection the host names, with a message held on its way", async () => {
+    const sys = await openSystem(path.join(import.meta.dir, "fixtures/evict.system.ts"), { seed: 7n });
+    try {
+      await sys.hold("do:Room/a", "worker");
+      await sys.act("client", "one");
+      await sys.evict("do:Room/a");
+      await sys.evict("do:Room/a");
+      await sys.release("do:Room/a", "worker");
+      await sys.act("client", "two");
+      expect(await sys.observe<readonly string[]>("client")).toEqual(["one 1", "two 1"]);
     } finally {
       await sys.close();
     }

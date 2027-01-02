@@ -394,6 +394,18 @@ test("a lost hibernatable socket isn't listed once webSocketClose aborts the obj
   expect(await log("object")).toEqual(["abort:1006:2:true", "kept", "listed:0"]);
 });
 
+test("an eviction lets the object's answer to a close arrive, and ends the sockets still waiting for one", async () => {
+  await boot();
+  const [idle, unanswered, answered] = [await open("/hibernatable"), await open("/hibernatable"), await open("/hibernatable")];
+  const names = rig.platform.inspect("do:Room/a")!.sockets;
+  rig.wsClose(unanswered, 4002, "never");
+  rig.wsClose(answered, 4002, "answer");
+  await settled();
+  for (const _ of ["evicted", "evicted again"]) expect(await rig.evict("do:Room/a")).toMatchObject({ result: { kept: [names[0], names[2]] } });
+  await settled();
+  expect([idle, unanswered, answered].map((ws) => rig.frames(ws).slice(1))).toEqual([[], ["close:1006:Connection ended"], ["late", "close:4100:mine"]]);
+});
+
 test.each(["answers late", "is evicted"])("an object that %s leaves alone the connection a restarted client opens by its old socket's name", async (how) => {
   await boot();
   const ws = await open("/hibernatable");
