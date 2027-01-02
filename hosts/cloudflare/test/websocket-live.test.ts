@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { addressed } from "@tear/host/effect";
 import type { Schedule, ScheduleLog } from "@tear/host/system";
-import { TearWebSocket, WebSocketPair, validateCloseCode } from "../src/websocket.ts";
+import { SocketEnd, TearWebSocket, WebSocketPair, validateCloseCode } from "../src/websocket.ts";
 import { bufferCases } from "./fixtures/buffers.ts";
 import { log } from "./fixtures/log.ts";
 import { MS, Rig, T0, fixtureHost } from "./helpers.ts";
@@ -417,7 +417,7 @@ test("a buffer over shared memory is sent as its bytes, as on workerd", () => {
   const shared = new SharedArrayBuffer(2);
   new Uint8Array(shared).set([255, 1]);
   const sent: unknown[] = [];
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   ws.bind("c", { send: (body) => sent.push(body), close: () => {} });
   ws.send(shared as unknown as ArrayBuffer);
   expect(sent).toEqual([{ bytes: Buffer.from([255, 1]).toString("base64") }]);
@@ -426,7 +426,7 @@ test("a buffer over shared memory is sent as its bytes, as on workerd", () => {
 test("a pair end sends the bytes workerd reads from a detached, resized, overridden or shared buffer", () => {
   const { values, bytes, overwrite } = bufferCases();
   const sent: unknown[] = [];
-  const server = new WebSocketPair()[1];
+  const server = TearWebSocket.end(new WebSocketPair()[1])!;
   // Sent before the 101, so the frames wait for the connection.
   for (const value of Object.values(values)) server.send(value);
   overwrite();
@@ -444,7 +444,8 @@ test("close codes match workerd's range", () => {
 });
 
 test("handler properties hold what workerd's do", () => {
-  const ws = new TearWebSocket("pair");
+  const end = new SocketEnd("pair");
+  const ws = end.app;
   expect([ws.onopen, ws.onmessage, ws.onclose, ws.onerror]).toEqual([null, null, null, null]);
   const ran: string[] = [];
   const handler = function (this: unknown) {
@@ -452,24 +453,26 @@ test("handler properties hold what workerd's do", () => {
   };
   ws.onmessage = handler;
   expect(ws.onmessage).toBe(handler);
-  ws.addEventListener("message", () => ran.push("listener"));
+  ws.addEventListener("message", function (this: unknown) {
+    ran.push(this === ws ? "listener" : "listener with another this");
+  } as EventListener);
   // Cleared and set again, it goes after the listener.
   ws.onmessage = "not an object" as never;
   expect(ws.onmessage).toBeNull();
   ws.onmessage = handler;
-  ws.receive({ text: "hi" });
+  end.receive({ text: "hi" });
   expect(ran.splice(0)).toEqual(["listener", "handler"]);
   // An object is kept, and never called.
   const object = { handleEvent: handler };
   ws.onmessage = object as never;
   expect(ws.onmessage as unknown).toBe(object);
-  ws.receive({ text: "hi" });
+  end.receive({ text: "hi" });
   expect(ran).toEqual(["listener"]);
 });
 
 test("close() without a code is 1005, also before the 101; a reason without a code, or 1005 itself, is refused", () => {
   const closes: unknown[] = [];
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   expect(() => ws.close(undefined, "why")).toThrow(expect.objectContaining({ name: "InvalidAccessError", message: "If you specify a WebSocket close reason, you must also specify a code." }));
   expect(() => ws.close(1005)).toThrow(RangeError);
   ws.close();

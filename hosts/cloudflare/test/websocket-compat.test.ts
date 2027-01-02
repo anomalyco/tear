@@ -12,7 +12,7 @@ import { builtins } from "@tear/host/builtins";
 import { effect } from "@tear/host/effect";
 import type { WireMessage } from "@tear/host/system";
 import { cloudflare } from "../src/index.ts";
-import { TearWebSocket } from "../src/websocket.ts";
+import { SocketEnd } from "../src/websocket.ts";
 import { compatible } from "../src/wrangler.ts";
 import { MS, Rig, T0 } from "./helpers.ts";
 
@@ -89,6 +89,26 @@ writeFileSync(
     const value = new URL(url).searchParams.get("half");
     return value === null ? undefined : { allowHalfOpen: value === "undefined" ? undefined : JSON.parse(value) };
   };
+  // /named?name=&when=: every end has its own property \`name\`, and the app uses only the prototype's methods.
+  const names = new WeakMap();
+  function put(ws, name) {
+    names.set(ws, name);
+    if (!Reflect.set(ws, name, "own") || ws[name] !== "own") Object.defineProperty(ws, name, { value: "own" });
+  }
+  const echo = (ws, data) => Object.getPrototypeOf(ws).send.call(ws, ws[names.get(ws)] + ":" + data);
+  function named({ url }, ctx) {
+    const { name, when } = Object.fromEntries(new URL(url).searchParams);
+    const [client, server] = Object.values(new WebSocketPair());
+    const methods = Object.getPrototypeOf(server);
+    const set = () => [client, server].forEach((ws) => put(ws, name));
+    if (when === "before") set();
+    if (url.includes("/hibernatable")) ctx.acceptWebSocket(server);
+    else methods.accept.call(server);
+    if (when === "after") set();
+    Reflect.set(methods, "onmessage", ({ data }) => echo(server, data), server);
+    methods.serializeAttachment.call(server, "kept");
+    return new Response(null, { status: 101, webSocket: client });
+  }
   function serve(options, ctx) {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept(options);
@@ -104,16 +124,10 @@ writeFileSync(
         for (const member of room) member.send("http");
         return new Response("said");
       }
+      if (path.startsWith("/named")) return named(request, this.ctx);
       if (path === "/object" || path === "/relay") return serve(half(request), this.ctx);
       const [client, server] = Object.values(new WebSocketPair());
       if (path === "/hibernatable") (this.ctx.acceptWebSocket(server), server.serializeAttachment(["kept"]));
-      else if (path === "/overridden") {
-        // PartyServer puts its own attachment methods on the socket; \`closedByPeer\` is the platform's name.
-        this.ctx.acceptWebSocket(server);
-        server.serializeAttachment("kept");
-        for (const name of ["serializeAttachment", "deserializeAttachment", "closedByPeer"])
-          Object.defineProperty(server, name, { value: () => log.push("called " + name) });
-      }
       else {
         server.accept();
         server.addEventListener("close", (e) => log.push("close:" + e.code + ":" + e.reason + ":" + server.readyState));
@@ -123,12 +137,16 @@ writeFileSync(
       return new Response(null, { status: 101, webSocket: client });
     }
     async webSocketMessage(ws, data) {
+      if (names.has(ws)) return echo(ws, data);
       if (data === "close") ws.close(4100, "mine");
       if (data === "fail later") throw await new Promise((done) => setTimeout(done, 500, new Error("planned")));
       ws.send(data.constructor.name);
     }
     async webSocketClose(ws, code, reason) {
-      if (reason === "overridden") log.push(WebSocket.prototype.deserializeAttachment.call(ws));
+      if (names.has(ws)) {
+        const methods = Object.getPrototypeOf(ws);
+        return methods.close.call(ws, code, methods.deserializeAttachment.call(ws));
+      }
       const listed = () => this.ctx.getWebSockets().includes(ws);
       log.push(reason + ":" + code + ":" + ws.readyState + ":" + listed());
       // Each call gives a new copy.
@@ -148,7 +166,18 @@ writeFileSync(
       const path = new URL(request.url).pathname;
       if (path === "/worker/log") return Response.json(log);
       if (path === "/worker") return serve(half(request));
+      if (path === "/worker/names") {
+        const all = [];
+        for (let o = new WebSocketPair()[1]; o !== Object.prototype; o = Object.getPrototypeOf(o)) all.push(...Object.getOwnPropertyNames(o));
+        return Response.json([...new Set(all)]);
+      }
+      if (path === "/named/worker") return named(request);
       const room = env.ROOM.getByName("a");
+      if (path.startsWith("/named")) {
+        const res = await room.fetch(request);
+        put(res.webSocket, new URL(request.url).searchParams.get("name"));
+        return res;
+      }
       if (!path.startsWith("/upstream") && path !== "/relay") return room.fetch(request);
       const { webSocket } = await room.fetch(new Request(request.url, { headers: { Upgrade: "websocket" } }));
       if (path === "/relay") {
@@ -303,12 +332,16 @@ test.each(REPLY)("only the app answers a hibernatable socket's close, in webSock
   expect(await log("object")).toHaveLength(entries.length);
 });
 
-test("the platform calls no method the app put on the socket itself", async () => {
+test.each(["hibernatable", "object", "worker"].flatMap((accept) => [[accept, "before"], [accept, "after"]]))("an app's own property is only its own, whatever its name (%s, set %s accepting)", async (accept, when) => {
   await boot();
-  const ws = await open("/overridden");
-  rig.wsClose(ws, 4002, "overridden");
-  await settled();
-  expect(await log("object")).toEqual(["kept", "overridden:4002:2:true"]);
+  // Every name a socket has, so one of tear's own that gets there is tried too.
+  const names = [...(JSON.parse(await get("/worker/names")) as string[]), "role"];
+  const conns = names.map((name) => rig.wsOpen(`/named/${accept}?when=${when}&name=${name}`));
+  while (rig.queue.length > 0) await rig.next();
+  for (const ws of conns) (rig.wsSend(ws, "hi"), rig.wsClose(ws, 4002, "bye"));
+  while (rig.queue.length > 0) await rig.next();
+  const closed = `close:4002:${accept === "hibernatable" ? "kept" : "bye"}`;
+  expect(names.map((name, i) => [name, ...rig.frames(conns[i]!)])).toEqual(names.map((name) => [name, "ws-accept", "own:hi", closed]));
 });
 
 test("a hibernatable socket's 1006 is a lost connection, not a close to answer", async () => {
@@ -585,7 +618,7 @@ test("a trial's socket defaults end with it, and contradictory flags leave anoth
   await expect(boot(...REPLY)).rejects.toThrow("Compatibility flags are mutually contradictory");
   expect(globalThis).toHaveProperty("WebSocketPair");
   await first.close();
-  const { binaryType, halfOpen } = new TearWebSocket("pair");
+  const { binaryType, halfOpen } = new SocketEnd("pair");
   expect([binaryType, halfOpen]).toEqual(["blob", false]);
 });
 

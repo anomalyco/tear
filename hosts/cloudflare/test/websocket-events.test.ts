@@ -6,11 +6,11 @@
  */
 import { expect, test } from "bun:test";
 import { installHooks, uninstallHooks } from "@tear/host";
-import { TearWebSocket, installPlatformGlobals, uninstallPlatformGlobals } from "../src/websocket.ts";
+import { SocketEnd, installPlatformGlobals, uninstallPlatformGlobals } from "../src/websocket.ts";
 
 /** Runs a scenario on the socket and on a native target: both must count the same calls. */
 function bothWays(run: (make: () => EventTarget) => number): { socket: number; native: number } {
-  return { socket: run(() => new TearWebSocket("pair")), native: run(() => new EventTarget()) };
+  return { socket: run(() => new SocketEnd("pair").app), native: run(() => new EventTarget()) };
 }
 
 /** Registers with a signal, drops the registration one way, re-registers without one, aborts. */
@@ -66,7 +66,7 @@ test("removeEventListener drops the registration, capture included, as EventTarg
 
 test("aborting the signal of a dropped registration leaves a later one on the socket, as EventTarget's", () => {
   for (const drop of ["once", "remove"] as const) {
-    expect({ socket: afterAbort(new TearWebSocket("pair"), drop), native: afterAbort(new EventTarget(), drop) }).toEqual({ socket: 2, native: 2 });
+    expect({ socket: afterAbort(new SocketEnd("pair").app, drop), native: afterAbort(new EventTarget(), drop) }).toEqual({ socket: 2, native: 2 });
   }
 });
 
@@ -85,7 +85,7 @@ test("an abort listener that dispatches first sees the registration already gone
 });
 
 test("an abort listener that stops the abort event still drops the registration, as on EventTarget", () => {
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   let calls = 0;
   const abort = new AbortController();
   abort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
@@ -108,7 +108,7 @@ test("an abort listener that stops the abort event still drops the registration,
 });
 
 test("a stopped abort event leaves no stale registration to block a new one, as on EventTarget", () => {
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   let calls = 0;
   const abort = new AbortController();
   abort.signal.addEventListener("abort", (ev) => { ev.stopImmediatePropagation(); });
@@ -137,7 +137,7 @@ test("a stopped abort event leaves no stale registration to block a new one, as 
 });
 
 test("a thousand stopped aborts leave nothing in the map", () => {
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   let calls = 0;
   const aborts: AbortController[] = [];
   for (let i = 0; i < 1000; i += 1) {
@@ -177,7 +177,7 @@ test("a once listener that re-registers itself during its run keeps that registr
 });
 
 test("every dropped registration leaves the socket's map: a thousand one-shots, then a thousand aborts", () => {
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   let calls = 0;
   for (let i = 0; i < 1000; i += 1) {
     ws.addEventListener("message", () => { calls += 1; }, { once: true });
@@ -205,7 +205,7 @@ test("every dropped registration leaves the socket's map: a thousand one-shots, 
 });
 
 test("an old signal's abort leaves the listener's later registration in the map", () => {
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   let calls = 0;
   const abort = new AbortController();
   const listener = () => { calls += 1; };
@@ -220,7 +220,7 @@ test("an old signal's abort leaves the listener's later registration in the map"
 });
 
 test("an async listener's rejection reaches the reporter kept after its dispatch ended", async () => {
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   const failed: unknown[] = [];
   ws.captureListenerErrors((err) => failed.push(err));
   ws.addEventListener("message", async () => {
@@ -235,7 +235,7 @@ test("an async listener's rejection reaches the reporter kept after its dispatch
 });
 
 test("a late rejection keeps the reporter of the dispatch that invoked its listener", async () => {
-  const ws = new TearWebSocket("pair");
+  const ws = new SocketEnd("pair");
   const failed: string[] = [];
   let failMessage!: (err: Error) => void;
   let failClose!: (err: Error) => void;
@@ -264,7 +264,7 @@ test("a late rejection keeps the reporter of the dispatch that invoked its liste
 test("WebSocket and a socket have both of workerd's names for each ready state", () => {
   installPlatformGlobals();
   try {
-    for (const target of [WebSocket, WebSocket.prototype, new TearWebSocket("pair")]) {
+    for (const target of [WebSocket, WebSocket.prototype, new SocketEnd("pair").app]) {
       expect(["", "READY_STATE_"].map((prefix) => ["CONNECTING", "OPEN", "CLOSING", "CLOSED"].map((name) => Reflect.get(target, prefix + name)))).toEqual([
         [0, 1, 2, 3],
         [0, 1, 2, 3],
@@ -298,7 +298,7 @@ for (const first of ["the platform", "the hooks"]) {
 test.each([true, false])("what a listener throws on the app's own dispatch goes to the app before the date, and is only reported from it (throwStops: %s)", (throwStops) => {
   installPlatformGlobals(() => 0n, { binaryType: "blob", halfOpen: false, throwStops });
   try {
-    const ws = new TearWebSocket("pair");
+    const ws = new SocketEnd("pair");
     const ran: string[] = [];
     const reported: unknown[] = [];
     const err = new Error("planned");

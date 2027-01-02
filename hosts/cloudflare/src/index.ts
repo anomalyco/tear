@@ -45,7 +45,7 @@ export { type BindingContext, KV_STALE_MS, type KVNamespace, KvStore } from "./k
 export { type ContentType, type MessageBatch, type Queue, type QueueMessage } from "./queues.ts";
 export { ShmSlots, detLibPath } from "./shm.ts";
 export { type SqlEnv, splitStatements } from "./sql.ts";
-export { PlatformResponse, TearCache, TearCacheStorage, TearWebSocket, WebSocketPair, WebSocketRequestResponsePair } from "./websocket.ts";
+export { PlatformResponse, SocketEnd, TearCache, TearCacheStorage, TearWebSocket, WebSocketPair, WebSocketRequestResponsePair } from "./websocket.ts";
 export { Wire, bodyOf, bytesOf } from "./wire.ts";
 export {
   type D1Binding,
